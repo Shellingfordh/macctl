@@ -242,7 +242,7 @@ APFS 下「逻辑大小 ≠ 可释放空间」。analyze / scan 的数字是估�
 ```bash
 git clone https://github.com/Shellingfordh/macctl.git
 cd macctl
-npm install          # prepare 会自动 build
+npm install && npm run build
 npm link
 macctl doctor
 ```
