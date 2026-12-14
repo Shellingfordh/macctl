@@ -238,6 +238,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       name: NSWorkspace.didWakeNotification,
       object: nil
     )
+    // Prefetch portable Node once (if needed) so Quick Clean doesn’t download+prompt together
+    DispatchQueue.global(qos: .utility).async {
+      _ = Self.ensureEngine()
+    }
     // Auto-update from GitHub Releases (silent; relaunches if newer)
     DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
       AutoUpdater.checkInBackground(force: false)
@@ -295,6 +299,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     applyStartAtLoginCheckmark()
     menu.addItem(startAtLoginItem)
     menu.addItem(.separator())
+    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+    let verItem = NSMenuItem(title: String(format: L("versionLine"), ver), action: nil, keyEquivalent: "")
+    verItem.isEnabled = false
+    menu.addItem(verItem)
     menu.addItem(item(L("quit"), #selector(quit), enabled: true, symbol: "xmark.circle"))
     statusItem.menu = menu
     applyMetricsToMenu()
@@ -376,27 +384,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
-  /// Quick clean: safe/moderate defaults, no picker / no confirm.
+  /// Quick clean: safe defaults, no picker / no confirm / no success modal (avoid “auth-like” popups every time).
   @objc private func runQuickClean() {
     guard Self.bundledEntry() != nil || Self.resolveMacctl() != nil else {
       alert(L("notFound"), L("appCorrupt"))
       return
     }
     setBusy(true)
+    statusItem.button?.toolTip = L("quickRunning")
     DispatchQueue.global(qos: .userInitiated).async {
       let cats = "trash,temp,finder,browser,user-cache,user-logs,homebrew"
       let r = Self.runMacctl(["clean", "-y", "-a", "--categories", cats])
       DispatchQueue.main.async {
         self.setBusy(false)
-        let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if r.ok {
-          self.alert(L("quickDone"), body.isEmpty ? L("quickDone") : String(body.suffix(600)))
+          // Quiet success — only tooltip, no NSAlert sheet every click
+          let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+          let tip = body.isEmpty ? L("quickDone") : String(body.suffix(120))
+          self.statusItem.button?.toolTip = tip
+          DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+            if self.statusItem.button?.toolTip == tip {
+              self.statusItem.button?.toolTip = "macctl"
+            }
+          }
         } else {
-          self.alert(L("cleanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
+          let err = r.stderr.isEmpty ? r.stdout : r.stderr
+          if Self.looksLikePermissionError(err) {
+            self.alert(L("cleanFail"), L("fdaHint") + "\n\n" + String(err.suffix(400)))
+          } else {
+            self.alert(L("cleanFail"), err)
+          }
         }
         self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
+  }
+
+  private static func looksLikePermissionError(_ s: String) -> Bool {
+    let t = s.lowercased()
+    return t.contains("eacces") || t.contains("eperm") || t.contains("permission")
+      || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
   /// Clean with category picker (sensitive choice) → confirm → delete.

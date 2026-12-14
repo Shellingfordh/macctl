@@ -19,7 +19,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.2.1');
+  .version('0.2.2');
 
 program
   .command('clean', { isDefault: true })

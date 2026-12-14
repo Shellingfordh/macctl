@@ -107,6 +107,19 @@ enum EngineBootstrap {
     strip.arguments = ["-x", dest.path]
     try? strip.run()
     strip.waitUntilExit()
+    // Critical: quarantine on a freshly downloaded Node makes macOS re-prompt every launch
+    clearQuarantine(dest)
+    clearQuarantine(supportRuntimeDir)
+  }
+
+  private static func clearQuarantine(_ url: URL) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+    p.arguments = ["-cr", url.path]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+    p.waitUntilExit()
   }
 
   private static func download(_ url: URL, to dest: URL) throws {
