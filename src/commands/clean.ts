@@ -17,31 +17,24 @@ export async function runClean(opts: {
   dryRun?: boolean;
   json?: boolean;
 }): Promise<void> {
-  const dryRun = opts.dryRun ?? !opts.yes;
-  const ids: CategoryId[] = opts.categories?.length
+  // 默认直接清理；只有显式 --dry-run 才只预览
+  const dryRun = !!opts.dryRun;
+  const scanIds: CategoryId[] = opts.categories?.length
     ? opts.categories as CategoryId[]
     : opts.category
       ? [opts.category as CategoryId]
-      : opts.all
-        ? defaultCategories(!!opts.risky)
-        : defaultCategories(false).filter((id) => id !== 'user-cache'); // interactive default: skip broad cache unless --all
-
-  // For non-all without category, scan safe set
-  const scanIds = opts.all || opts.category || opts.categories?.length
-    ? ids
-    : defaultCategories(!!opts.risky);
+      : defaultCategories(!!opts.risky);
 
   const items = await scanAll({ categories: scanIds, includeRisky: opts.risky });
-  // Never auto-delete risky without explicit category or --risky + --yes
   const actionable = items.filter((i) => {
     if (i.risk === 'risky' && !opts.risky && !opts.category && !opts.categories?.length) return false;
     if (i.path === '(docker system)') return false;
     return true;
   });
 
-  if (opts.json && dryRun) {
+  if (opts.json) {
     console.log(JSON.stringify({
-      dryRun: true,
+      dryRun,
       totalBytes: actionable.reduce((s, i) => s + i.size, 0),
       items: actionable,
     }, null, 2));
@@ -56,7 +49,7 @@ export async function runClean(opts: {
   }
 
   if (dryRun) {
-    console.log(chalk.yellow('Dry-run：未删除任何文件。正式执行请加 --yes（高风险请同时加 --risky）。\n'));
+    console.log(chalk.yellow('仅预览，未删除。去掉 --dry-run 即开始清理。\n'));
     await appendHistory({
       at: new Date().toISOString(),
       action: 'clean',
@@ -72,8 +65,8 @@ export async function runClean(opts: {
 
   if (!opts.yes) {
     const ok = await confirm({
-      message: `确认永久删除 ${actionable.length} 项（约 ${formatSize(actionable.reduce((s, i) => s + i.size, 0))}）？`,
-      default: false,
+      message: `删除 ${actionable.length} 项（约 ${formatSize(actionable.reduce((s, i) => s + i.size, 0))}）？`,
+      default: true,
     });
     if (!ok) {
       console.log(chalk.yellow('已取消。\n'));

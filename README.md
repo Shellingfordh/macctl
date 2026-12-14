@@ -7,10 +7,9 @@
 > 设计参考（能力整合，非代码搬运）：[Mole](https://github.com/tw93/Mole)、[guhcostan/mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli)、[QDenka/MacCleanCLI](https://github.com/QDenka/MacCleanCLI)、[TidyLeft](https://github.com/seanay-sys/tidyleft)、[SparkClean](https://github.com/georgekhananaev/spark-clean)、[OpenClean](https://github.com/leoAnimesh/OpenClean)、[abansod/mac-cleaner](https://github.com/abansod/mac-cleaner)。
 
 ```bash
-# 最简单的启动方式
-macctl
-macctl scan
-macctl clean --dry-run
+macctl              # 直接扫描
+macctl clean        # 直接清理（确认后删除）
+macctl clean -y     # 跳过确认
 ```
 
 ---
@@ -86,32 +85,32 @@ macctl
 └── doctor        Intel / Apple Silicon 兼容检查
 ```
 
-### 1. 扫描
+### 1. 扫描（默认入口）
 
 ```bash
-macctl scan
+macctl                  # 等同 scan
 macctl scan -v
 macctl scan -c dev
-macctl scan --risky
-macctl scan --json          # 给脚本 / Agent
+macctl -r               # 含高风险分类
+macctl --json           # 给脚本 / Agent
 ```
 
-### 2. 清理（安全默认）
+### 2. 清理（默认直接清）
 
 ```bash
-macctl clean --dry-run      # 默认就是预演；推荐先跑
-macctl clean --all --dry-run
-macctl clean -c browser --yes
-macctl clean --all --yes    # 真正删除安全/中等项
-macctl clean --all --risky --dry-run   # 含安装包/残留等，务必预演
+macctl clean            # 扫描后确认，确认即删
+macctl clean -y         # 不询问，直接删
+macctl clean -c browser
+macctl clean -r         # 含高风险分类
+macctl clean --dry-run  # 可选：只看不删
 ```
 
 **规则：**
 
-- 未加 `--yes` → 只预演，不删除  
-- `risky` 分类必须显式 `--risky`  
-- Docker **Volume / 用户数据盘永不自动删**  
-- iOS 备份、邮件附件只作为「人工确认」目标  
+- `macctl clean` = 直接清理（默认会问一句确认；`-y` 跳过）  
+- 只有加 `--dry-run` 才只预览  
+- `risky` 分类必须显式 `-r`  
+- Docker Volume / iOS 备份 / 邮件附件不会静默删  
 
 ### 3. 磁盘分析
 
@@ -221,7 +220,7 @@ macctl categories
 
 ## 安全原则
 
-1. **默认 dry-run**  
+1. **启动即扫描；清理默认真删**（可加确认；`--dry-run` 可选）  
 2. **风险分级**：safe / moderate / risky  
 3. **系统路径保护**：拒绝删 `/System`、`/usr`、家目录根等  
 4. **符号链接不当作普通目录递归清空**  

@@ -28,10 +28,9 @@ export async function runAgentPlan(opts: { risky?: boolean } = {}): Promise<void
     totalBytes: items.reduce((s, i) => s + i.size, 0),
     totalItems: items.length,
     suggestedCommands: [
-      'macctl scan --json',
-      'macctl clean --dry-run',
-      'macctl clean --all --yes',
-      opts.risky ? 'macctl clean --all --risky --dry-run' : 'macctl scan --risky --json',
+      'macctl --json',
+      'macctl clean -y',
+      opts.risky ? 'macctl clean -r -y' : 'macctl -r --json',
     ],
   };
   console.log(JSON.stringify(plan, null, 2));
