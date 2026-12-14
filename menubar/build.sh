@@ -26,6 +26,10 @@ compile() {
   if [[ -n "$SDK" ]]; then
     args+=(-sdk "$SDK")
   fi
+  # CLT on Apple Silicon lacks x86_64 Swift compat libs — skip for cross-compile
+  if [[ "$arch" == "x86_64" ]]; then
+    args+=(-runtime-compatibility-version none)
+  fi
   echo "  · $arch"
   swiftc "${args[@]}"
 }
