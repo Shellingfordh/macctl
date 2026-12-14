@@ -16,6 +16,7 @@ compile() {
   local arch="$1"
   local dest="$2"
   local args=(
+    "$ROOT/Localize.swift"
     "$ROOT/main.swift"
     -O
     -target "${arch}-apple-macosx${MACOS_MIN}"
@@ -42,7 +43,7 @@ file "$OUT/Contents/MacOS/MacctlMenu"
 
 cp "$ROOT/Info.plist" "$OUT/Contents/Info.plist"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.1" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.1" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.2" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.2" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
 echo "✓ $OUT"

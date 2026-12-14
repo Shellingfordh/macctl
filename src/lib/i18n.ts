@@ -1,7 +1,8 @@
 import { execFileSync } from 'child_process';
 import type { CategoryId, Risk } from '../types.js';
 
-export type Locale = 'zh' | 'en';
+/** BCP-47 primary subtag we ship UI for; others fall back to English. */
+export type Locale = string;
 
 type Dict = Record<string, string>;
 
@@ -195,7 +196,93 @@ const zh: Dict = {
   'desc.launch-orphans': '指向不存在 App 的 LaunchAgents',
 };
 
-const catalogs: Record<Locale, Dict> = { en, zh };
+/** Thin overlays on English for common system languages. */
+function overlay(base: Dict, extra: Dict): Dict {
+  return { ...base, ...extra };
+}
+
+const ja = overlay(en, {
+  'cli.description': 'macOS クリーナー（Intel / Apple Silicon）— スキャンして選択して削除',
+  'cmd.scan': 'スキャンのみ（読み取り）',
+  'cmd.clean': 'スキャン → 選択 → クリーン',
+  'cmd.menubar': 'メニューバー',
+  'scan.scanning': 'スキャン中…',
+  'scan.results': 'スキャン結果',
+  'scan.estimate': '回収見込み（論理サイズ）',
+  'clean.selectTitle': '削除するカテゴリを選択（スペースで切替、Enter で確定）：',
+  'clean.selectMessage': 'カテゴリ',
+  'clean.confirm': '{count} 項目を削除しますか（約 {size}）？',
+  'clean.cancelled': 'キャンセルしました。\n',
+  'clean.done': '{count} 項目を削除、約 {size} 解放',
+  'clean.nothing': '清掃対象なし。\n',
+  'doctor.title': 'macctl doctor',
+});
+
+const ko = overlay(en, {
+  'cli.description': 'macOS 정리 도구 (Intel / Apple Silicon) — 스캔 후 선택하여 삭제',
+  'cmd.scan': '스캔만 (읽기 전용)',
+  'cmd.clean': '스캔 → 선택 → 정리',
+  'cmd.menubar': '메뉴 막대',
+  'scan.scanning': '스캔 중…',
+  'scan.results': '스캔 결과',
+  'scan.estimate': '확보 예상 (논리 크기)',
+  'clean.selectTitle': '정리할 분류 선택 (스페이스 토글, Enter 확인):',
+  'clean.selectMessage': '분류',
+  'clean.confirm': '{count}개 항목을 삭제할까요 (약 {size})?',
+  'clean.cancelled': '취소됨.\n',
+  'clean.done': '{count}개 삭제, 약 {size} 확보',
+  'clean.nothing': '정리할 항목 없음.\n',
+});
+
+const fr = overlay(en, {
+  'cli.description': 'Nettoyeur macOS (Intel / Apple Silicon) — analyser, choisir, nettoyer',
+  'cmd.scan': 'Analyser seulement (lecture seule)',
+  'cmd.clean': 'Analyser → choisir → nettoyer',
+  'cmd.menubar': 'Barre de menu',
+  'scan.scanning': 'Analyse…',
+  'scan.results': 'Résultats',
+  'scan.estimate': 'Espace récupérable estimé (taille logique)',
+  'clean.selectTitle': 'Choisir les catégories (espace pour basculer, entrée pour confirmer) :',
+  'clean.selectMessage': 'Catégories',
+  'clean.confirm': 'Supprimer {count} éléments (~{size}) ?',
+  'clean.cancelled': 'Annulé.\n',
+  'clean.done': '{count} éléments supprimés, ~{size} libérés',
+  'clean.nothing': 'Rien à nettoyer.\n',
+});
+
+const de = overlay(en, {
+  'cli.description': 'macOS-Reiniger (Intel / Apple Silicon) — scannen, auswählen, löschen',
+  'cmd.scan': 'Nur scannen (nur lesen)',
+  'cmd.clean': 'Scannen → auswählen → reinigen',
+  'cmd.menubar': 'Menüleiste',
+  'scan.scanning': 'Scanne…',
+  'scan.results': 'Scan-Ergebnisse',
+  'scan.estimate': 'Schätzbar freigebbar (logische Größe)',
+  'clean.selectTitle': 'Kategorien wählen (Leertaste umschalten, Enter bestätigen):',
+  'clean.selectMessage': 'Kategorien',
+  'clean.confirm': '{count} Einträge löschen (~{size})?',
+  'clean.cancelled': 'Abgebrochen.\n',
+  'clean.done': '{count} gelöscht, ~{size} freigegeben',
+  'clean.nothing': 'Nichts zu reinigen.\n',
+});
+
+const es = overlay(en, {
+  'cli.description': 'Limpiador macOS (Intel / Apple Silicon) — escanear, elegir, limpiar',
+  'cmd.scan': 'Solo escanear (solo lectura)',
+  'cmd.clean': 'Escanear → elegir → limpiar',
+  'cmd.menubar': 'Barra de menú',
+  'scan.scanning': 'Escaneando…',
+  'scan.results': 'Resultados',
+  'scan.estimate': 'Recuperable estimado (tamaño lógico)',
+  'clean.selectTitle': 'Elegir categorías (espacio para cambiar, enter para confirmar):',
+  'clean.selectMessage': 'Categorías',
+  'clean.confirm': '¿Eliminar {count} elementos (~{size})?',
+  'clean.cancelled': 'Cancelado.\n',
+  'clean.done': 'Eliminados {count}, liberados ~{size}',
+  'clean.nothing': 'Nada que limpiar.\n',
+});
+
+const catalogs: Record<string, Dict> = { en, zh, ja, ko, fr, de, es };
 
 const GROUP_KEY: Record<string, string> = {
   '系统垃圾': 'group.systemJunk',
@@ -228,44 +315,46 @@ function safeDefaults(domain: string, key: string): string {
   }
 }
 
-function normalizeLocale(raw: string): Locale | null {
-  const s = raw.toLowerCase().replace(/_/g, '-');
+function primaryLang(raw: string): string | null {
+  const s = raw.toLowerCase().replace(/_/g, '-').trim();
   if (!s || s === 'c' || s.startsWith('c.')) return null;
   if (s.startsWith('zh')) return 'zh';
-  if (/^[a-z]{2}/.test(s)) return 'en';
-  return null;
+  const m = s.match(/^([a-z]{2,3})/);
+  return m?.[1] ?? null;
 }
 
-/** Prefer macOS UI language, then LANG; override with MACCTL_LANG=zh|en. */
+/** Prefer macOS UI language, then LANG; override with MACCTL_LANG=<code>. */
 export function detectLocale(): Locale {
   if (cached) return cached;
   const override = (process.env.MACCTL_LANG || process.env.macctl_lang || '').trim().toLowerCase();
-  if (override.startsWith('zh')) return (cached = 'zh');
-  if (override.startsWith('en')) return (cached = 'en');
+  if (override) {
+    const p = primaryLang(override);
+    if (p) return (cached = catalogs[p] ? p : (p.startsWith('zh') ? 'zh' : p));
+  }
 
   const appleLangs = safeDefaults('NSGlobalDomain', 'AppleLanguages');
-  const m = appleLangs.match(/"([a-z]{2}(?:-[A-Za-z0-9]+)?)"/i);
+  const m = appleLangs.match(/"([a-z]{2,3}(?:-[A-Za-z0-9]+)?)"/i);
   if (m?.[1]) {
-    const hit = normalizeLocale(m[1]);
-    if (hit) return (cached = hit);
+    const p = primaryLang(m[1]);
+    if (p) return (cached = catalogs[p] ? p : 'en');
   }
 
   const appleLocale = safeDefaults('NSGlobalDomain', 'AppleLocale');
   {
-    const hit = normalizeLocale(appleLocale);
-    if (hit) return (cached = hit);
+    const p = primaryLang(appleLocale);
+    if (p) return (cached = catalogs[p] ? p : 'en');
   }
 
   for (const key of ['LC_ALL', 'LC_MESSAGES', 'LANG'] as const) {
-    const hit = normalizeLocale(process.env[key] || '');
-    if (hit) return (cached = hit);
+    const p = primaryLang(process.env[key] || '');
+    if (p) return (cached = catalogs[p] ? p : 'en');
   }
   return (cached = 'en');
 }
 
 export function t(key: string, vars?: Record<string, string | number>): string {
   const locale = detectLocale();
-  let s = catalogs[locale][key] ?? catalogs.en[key] ?? key;
+  let s = catalogs[locale]?.[key] ?? catalogs.en[key] ?? key;
   if (vars) {
     for (const [k, v] of Object.entries(vars)) {
       s = s.replaceAll(`{${k}}`, String(v));

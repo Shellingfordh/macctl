@@ -1,19 +1,166 @@
 import AppKit
 import Foundation
 
-/// UI language follows macOS preferred languages (not Terminal LANG).
-private let zh: Bool = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
-private func L(_ en: String, _ chinese: String) -> String { zh ? chinese : en }
-
 private let launchAgentLabel = "com.shellingfordh.macctl.menubar"
-private let launchAgentPath: String = {
-  NSHomeDirectory() + "/Library/LaunchAgents/\(launchAgentLabel).plist"
-}()
+private let launchAgentPath = NSHomeDirectory() + "/Library/LaunchAgents/\(launchAgentLabel).plist"
+
+struct CatRow {
+  let id: String
+  let name: String
+  let group: String
+  let risk: String
+  let count: Int
+  let size: Int64
+  var selected: Bool
+}
+
+final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+  private var rows: [CatRow]
+  private var window: NSWindow!
+  private var table: NSTableView!
+  private let onConfirm: ([String]) -> Void
+  private let onCancel: () -> Void
+
+  init(rows: [CatRow], onConfirm: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
+    self.rows = rows
+    self.onConfirm = onConfirm
+    self.onCancel = onCancel
+    super.init()
+    build()
+  }
+
+  func show() {
+    NSApp.activate(ignoringOtherApps: true)
+    window.makeKeyAndOrderFront(nil)
+  }
+
+  private func build() {
+    let rect = NSRect(x: 0, y: 0, width: 520, height: 420)
+    window = NSWindow(
+      contentRect: rect,
+      styleMask: [.titled, .closable],
+      backing: .buffered,
+      defer: false
+    )
+    window.title = L("selectTitle")
+    window.isReleasedWhenClosed = false
+    window.center()
+
+    let content = NSView(frame: rect)
+    window.contentView = content
+
+    let subtitle = NSTextField(labelWithString: L("selectSubtitle"))
+    subtitle.font = .systemFont(ofSize: 11)
+    subtitle.textColor = .secondaryLabelColor
+    subtitle.frame = NSRect(x: 16, y: 380, width: 488, height: 24)
+    content.addSubview(subtitle)
+
+    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: 488, height: 320))
+    scroll.hasVerticalScroller = true
+    scroll.borderType = .bezelBorder
+    table = NSTableView(frame: scroll.bounds)
+    table.headerView = nil
+    table.rowHeight = 28
+    table.allowsMultipleSelection = false
+    table.dataSource = self
+    table.delegate = self
+
+    let colCheck = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("check"))
+    colCheck.width = 28
+    table.addTableColumn(colCheck)
+    let colName = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
+    colName.width = 300
+    table.addTableColumn(colName)
+    let colSize = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
+    colSize.width = 140
+    table.addTableColumn(colSize)
+
+    scroll.documentView = table
+    content.addSubview(scroll)
+
+    let allBtn = NSButton(title: L("selectAll"), target: self, action: #selector(selectSafe))
+    allBtn.bezelStyle = .rounded
+    allBtn.frame = NSRect(x: 16, y: 16, width: 120, height: 28)
+    content.addSubview(allBtn)
+
+    let noneBtn = NSButton(title: L("selectNone"), target: self, action: #selector(selectNone))
+    noneBtn.bezelStyle = .rounded
+    noneBtn.frame = NSRect(x: 144, y: 16, width: 100, height: 28)
+    content.addSubview(noneBtn)
+
+    let cancel = NSButton(title: L("cancel"), target: self, action: #selector(cancelTap))
+    cancel.bezelStyle = .rounded
+    cancel.frame = NSRect(x: 300, y: 16, width: 90, height: 28)
+    content.addSubview(cancel)
+
+    let ok = NSButton(title: L("delete"), target: self, action: #selector(okTap))
+    ok.bezelStyle = .rounded
+    ok.keyEquivalent = "\r"
+    ok.frame = NSRect(x: 400, y: 16, width: 100, height: 28)
+    content.addSubview(ok)
+  }
+
+  @objc private func selectSafe() {
+    for i in rows.indices {
+      rows[i].selected = rows[i].risk != "risky"
+    }
+    table.reloadData()
+  }
+
+  @objc private func selectNone() {
+    for i in rows.indices { rows[i].selected = false }
+    table.reloadData()
+  }
+
+  @objc private func cancelTap() {
+    window.close()
+    onCancel()
+  }
+
+  @objc private func okTap() {
+    let ids = rows.filter(\.selected).map(\.id)
+    window.close()
+    onConfirm(ids)
+  }
+
+  func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+  func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+    let r = rows[row]
+    let id = tableColumn?.identifier.rawValue ?? ""
+    if id == "check" {
+      let btn = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
+      btn.state = r.selected ? .on : .off
+      btn.tag = row
+      return btn
+    }
+    let field = NSTextField(labelWithString: "")
+    field.isEditable = false
+    field.isBordered = false
+    field.backgroundColor = .clear
+    if id == "name" {
+      let riskMark = r.risk == "risky" ? "●" : (r.risk == "moderate" ? "●" : "●")
+      field.stringValue = "\(riskMark) \(r.name)  ·  \(String(format: L("items"), r.count))"
+      field.textColor = r.risk == "risky" ? .systemRed : .labelColor
+    } else {
+      field.stringValue = AppDelegate.formatBytes(r.size)
+      field.alignment = .right
+    }
+    return field
+  }
+
+  @objc private func toggle(_ sender: NSButton) {
+    let i = sender.tag
+    guard rows.indices.contains(i) else { return }
+    rows[i].selected = sender.state == .on
+  }
+}
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
   private var busy = false
   private var startAtLoginItem: NSMenuItem!
+  private var cleanPanel: CleanPanelController?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
@@ -33,22 +180,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private func rebuildMenu() {
     let menu = NSMenu()
     menu.autoenablesItems = false
-
-    menu.addItem(item(L("Scan", "扫描"), #selector(runScan), enabled: !busy))
-    // Same safe flow as CLI: scan → checkbox select → confirm (in Terminal)
-    menu.addItem(item(L("Clean…", "清理…"), #selector(openInteractiveClean), enabled: !busy))
-    menu.addItem(item(L("Quick clean…", "快速清理…"), #selector(openInteractiveClean), enabled: !busy))
+    menu.addItem(item(L("scan"), #selector(runScan), enabled: !busy))
+    menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy))
+    menu.addItem(item(L("quickClean"), #selector(runCleanFlow), enabled: !busy))
     menu.addItem(.separator())
-    menu.addItem(item(L("Status", "系统状态"), #selector(runStatus), enabled: !busy))
-    menu.addItem(item(L("Doctor", "架构检查"), #selector(runDoctor), enabled: !busy))
+    menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy))
+    menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy))
     menu.addItem(.separator())
-
-    startAtLoginItem = item(L("Start at Login", "登录时启动"), #selector(toggleStartAtLogin), enabled: true)
+    startAtLoginItem = item(L("startAtLogin"), #selector(toggleStartAtLogin), enabled: true)
     startAtLoginItem.state = isStartAtLoginEnabled() ? .on : .off
     menu.addItem(startAtLoginItem)
-
     menu.addItem(.separator())
-    menu.addItem(item(L("Quit macctl", "退出"), #selector(quit), enabled: true))
+    menu.addItem(item(L("quit"), #selector(quit), enabled: true))
     statusItem.menu = menu
   }
 
@@ -61,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
-  // MARK: - Scan / Clean (safe: never sudo, never wipe /System)
+  // MARK: - Scan
 
   @objc private func runScan() {
     setBusy(true)
@@ -69,45 +212,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       let r = Self.runMacctl(["scan", "--json"])
       DispatchQueue.main.async {
         self.setBusy(false)
-        if r.ok, let data = r.stdout.data(using: .utf8),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-          let total = (json["totalBytes"] as? NSNumber)?.int64Value ?? 0
-          let items = (json["totalItems"] as? NSNumber)?.intValue ?? 0
-          let size = Self.formatBytes(total)
-          self.alert(
-            L("Scan complete", "扫描完成"),
-            L(
-              "About \(size) reclaimable · \(items) items\n\nChoose “Clean…” to select categories (same as CLI).",
-              "约 \(size) 可清理 · \(items) 项\n\n点「清理…」勾选分类（与命令行相同，不会动系统目录）。"
-            )
-          )
+        if let summary = Self.parseScan(r) {
+          let msg = String(format: L("scanHint"), Self.formatBytes(summary.totalBytes), summary.totalItems)
+          self.alert(L("scanDone"), msg)
         } else {
-          self.alert(L("Scan failed", "扫描失败"), r.stderr.isEmpty ? r.stdout : r.stderr)
+          self.alert(L("scanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
         }
       }
     }
   }
 
-  /// Interactive clean — identical to CLI `macctl`: scan → select → confirm.
-  /// No `-y`, no system paths, no silent wipe.
-  @objc private func openInteractiveClean() {
-    guard let bin = Self.resolveMacctl() else {
-      alert(L("macctl not found", "未找到 macctl"), L("Install the CLI first (install.sh).", "请先安装 CLI（install.sh）。"))
+  /// In-app select → confirm → clean. No Terminal (avoids repeated TCC prompts).
+  @objc private func runCleanFlow() {
+    guard Self.resolveMacctl() != nil else {
+      alert(L("notFound"), L("installFirst"))
       return
     }
-    let escaped = bin
-      .replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "\"", with: "\\\"")
-    let script = """
-    tell application "Terminal"
-      activate
-      do script "\(escaped)"
-    end tell
-    """
-    var err: NSDictionary?
-    NSAppleScript(source: script)?.executeAndReturnError(&err)
-    if let err {
-      alert("Terminal", "\(err)")
+    setBusy(true)
+    DispatchQueue.global(qos: .userInitiated).async {
+      let r = Self.runMacctl(["scan", "--json"])
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        guard let summary = Self.parseScan(r) else {
+          self.alert(L("scanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
+          return
+        }
+        guard !summary.rows.isEmpty else {
+          self.alert(L("scanDone"), L("nothing"))
+          return
+        }
+        self.cleanPanel = CleanPanelController(
+          rows: summary.rows,
+          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: summary.rows) },
+          onCancel: { [weak self] in self?.cleanPanel = nil }
+        )
+        self.cleanPanel?.show()
+      }
+    }
+  }
+
+  private func confirmAndClean(ids: [String], rows: [CatRow]) {
+    cleanPanel = nil
+    guard !ids.isEmpty else { return }
+    let size = rows.filter { ids.contains($0.id) }.reduce(Int64(0)) { $0 + $1.size }
+    let a = NSAlert()
+    a.messageText = L("confirm")
+    a.informativeText = String(format: L("confirmDetail"), ids.count, Self.formatBytes(size))
+    a.alertStyle = .warning
+    a.addButton(withTitle: L("delete"))
+    a.addButton(withTitle: L("cancel"))
+    NSApp.activate(ignoringOtherApps: true)
+    guard a.runModal() == .alertFirstButtonReturn else { return }
+
+    setBusy(true)
+    DispatchQueue.global(qos: .userInitiated).async {
+      // Only user-space categories via CLI; never sudo /System
+      let r = Self.runMacctl(["clean", "-y", "-a", "--categories", ids.joined(separator: ",")])
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        if r.ok {
+          let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+          self.alert(L("done"), body.isEmpty ? L("done") : String(body.suffix(600)))
+        } else {
+          self.alert(L("cleanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
+        }
+      }
     }
   }
 
@@ -117,24 +286,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       let r = Self.runMacctl(["status"])
       DispatchQueue.main.async {
         self.setBusy(false)
-        self.alert(L("Status", "系统状态"), r.ok ? String(r.stdout.prefix(1200)) : r.stderr)
+        self.alert(L("status"), r.ok ? String(r.stdout.prefix(1200)) : r.stderr)
       }
     }
   }
 
   @objc private func runDoctor() {
     let r = Self.runMacctl(["doctor"])
-    alert(L("Doctor", "架构检查"), r.ok ? r.stdout : r.stderr)
+    alert(L("doctor"), r.ok ? r.stdout : r.stderr)
   }
 
   // MARK: - Start at Login
 
   @objc private func toggleStartAtLogin() {
-    if isStartAtLoginEnabled() {
-      disableStartAtLogin()
-    } else {
-      enableStartAtLogin()
-    }
+    if isStartAtLoginEnabled() { disableStartAtLogin() } else { enableStartAtLogin() }
     rebuildMenu()
   }
 
@@ -144,17 +309,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   private func enableStartAtLogin() {
     let appPath = Bundle.main.bundlePath
-    guard !appPath.isEmpty, appPath.hasSuffix(".app") else {
-      alert(L("Error", "错误"), L("Cannot resolve app path. Open MacctlMenu.app (not a raw binary).", "无法解析 App 路径，请打开 MacctlMenu.app。"))
+    guard appPath.hasSuffix(".app") else {
+      alert(L("error"), L("appPath"))
       return
     }
-    // LaunchAgent works even when the app is not in /Applications
     writeLaunchAgent(appPath: appPath)
     _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
-    let r = Self.run("/bin/launchctl", ["load", "-w", launchAgentPath])
-    if !r.ok {
-      alert(L("Start at Login", "登录时启动"), r.stderr.isEmpty ? r.stdout : r.stderr)
-    }
+    _ = Self.run("/bin/launchctl", ["load", "-w", launchAgentPath])
   }
 
   private func disableStartAtLogin() {
@@ -170,19 +331,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       "LimitLoadToSessionType": "Aqua",
     ]
     let url = URL(fileURLWithPath: launchAgentPath)
-    try? FileManager.default.createDirectory(
-      at: url.deletingLastPathComponent(),
-      withIntermediateDirectories: true
-    )
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
     try? data?.write(to: url)
   }
 
-  // MARK: - UI
+  // MARK: - UI helpers
 
   private func setBusy(_ on: Bool) {
     busy = on
-    statusItem.button?.toolTip = on ? L("Working…", "处理中…") : "macctl"
+    statusItem.button?.toolTip = on ? L("working") : "macctl"
     rebuildMenu()
   }
 
@@ -196,12 +354,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     a.runModal()
   }
 
-  // MARK: - Process helpers
+  // MARK: - macctl process
+
+  private struct ScanSummary {
+    var totalBytes: Int64
+    var totalItems: Int
+    var rows: [CatRow]
+  }
 
   private struct ProcResult {
     var ok: Bool
     var stdout: String
     var stderr: String
+  }
+
+  private static func parseScan(_ r: ProcResult) -> ScanSummary? {
+    guard r.ok, let data = r.stdout.data(using: .utf8),
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+    let totalBytes = (json["totalBytes"] as? NSNumber)?.int64Value ?? 0
+    let totalItems = (json["totalItems"] as? NSNumber)?.intValue ?? 0
+    var rows: [CatRow] = []
+    if let cats = json["categories"] as? [[String: Any]] {
+      for c in cats {
+        let id = c["id"] as? String ?? ""
+        let risk = c["risk"] as? String ?? "moderate"
+        guard !id.isEmpty else { continue }
+        rows.append(CatRow(
+          id: id,
+          name: c["name"] as? String ?? id,
+          group: c["group"] as? String ?? "",
+          risk: risk,
+          count: (c["count"] as? NSNumber)?.intValue ?? 0,
+          size: (c["size"] as? NSNumber)?.int64Value ?? 0,
+          selected: risk != "risky"
+        ))
+      }
+    }
+    return ScanSummary(totalBytes: totalBytes, totalItems: totalItems, rows: rows)
   }
 
   private static func resolveMacctl() -> String? {
@@ -217,8 +406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
     let r = run("/bin/zsh", ["-lc", "command -v macctl"])
     let path = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    if r.ok, !path.isEmpty { return path }
-    return nil
+    return (r.ok && !path.isEmpty) ? path : nil
   }
 
   private static func runMacctl(_ args: [String]) -> ProcResult {
@@ -236,6 +424,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let err = Pipe()
     p.standardOutput = out
     p.standardError = err
+    // Inherit user locale for CLI i18n
+    var env = ProcessInfo.processInfo.environment
+    env["MACCTL_LANG"] = L10n.code == "zh" ? "zh" : L10n.code
+    p.environment = env
     do {
       try p.run()
       p.waitUntilExit()
@@ -247,7 +439,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     return ProcResult(ok: p.terminationStatus == 0, stdout: stdout, stderr: stderr)
   }
 
-  private static func formatBytes(_ n: Int64) -> String {
+  static func formatBytes(_ n: Int64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"]
     var v = Double(max(n, 0))
     var i = 0
