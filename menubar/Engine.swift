@@ -1,6 +1,8 @@
 import Foundation
 
-/// Keeps the Release zip small: ship `cli.cjs` only, fetch one arch-matched Node once.
+/// Slim Release zip ships `cli.cjs` only. Fetch one arch-matched Node once into
+/// Application Support — **never** use Homebrew `/opt/homebrew/bin/node` for the menu bar
+/// (that binary gets its own TCC identity and re-prompts on Apple Silicon).
 enum EngineBootstrap {
   static let defaultNodeVersion = "v22.12.0"
   private static let supportDirName = "com.shellingfordh.macctl.menubar"
@@ -25,6 +27,15 @@ enum EngineBootstrap {
     supportRuntimeDir.appendingPathComponent("node")
   }
 
+  /// Prefer writing Helpers inside the .app when the bundle is user-writable (~/Applications).
+  static var bundleHelperNodeURL: URL? {
+    guard let helpers = Bundle.main.executableURL?
+      .deletingLastPathComponent() // MacOS
+      .deletingLastPathComponent() // Contents
+      .appendingPathComponent("Helpers", isDirectory: true) else { return nil }
+    return helpers.appendingPathComponent("macctl-node")
+  }
+
   static var archSuffix: String {
     #if arch(arm64)
     return "arm64"
@@ -33,43 +44,36 @@ enum EngineBootstrap {
     #endif
   }
 
-  /// Resolve a runnable Node, downloading once if needed. Call off the main thread.
   static func ensureNode() throws -> String {
     if let n = existingNode() { return n }
     try downloadPortableNode()
-    let path = supportNodeURL.path
-    guard FileManager.default.isExecutableFile(atPath: path) else {
-      throw EngineError.installFailed
-    }
-    return path
+    guard let n = existingNode() else { throw EngineError.installFailed }
+    return n
   }
 
+  /// App-owned Node only — excludes Homebrew /usr/local (avoids per-click TCC on M chips).
   static func existingNode() -> String? {
     let fm = FileManager.default
-    // 1) Cached portable Node for this app
+    if let helper = bundleHelperNodeURL?.path, fm.isExecutableFile(atPath: helper) {
+      return helper
+    }
     if fm.isExecutableFile(atPath: supportNodeURL.path) {
       return supportNodeURL.path
     }
-    // 2) Legacy in-bundle Node (old fat builds)
-    if let res = Bundle.main.resourceURL {
-      let bundled = res.appendingPathComponent("runtime/node-darwin-\(archSuffix)").path
-      if fm.isExecutableFile(atPath: bundled) { return bundled }
-    }
-    // 3) install.sh / Homebrew / system
+    // install.sh portable runtime (still app-ish, absolute path)
     let home = NSHomeDirectory()
+    let macctlRuntime = "\(home)/.macctl/runtime/bin/node"
+    if fm.isExecutableFile(atPath: macctlRuntime) { return macctlRuntime }
     if let pinned = try? String(contentsOfFile: "\(home)/.macctl/node-path", encoding: .utf8) {
       let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
-      if fm.isExecutableFile(atPath: p) { return p }
-    }
-    for c in [
-      "\(home)/.macctl/runtime/bin/node",
-      "/opt/homebrew/bin/node",
-      "/usr/local/bin/node",
-      "/usr/bin/node",
-    ] where fm.isExecutableFile(atPath: c) {
-      return c
+      // Skip Homebrew paths even if pinned
+      if fm.isExecutableFile(atPath: p), !isHomebrewNode(p) { return p }
     }
     return nil
+  }
+
+  private static func isHomebrewNode(_ path: String) -> Bool {
+    path.contains("/opt/homebrew/") || path.contains("/usr/local/Cellar/") || path.hasPrefix("/usr/local/bin/node")
   }
 
   private static func downloadPortableNode() throws {
@@ -89,27 +93,45 @@ enum EngineBootstrap {
 
     let extract = tmp.appendingPathComponent("extract", isDirectory: true)
     try fm.createDirectory(at: extract, withIntermediateDirectories: true)
-    let unzip = Process()
-    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
-    unzip.arguments = ["-xzf", tgz.path, "-C", extract.path, "--strip-components=1"]
-    try unzip.run()
-    unzip.waitUntilExit()
-    guard unzip.terminationStatus == 0 else { throw EngineError.installFailed }
+    let untar = Process()
+    untar.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+    untar.arguments = ["-xzf", tgz.path, "-C", extract.path, "--strip-components=1"]
+    try untar.run()
+    untar.waitUntilExit()
+    guard untar.terminationStatus == 0 else { throw EngineError.installFailed }
 
     let src = extract.appendingPathComponent("bin/node")
     guard fm.isExecutableFile(atPath: src.path) else { throw EngineError.installFailed }
+
     let dest = supportNodeURL
     if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
     try fm.copyItem(at: src, to: dest)
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-    let strip = Process()
-    strip.executableURL = URL(fileURLWithPath: "/usr/bin/strip")
-    strip.arguments = ["-x", dest.path]
-    try? strip.run()
-    strip.waitUntilExit()
-    // Critical: quarantine on a freshly downloaded Node makes macOS re-prompt every launch
+    strip(dest)
     clearQuarantine(dest)
     clearQuarantine(supportRuntimeDir)
+
+    // Best-effort: also place inside .app Helpers for stronger TCC association
+    if let helper = bundleHelperNodeURL {
+      let dir = helper.deletingLastPathComponent()
+      try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+      try? fm.removeItem(at: helper)
+      try? fm.copyItem(at: dest, to: helper)
+      try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+      strip(helper)
+      clearQuarantine(helper)
+      clearQuarantine(dir)
+    }
+  }
+
+  private static func strip(_ url: URL) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/strip")
+    p.arguments = ["-x", url.path]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+    p.waitUntilExit()
   }
 
   private static func clearQuarantine(_ url: URL) {

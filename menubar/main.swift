@@ -384,7 +384,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
-  /// Quick clean: safe defaults, no picker / no confirm / no success modal (avoid “auth-like” popups every time).
+  /// Quick clean: safe defaults, no confirm. Plan via engine; **delete in-app** (TCC → MacctlMenu).
   @objc private func runQuickClean() {
     guard Self.bundledEntry() != nil || Self.resolveMacctl() != nil else {
       alert(L("notFound"), L("appCorrupt"))
@@ -394,26 +394,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     statusItem.button?.toolTip = L("quickRunning")
     DispatchQueue.global(qos: .userInitiated).async {
       let cats = "trash,temp,finder,browser,user-cache,user-logs,homebrew"
-      let r = Self.runMacctl(["clean", "-y", "-a", "--categories", cats])
+      let plan = Self.runMacctl(["clean", "--json", "--categories", cats])
+      let outcome: (ok: Bool, text: String) = {
+        guard plan.ok else {
+          return (false, plan.stderr.isEmpty ? plan.stdout : plan.stderr)
+        }
+        let items = AppCleaner.parseCleanJson(plan.stdout)
+        if items.isEmpty { return (true, L("nothing")) }
+        let r = AppCleaner.delete(items)
+        return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
+      }()
       DispatchQueue.main.async {
         self.setBusy(false)
-        if r.ok {
-          // Quiet success — only tooltip, no NSAlert sheet every click
-          let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-          let tip = body.isEmpty ? L("quickDone") : String(body.suffix(120))
-          self.statusItem.button?.toolTip = tip
-          DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
-            if self.statusItem.button?.toolTip == tip {
-              self.statusItem.button?.toolTip = "macctl"
-            }
-          }
+        self.statusItem.button?.toolTip = "macctl"
+        if outcome.ok {
+          self.alert(L("quickDone"), outcome.text)
+        } else if Self.looksLikePermissionError(outcome.text) {
+          self.alert(L("cleanFail"), L("fdaHint") + "\n\n" + String(outcome.text.suffix(400)))
         } else {
-          let err = r.stderr.isEmpty ? r.stdout : r.stderr
-          if Self.looksLikePermissionError(err) {
-            self.alert(L("cleanFail"), L("fdaHint") + "\n\n" + String(err.suffix(400)))
-          } else {
-            self.alert(L("cleanFail"), err)
-          }
+          self.alert(L("cleanFail"), outcome.text)
         }
         self.refreshMetricsAsync(heavy: false, force: true)
       }
@@ -470,16 +469,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
-      // Only user-space categories via CLI; never sudo /System
-      let r = Self.runMacctl(["clean", "-y", "-a", "--categories", ids.joined(separator: ",")])
+      // Plan with engine (JSON only); delete inside MacctlMenu so TCC sticks on Apple Silicon
+      let plan = Self.runMacctl(["clean", "--json", "--categories", ids.joined(separator: ",")])
+      let outcome: (ok: Bool, text: String) = {
+        guard plan.ok else {
+          return (false, plan.stderr.isEmpty ? plan.stdout : plan.stderr)
+        }
+        let items = AppCleaner.parseCleanJson(plan.stdout)
+        if items.isEmpty { return (true, L("nothing")) }
+        let r = AppCleaner.delete(items)
+        return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
+      }()
       DispatchQueue.main.async {
         self.setBusy(false)
-        if r.ok {
-          let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-          self.alert(L("done"), body.isEmpty ? L("done") : String(body.suffix(600)))
+        if outcome.ok {
+          self.alert(L("done"), outcome.text)
+        } else if Self.looksLikePermissionError(outcome.text) {
+          self.alert(L("cleanFail"), L("fdaHint") + "\n\n" + String(outcome.text.suffix(400)))
         } else {
-          self.alert(L("cleanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
+          self.alert(L("cleanFail"), outcome.text)
         }
+        self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
   }
