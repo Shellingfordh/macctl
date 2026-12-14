@@ -234,8 +234,50 @@ async function getDirectorySize(dir, depth, maxDepth) {
 	for (const n of parts) total += n;
 	return total;
 }
-async function removePath(path) {
+/** Well-known dirs that must stay; only wipe their contents. */
+function shouldEmptyOnly(path) {
+	const r = resolve(path);
+	return (/* @__PURE__ */ new Set([
+		resolve(join(HOME$1, "Library", "Logs")),
+		resolve(join(HOME$1, "Library", "Caches")),
+		resolve(join(HOME$1, ".Trash")),
+		"/tmp",
+		"/private/tmp"
+	])).has(r);
+}
+/** Delete children inside dir; leave the directory itself. */
+async function emptyDirectory(dir) {
+	let entries;
+	try {
+		entries = await readdir(dir);
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+	let removed = 0;
+	let lastErr = null;
+	for (const name of entries) {
+		const full = join(dir, name);
+		try {
+			await rm(full, {
+				recursive: true,
+				force: true
+			});
+			removed += 1;
+		} catch (e) {
+			lastErr = e instanceof Error ? e.message : String(e);
+		}
+	}
+	if (removed > 0 || entries.length === 0) return null;
+	return lastErr ?? "EMPTY_FAILED";
+}
+async function removePath(path, opts) {
 	if (isProtected(path)) return "PROTECTED_PATH";
+	if (opts?.emptyOnly || shouldEmptyOnly(path)) try {
+		const s = await lstat(path);
+		if (s.isDirectory() && !s.isSymbolicLink()) return emptyDirectory(path);
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
 	try {
 		await rm(path, {
 			recursive: true,
@@ -243,7 +285,11 @@ async function removePath(path) {
 		});
 		return null;
 	} catch (e) {
-		return e instanceof Error ? e.message : String(e);
+		const msg = e instanceof Error ? e.message : String(e);
+		if (/EACCES|EPERM|ENOTEMPTY|EBUSY/i.test(msg)) try {
+			if ((await lstat(path)).isDirectory()) return emptyDirectory(path);
+		} catch {}
+		return msg;
 	}
 }
 /** Run async tasks with a concurrency cap. */
@@ -274,6 +320,7 @@ async function named(entries) {
 				risk: e.risk,
 				category: e.category,
 				rebuildable: e.rebuildable,
+				emptyOnly: e.emptyOnly,
 				note: e.note,
 				modifiedAt: s.mtime
 			};
@@ -682,7 +729,8 @@ async function scanCategory(id, options = {}) {
 			path: P.trash,
 			category: id,
 			risk: "safe",
-			rebuildable: true
+			rebuildable: true,
+			emptyOnly: true
 		}]);
 		case "temp": return scanTemp();
 		case "user-cache": return scanUserCache();
@@ -691,7 +739,8 @@ async function scanCategory(id, options = {}) {
 			path: P.logs,
 			category: id,
 			risk: "moderate",
-			rebuildable: true
+			rebuildable: true,
+			emptyOnly: true
 		}]);
 		case "browser": return named([
 			{
@@ -1036,7 +1085,8 @@ async function scanTemp() {
 		path: P.tmp,
 		category: "temp",
 		risk: "safe",
-		rebuildable: true
+		rebuildable: true,
+		emptyOnly: true
 	}]);
 }
 async function scanUserCache() {
@@ -1641,7 +1691,7 @@ async function runClean(opts) {
 	const errors = [];
 	for (const item of selected) {
 		if (delSpinner) delSpinner.text = t("clean.deletingPath", { path: shortPath(item.path) });
-		const err = await removePath(item.path);
+		const err = await removePath(item.path, { emptyOnly: item.emptyOnly });
 		if (err) errors.push(`${shortPath(item.path)}: ${err}`);
 		else {
 			freed += item.size;

@@ -73,13 +73,71 @@ async function getDirectorySize(dir: string, depth: number, maxDepth: number): P
   return total;
 }
 
-export async function removePath(path: string): Promise<string | null> {
+/** Well-known dirs that must stay; only wipe their contents. */
+function shouldEmptyOnly(path: string): boolean {
+  const r = resolve(path);
+  const keep = new Set([
+    resolve(join(HOME, 'Library', 'Logs')),
+    resolve(join(HOME, 'Library', 'Caches')),
+    resolve(join(HOME, '.Trash')),
+    '/tmp',
+    '/private/tmp',
+  ]);
+  return keep.has(r);
+}
+
+/** Delete children inside dir; leave the directory itself. */
+export async function emptyDirectory(dir: string): Promise<string | null> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (e) {
+    return e instanceof Error ? e.message : String(e);
+  }
+  let removed = 0;
+  let lastErr: string | null = null;
+  for (const name of entries) {
+    const full = join(dir, name);
+    try {
+      await rm(full, { recursive: true, force: true });
+      removed += 1;
+    } catch (e) {
+      // In-use log files / SIP-ish locks are common; skip and continue
+      lastErr = e instanceof Error ? e.message : String(e);
+    }
+  }
+  if (removed > 0 || entries.length === 0) return null;
+  return lastErr ?? 'EMPTY_FAILED';
+}
+
+export async function removePath(path: string, opts?: { emptyOnly?: boolean }): Promise<string | null> {
   if (isProtected(path)) return 'PROTECTED_PATH';
+  const emptyOnly = opts?.emptyOnly || shouldEmptyOnly(path);
+  if (emptyOnly) {
+    try {
+      const s = await lstat(path);
+      if (s.isDirectory() && !s.isSymbolicLink()) {
+        return emptyDirectory(path);
+      }
+    } catch (e) {
+      return e instanceof Error ? e.message : String(e);
+    }
+  }
   try {
     await rm(path, { recursive: true, force: true });
     return null;
   } catch (e) {
-    return e instanceof Error ? e.message : String(e);
+    // Fallback: if rmdir of a container failed, try emptying instead
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/EACCES|EPERM|ENOTEMPTY|EBUSY/i.test(msg)) {
+      try {
+        const s = await lstat(path);
+        if (s.isDirectory()) return emptyDirectory(path);
+      } catch {
+        // fall through
+      }
+    }
+    return msg;
   }
 }
 

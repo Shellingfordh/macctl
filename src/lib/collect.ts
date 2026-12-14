@@ -3,7 +3,7 @@ import type { CategoryId, CleanableItem, Risk } from '../types.js';
 import { exists, getSize, mapPool } from './fs.js';
 
 export async function named(
-  entries: Array<{ name: string; path: string; category: CategoryId; risk: Risk; rebuildable?: boolean; note?: string }>,
+  entries: Array<{ name: string; path: string; category: CategoryId; risk: Risk; rebuildable?: boolean; emptyOnly?: boolean; note?: string }>,
 ): Promise<CleanableItem[]> {
   const rows = await mapPool(entries, 8, async (e) => {
     if (!(await exists(e.path))) return null;
@@ -18,6 +18,7 @@ export async function named(
         risk: e.risk,
         category: e.category,
         rebuildable: e.rebuildable,
+        emptyOnly: e.emptyOnly,
         note: e.note,
         modifiedAt: s.mtime,
       } satisfies CleanableItem;

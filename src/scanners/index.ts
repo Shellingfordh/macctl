@@ -40,13 +40,13 @@ export async function scanAll(options: ScanOptions = {}): Promise<CleanableItem[
 export async function scanCategory(id: CategoryId, options: ScanOptions = {}): Promise<CleanableItem[]> {
   switch (id) {
     case 'trash':
-      return named([{ name: 'Trash', path: P.trash, category: id, risk: 'safe', rebuildable: true }]);
+      return named([{ name: 'Trash', path: P.trash, category: id, risk: 'safe', rebuildable: true, emptyOnly: true }]);
     case 'temp':
       return scanTemp();
     case 'user-cache':
       return scanUserCache();
     case 'user-logs':
-      return named([{ name: 'User Logs', path: P.logs, category: id, risk: 'moderate', rebuildable: true }]);
+      return named([{ name: 'User Logs', path: P.logs, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true }]);
     case 'browser':
       return named([
         { name: 'Chrome Cache', path: P.chrome, category: id, risk: 'safe', rebuildable: true, note: '不含 Cookie/密码' },
@@ -127,7 +127,7 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
 
 async function scanTemp(): Promise<CleanableItem[]> {
   // 只扫 /tmp；/var/folders 权限杂、体积走查很慢，默认跳过
-  return named([{ name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true }]);
+  return named([{ name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true, emptyOnly: true }]);
 }
 
 async function scanUserCache(): Promise<CleanableItem[]> {

@@ -34,6 +34,8 @@ export interface CleanableItem {
   risk: Risk;
   category: CategoryId;
   rebuildable?: boolean;
+  /** Clear children only; keep the directory (e.g. ~/Library/Logs). */
+  emptyOnly?: boolean;
   note?: string;
   modifiedAt?: Date;
 }

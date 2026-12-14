@@ -162,7 +162,7 @@ export async function runClean(opts: {
   const errors: string[] = [];
   for (const item of selected) {
     if (delSpinner) delSpinner.text = t('clean.deletingPath', { path: shortPath(item.path) });
-    const err = await removePath(item.path);
+    const err = await removePath(item.path, { emptyOnly: item.emptyOnly });
     if (err) {
       errors.push(`${shortPath(item.path)}: ${err}`);
     } else {
