@@ -31,35 +31,45 @@ macctl menubar      # 菜单栏：点图标下拉扫描 / 清理
 
 ---
 
-## 安装
+## 安装（两件东西，别混）
 
-一行搞定，**不需要**本机已装 Node / 开发环境（没有会自动拉便携 Node）：
+| 组件 | 是什么 | 怎么装 |
+|------|--------|--------|
+| **macctl CLI** | 真正扫描 / 清理的命令行（自带或固定便携 Node） | **必装**：下面的 `install.sh` |
+| **MacctlMenu.app** | 菜单栏 UI，只调用本机已装的 CLI | Release zip / `install.sh` 自动装到 `~/Applications` |
+
+菜单栏 **不是** 独立完整 App：不内置 Node。只下 zip、不装 CLI，点 Clean 会失败（Intel 上常见 `env: node: No such file or directory`，因为 GUI 进程 PATH 很短）。
+
+### 1）装 CLI（Intel / Apple Silicon 同一条）
+
+**不需要**本机已有 Node；脚本按芯片拉对应便携 Node，并写入 `~/.macctl/bin/macctl`（绝对路径启动，菜单栏也能用）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/install.sh | bash
 ```
 
-装完直接用：
-
 ```bash
-macctl
+macctl          # 终端里用 CLI
+macctl update   # 以后更新 CLI + 菜单栏
+macctl doctor   # 看芯片 / 架构是否正常
 ```
 
-更新再跑同一行。卸载：
+卸载：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/uninstall.sh | bash
 ```
 
-菜单栏 App（原生 `.app`，非 Electron）：
+### 2）菜单栏 App
 
-- Release：https://github.com/Shellingfordh/macctl/releases （`MacctlMenu-macos-universal.zip`）  
-  解压 → 先装 CLI → 建议拖到 `~/Applications` 再打开（权限更稳）  
-  **清理在 App 内勾选**，不再每次开 Terminal 重复授权；登录时启动可选  
-  界面语言跟随系统（en/zh/ja/ko/fr/de/es…）
-- 或本机：`macctl menubar` / `macctl menubar --build`
+- `install.sh` 会尽量从 [GitHub Releases](https://github.com/Shellingfordh/macctl/releases) 装 `MacctlMenu.app` → `~/Applications`
+- 或手动下 `MacctlMenu-macos-universal.zip`，解压到 `~/Applications` 后打开
+- **务必先完成上面的 CLI 安装**，再开菜单栏
+- 清理在 App 内完成，**不会**为了 clean 去开 Terminal，也就**不会**反复弹 Terminal 隐私授权
+- 登录时启动：菜单里勾选（系统「登录项」，一般不用输密码）
+- 界面语言跟随系统；启动后会静默检查 Release 自更新
 
-开发者若已有 Node ≥ 20，也可：`npm i -g https://github.com/Shellingfordh/macctl/tarball/main`
+开发者也可 `npm i -g …`，但菜单栏更推荐 **install.sh**：npm 全局脚本是 `env node`，在菜单栏环境下容易找不到 Node。
 
 ---
 
@@ -94,9 +104,11 @@ macctl
 ├── history       本地操作审计
 ├── categories    分类列表
 ├── agent         Agent 计划 JSON（永不删除）
-├── menubar|gui   菜单栏下拉（扫描 / 终端清理 / 一键安全清理）
+├── menubar|gui   打开菜单栏 App（依赖已安装的 CLI）
+├── update        从 GitHub 更新 CLI + 菜单栏
 └── doctor        Intel / Apple Silicon 兼容检查
 ```
+
 
 ### 1. 默认流程（扫描 → 勾选 → 确认）
 

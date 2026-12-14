@@ -111,13 +111,19 @@ echo "→ Installing dependencies…"
   "$NPM_BIN" install --omit=dev --no-fund --no-audit --silent
 )
 
-# --- Wrapper (always pin to the Node we chose) ---
+# --- Wrapper (absolute Node path — required for menu bar / GUI launches) ---
+# Do NOT use `#!/usr/bin/env node`: LaunchAgents / MacctlMenu inherit a tiny PATH.
 cat > "$WRAPPER" <<EOF
-#!/usr/bin/env bash
+#!/bin/bash
+# macctl CLI launcher (install.sh) — pinned Node, works from Terminal and MacctlMenu.app
 exec "$NODE_BIN" "$APP_DIR/dist/index.mjs" "\$@"
 EOF
 chmod +x "$WRAPPER"
 ln -sfn "$WRAPPER" "$BIN_DIR/macctl"
+# Drop a marker so the menu bar can detect the official install
+mkdir -p "$PREFIX"
+printf '%s\n' "$NODE_BIN" > "$PREFIX/node-path"
+printf '%s\n' "$APP_DIR/dist/index.mjs" > "$PREFIX/entry-mjs"
 
 # --- PATH hint (only auto-edit shell rc for default ~/.local/bin) ---
 path_ok=0

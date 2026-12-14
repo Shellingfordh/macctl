@@ -378,8 +378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Quick clean: safe/moderate defaults, no picker / no confirm.
   @objc private func runQuickClean() {
-    guard Self.resolveMacctl() != nil else {
-      alert(L("notFound"), L("installFirst"))
+    guard Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
+      alert(L("notFound"), L("installFirstDetail"))
       return
     }
     setBusy(true)
@@ -401,8 +401,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Clean with category picker (sensitive choice) → confirm → delete.
   @objc private func runCleanFlow() {
-    guard Self.resolveMacctl() != nil else {
-      alert(L("notFound"), L("installFirst"))
+    guard Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
+      alert(L("notFound"), L("installFirstDetail"))
       return
     }
     setBusy(true)
@@ -632,30 +632,129 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return ScanSummary(totalBytes: totalBytes, totalItems: totalItems, rows: rows)
   }
 
+  /// GUI apps get a tiny PATH — never rely on `env node` shebang alone.
+  private static func enrichedPath() -> String {
+    let home = NSHomeDirectory()
+    let extras = [
+      "\(home)/.macctl/runtime/bin",
+      "\(home)/.macctl/bin",
+      "\(home)/.local/bin",
+      "/opt/homebrew/bin",
+      "/usr/local/bin",
+      "/usr/bin",
+      "/bin",
+      "/usr/sbin",
+      "/sbin",
+    ]
+    let existing = ProcessInfo.processInfo.environment["PATH"] ?? ""
+    return (extras + [existing]).joined(separator: ":")
+  }
+
+  private static func isExec(_ path: String) -> Bool {
+    FileManager.default.isExecutableFile(atPath: path)
+  }
+
+  private static func fileExists(_ path: String) -> Bool {
+    FileManager.default.fileExists(atPath: path)
+  }
+
+  private static func resolveNode() -> String? {
+    let home = NSHomeDirectory()
+    if let pinned = try? String(contentsOfFile: "\(home)/.macctl/node-path", encoding: .utf8) {
+      let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
+      if isExec(p) { return p }
+    }
+    let candidates = [
+      "\(home)/.macctl/runtime/bin/node",
+      "/opt/homebrew/bin/node",
+      "/usr/local/bin/node",
+      "/usr/bin/node",
+    ]
+    for c in candidates where isExec(c) { return c }
+    // Login shell (nvm / fnm / asdf) — last resort
+    let r = runRaw("/bin/zsh", ["-lc", "command -v node"], path: enrichedPath())
+    let path = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    if r.ok, !path.isEmpty, isExec(path) { return path }
+    return nil
+  }
+
+  private static func resolveEntryMjs() -> String? {
+    let home = NSHomeDirectory()
+    if let pinned = try? String(contentsOfFile: "\(home)/.macctl/entry-mjs", encoding: .utf8) {
+      let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
+      if fileExists(p) { return p }
+    }
+    let candidates = [
+      "\(home)/.macctl/app/dist/index.mjs",
+      "/opt/homebrew/lib/node_modules/macctl/dist/index.mjs",
+      "/usr/local/lib/node_modules/macctl/dist/index.mjs",
+      "\(home)/.npm-global/lib/node_modules/macctl/dist/index.mjs",
+    ]
+    for c in candidates where fileExists(c) { return c }
+    // Follow `macctl` on PATH: may be the mjs itself or a symlink into node_modules
+    let which = runRaw("/bin/zsh", ["-lc", "command -v macctl"], path: enrichedPath())
+    var path = which.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+    if which.ok, !path.isEmpty {
+      if let real = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
+        path = (real as NSString).isAbsolutePath ? real : ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(real)
+      }
+      if path.hasSuffix("index.mjs"), fileExists(path) { return path }
+      // npm bin shim near package
+      let nearby = (path as NSString).deletingLastPathComponent + "/../lib/node_modules/macctl/dist/index.mjs"
+      let normalized = URL(fileURLWithPath: nearby).standardizedFileURL.path
+      if fileExists(normalized) { return normalized }
+    }
+    return nil
+  }
+
   private static func resolveMacctl() -> String? {
     let home = NSHomeDirectory()
+    // Prefer install.sh pinned wrapper (absolute node inside)
     let candidates = [
-      "\(home)/.local/bin/macctl",
       "\(home)/.macctl/bin/macctl",
+      "\(home)/.local/bin/macctl",
       "/opt/homebrew/bin/macctl",
       "/usr/local/bin/macctl",
     ]
-    for c in candidates where FileManager.default.isExecutableFile(atPath: c) {
-      return c
-    }
-    let r = run("/bin/zsh", ["-lc", "command -v macctl"])
+    for c in candidates where isExec(c) { return c }
+    let r = runRaw("/bin/zsh", ["-lc", "command -v macctl"], path: enrichedPath())
     let path = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     return (r.ok && !path.isEmpty) ? path : nil
   }
 
   private static func runMacctl(_ args: [String]) -> ProcResult {
-    guard let bin = resolveMacctl() else {
-      return ProcResult(ok: false, stdout: "", stderr: "macctl binary not found")
+    // Mature path: absolute node + index.mjs (works from menu bar on Intel & Apple Silicon)
+    if let node = resolveNode(), let mjs = resolveEntryMjs() {
+      let r = runRaw(node, [mjs] + args, path: enrichedPath())
+      if r.ok || !isNodeEnvError(r) { return r }
     }
-    return run(bin, args)
+    // Fallback: wrapper / npm shim with enriched PATH
+    guard let bin = resolveMacctl() else {
+      return ProcResult(ok: false, stdout: "", stderr: L("installFirstDetail"))
+    }
+    let r = runRaw(bin, args, path: enrichedPath())
+    if !r.ok, isNodeEnvError(r) {
+      return ProcResult(ok: false, stdout: r.stdout, stderr: L("cliNodeMissing"))
+    }
+    if !r.ok, r.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+       r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      return ProcResult(ok: false, stdout: "", stderr: L("installFirstDetail"))
+    }
+    return r
+  }
+
+  private static func isNodeEnvError(_ r: ProcResult) -> Bool {
+    let s = (r.stderr + "\n" + r.stdout).lowercased()
+    return s.contains("env: node")
+      || s.contains("node: no such file")
+      || s.contains("no such file or directory") && s.contains("node")
   }
 
   private static func run(_ launchPath: String, _ args: [String]) -> ProcResult {
+    runRaw(launchPath, args, path: enrichedPath())
+  }
+
+  private static func runRaw(_ launchPath: String, _ args: [String], path: String) -> ProcResult {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: launchPath)
     p.arguments = args
@@ -663,9 +762,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let err = Pipe()
     p.standardOutput = out
     p.standardError = err
-    // Inherit user locale for CLI i18n
     var env = ProcessInfo.processInfo.environment
+    env["PATH"] = path
     env["MACCTL_LANG"] = L10n.code == "zh" ? "zh" : L10n.code
+    // Avoid interactive prompts hanging the menu bar helper
+    env["CI"] = "1"
     p.environment = env
     do {
       try p.run()
