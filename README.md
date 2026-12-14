@@ -26,7 +26,25 @@ macctl clean -y     # 跳过确认
 | **TidyLeft** | 卸载残留专项（Bundle ID / Team ID） |
 | **SparkClean / OpenClean** | 图形化 + 磁盘地图（常要求 macOS 14+） |
 
-**macctl** 把这些能力收成一条 Intel / M 芯片通用的 CLI：路径规则不绑定架构，Homebrew 双前缀自动识别，默认 **dry-run**，Agent 只能拿计划不能直接删。
+**macctl** 把这些能力收成一条 Intel / M 芯片通用的 CLI：路径规则不绑定架构，Homebrew 双前缀自动识别；启动即扫描，清理默认真删，Agent 只能拿计划不能直接删。
+
+---
+
+## 安装
+
+一行搞定（需 Node.js ≥ 20.12）：
+
+```bash
+npm install -g github:Shellingfordh/macctl
+```
+
+装完直接用：
+
+```bash
+macctl
+```
+
+更新同一行再跑一次即可。卸载：`npm uninstall -g macctl`。
 
 ---
 
@@ -47,34 +65,13 @@ macctl doctor
 
 ---
 
-## 安装
-
-```bash
-# 开发 / 本地
-cd macctl
-npm install
-npm run build
-npm link
-
-# 之后任意目录
-macctl
-```
-
-或直接：
-
-```bash
-npm run dev -- scan
-npm run dev -- analyze
-```
-
----
-
 ## 命令一览
 
 ```
 macctl
+├── （无子命令）  直接扫描
 ├── scan          扫描（只读）
-├── clean         清理（默认 dry-run）
+├── clean         清理（确认后删除；-y 跳过确认）
 ├── analyze|disk  磁盘 + 平台热点
 ├── status|monitor CPU / 内存 / 磁盘快照
 ├── uninstall     卸载 App + Bundle ID 关联文件
@@ -125,9 +122,8 @@ macctl analyze --json
 
 ```bash
 macctl uninstall                 # 交互选择 App，预览关联文件
-macctl uninstall --dry-run
 macctl uninstall --leftovers-only
-macctl clean -c leftovers --risky --dry-run
+macctl clean -c leftovers -r     # 清卸载残留（需 -r）
 ```
 
 关联扫描参考 TidyLeft 思路：用 `CFBundleIdentifier` 匹配 Preferences / Caches / Containers / LaunchAgents / Saved State。
@@ -162,7 +158,7 @@ macctl agent --risky
 ```
 
 输出机器可读计划 JSON：平台信息、分类汇总、建议命令、**禁止自动删除清单**。  
-Agent 应先展示计划，用户确认后再执行 `macctl clean --yes`。
+Agent 应先展示计划，用户确认后再执行 `macctl clean -y`。
 
 ---
 
@@ -244,11 +240,11 @@ APFS 下「逻辑大小 ≠ 可释放空间」。analyze / scan 的数字是估�
 ## 开发
 
 ```bash
-npm install
-npm run build
+git clone https://github.com/Shellingfordh/macctl.git
+cd macctl
+npm install          # prepare 会自动 build
 npm link
 macctl doctor
-macctl scan --json | head
 ```
 
 目录结构：

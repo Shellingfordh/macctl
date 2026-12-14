@@ -15,10 +15,19 @@
   "scripts": {
     "dev": "node --import tsx src/index.ts",
     "build": "tsdown src/index.ts --format esm --clean",
+    "prepare": "npm run build",
     "start": "node dist/index.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test --experimental-strip-types src/**/*.test.ts 2>/dev/null || node --import tsx --test src/platform.test.ts"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Shellingfordh/macctl.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Shellingfordh/macctl/issues"
+  },
+  "homepage": "https://github.com/Shellingfordh/macctl#readme",
   "keywords": [
     "macos",
     "cli",
