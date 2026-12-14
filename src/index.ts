@@ -18,7 +18,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.1.3');
+  .version('0.1.4');
 
 program
   .command('clean', { isDefault: true })
@@ -66,6 +66,7 @@ program
   .alias('monitor')
   .description(t('cmd.status'))
   .option('--json', t('opt.json'))
+  .option('--accurate', 'slower CPU sample via top')
   .action((opts) => { runMonitor(opts); });
 
 program

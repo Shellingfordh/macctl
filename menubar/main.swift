@@ -195,7 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     header.isEnabled = false
     menu.addItem(header)
 
-    metricItems = (0..<5).map { _ in
+    metricItems = (0..<8).map { _ in
       let mi = NSMenuItem(title: "…", action: nil, keyEquivalent: "")
       mi.isEnabled = false
       menu.addItem(mi)
@@ -203,9 +203,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     menu.addItem(.separator())
 
-    menu.addItem(item(L("scan"), #selector(runScan), enabled: !busy))
+    // Clean = pick sensitive categories; Quick clean = safe defaults, no confirm
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy))
-    menu.addItem(item(L("quickClean"), #selector(runCleanFlow), enabled: !busy))
+    menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy))
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy))
@@ -219,14 +219,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     applyMetricsToMenu()
   }
 
+  private func fmt1(_ n: NSNumber?) -> String {
+    guard let n else { return "?" }
+    return String(format: "%.1f", n.doubleValue)
+  }
+
   private func metricsMenuLines() -> [String] {
     guard let json = cachedMetrics else { return ["…"] }
     var lines: [String] = []
+
+    if let vol = json["volume"] as? [String: Any] {
+      let free = vol["free"] as? String ?? "?"
+      let usedPct = fmt1(vol["usedPercent"] as? NSNumber)
+      lines.append(String(format: L("monDisk"), free, usedPct))
+    }
+    if let cpu = json["cpu"] as? [String: Any] {
+      lines.append(String(format: L("monCpu"), fmt1(cpu["usedPercent"] as? NSNumber)))
+    }
+    if let gpu = json["gpu"] as? [String: Any] {
+      if let p = gpu["usedPercent"] as? NSNumber {
+        lines.append(String(format: L("monGpu"), "\(fmt1(p))%"))
+      } else {
+        lines.append(String(format: L("monGpu"), "n/a"))
+      }
+    }
     if let mem = json["memory"] as? [String: Any] {
-      let pct = (mem["usedPercent"] as? NSNumber)?.stringValue ?? "?"
+      let pct = fmt1(mem["usedPercent"] as? NSNumber)
       let used = mem["used"] as? String ?? ""
       let total = mem["total"] as? String ?? ""
-      lines.append(String(format: L("monMemory"), pct, "\(used) / \(total)"))
+      lines.append(String(format: L("monRam"), pct, "\(used) / \(total)"))
       let pr = mem["pressure"] as? String ?? "unknown"
       lines.append(String(format: L("monPressure"), L("pressure.\(pr)")))
       let swapU = mem["swapUsed"] as? String ?? "?"
@@ -234,7 +255,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       lines.append(String(format: L("monSwap"), "\(swapU) / \(swapT)"))
     }
     if let load = json["loadAvg"] as? [Any] {
-      let s = load.map { "\($0)" }.joined(separator: "  ")
+      let s = load.map { v -> String in
+        if let n = v as? NSNumber { return String(format: "%.1f", n.doubleValue) }
+        return "\(v)"
+      }.joined(separator: "  ")
       lines.append(String(format: L("monLoad"), s))
     }
     if let thermal = json["thermal"] as? [String: Any],
@@ -250,9 +274,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       mi.title = i < lines.count ? lines[i] : " "
       mi.isHidden = i >= max(lines.count, 1)
     }
+    // Compact bar: RAM% · disk free
+    var bar = ""
     if let mem = cachedMetrics?["memory"] as? [String: Any],
        let pct = mem["usedPercent"] as? NSNumber {
-      statusItem.button?.title = " \(Int(pct.doubleValue))%"
+      bar = String(format: " %.0f%%", pct.doubleValue)
+    }
+    if let vol = cachedMetrics?["volume"] as? [String: Any],
+       let free = vol["free"] as? String {
+      bar += bar.isEmpty ? " \(free)" : " · \(free)"
+    }
+    if !bar.isEmpty {
+      statusItem.button?.title = bar
       statusItem.button?.imagePosition = .imageLeading
     }
   }
@@ -278,25 +311,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
-  // MARK: - Scan
-
-  @objc private func runScan() {
+  /// Quick clean: safe/moderate defaults, no picker / no confirm.
+  @objc private func runQuickClean() {
+    guard Self.resolveMacctl() != nil else {
+      alert(L("notFound"), L("installFirst"))
+      return
+    }
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
-      let r = Self.runMacctl(["scan", "--json"])
+      let cats = "trash,temp,finder,browser,user-cache,user-logs,homebrew"
+      let r = Self.runMacctl(["clean", "-y", "-a", "--categories", cats])
       DispatchQueue.main.async {
         self.setBusy(false)
-        if let summary = Self.parseScan(r) {
-          let msg = String(format: L("scanHint"), Self.formatBytes(summary.totalBytes), summary.totalItems)
-          self.alert(L("scanDone"), msg)
+        let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        if r.ok {
+          self.alert(L("quickDone"), body.isEmpty ? L("quickDone") : String(body.suffix(600)))
         } else {
-          self.alert(L("scanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
+          self.alert(L("cleanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
         }
+        self.refreshMetricsAsync()
       }
     }
   }
 
-  /// In-app select → confirm → clean. No Terminal (avoids repeated TCC prompts).
+  /// Clean with category picker (sensitive choice) → confirm → delete.
   @objc private func runCleanFlow() {
     guard Self.resolveMacctl() != nil else {
       alert(L("notFound"), L("installFirst"))

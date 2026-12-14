@@ -1682,8 +1682,12 @@ function summarize(items) {
 		...v
 	})).sort((a, b) => b.size - a.size);
 }
-// src/lib/size.ts
-function formatSize(bytes) {
+function roundMetric(n, decimals = 1) {
+	if (!Number.isFinite(n)) return 0;
+	const f = 10 ** Math.max(0, decimals);
+	return Math.round(n * f) / f;
+}
+function formatSize(bytes, decimals = 1) {
 	if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
 	const units = [
 		"B",
@@ -1698,7 +1702,11 @@ function formatSize(bytes) {
 		n /= 1024;
 		i++;
 	}
-	return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+	if (i === 0) return `${Math.round(n)} ${units[i]}`;
+	return `${roundMetric(n, decimals)} ${units[i]}`;
+}
+function formatPercent(n, decimals = 1) {
+	return `${roundMetric(n, decimals)}%`;
 }
 // src/commands/shared.ts
 function shortPath(p) {
@@ -2242,16 +2250,15 @@ async function runSystem(opts) {
 }
 // src/lib/metrics.ts
 /**
-* Memory / thermal metrics inspired by open-source monitors such as
-* exelban/stats (MIT) — independent implementation via public macOS tools
-* (vm_stat, sysctl, ioreg, pmset). No SMC private API / no root required.
+* Memory / CPU / GPU / disk / thermal — Stats-inspired (MIT), independent
+* implementation via public tools. No root / no private SMC.
 */
-function sh(cmd, args, timeout = 3e3) {
+function sh(cmd, args, timeout = 5e3) {
 	try {
 		return execFileSync(cmd, args, {
 			encoding: "utf8",
 			timeout,
-			maxBuffer: 2097152
+			maxBuffer: 4194304
 		}).trim();
 	} catch {
 		return "";
@@ -2314,11 +2321,92 @@ function getMemoryMetrics() {
 		appBytes,
 		wiredBytes,
 		compressedBytes,
-		usedPercent: totalBytes > 0 ? Math.round(usedBytes / totalBytes * 1e3) / 10 : 0,
+		usedPercent: totalBytes > 0 ? roundMetric(usedBytes / totalBytes * 100) : 0,
 		pressure: pressureFromRaw(Number.isFinite(pressureRaw) ? pressureRaw : 0),
 		pressureRaw: Number.isFinite(pressureRaw) ? pressureRaw : -1,
 		swapTotalBytes: swap.total,
 		swapUsedBytes: swap.used
+	};
+}
+/**
+* CPU %. Fast path: sum of `ps %cpu` / ncpu (menu-friendly).
+* Accurate path (`accurate=true`): `top -l 2` (~1s).
+*/
+function getCpuMetrics(accurate = false) {
+	if (accurate) {
+		const last = [...sh("/usr/bin/top", [
+			"-l",
+			"2",
+			"-n",
+			"0",
+			"-s",
+			"0"
+		], 8e3).matchAll(/CPU usage:\s*([\d.]+)%\s*user,\s*([\d.]+)%\s*sys,\s*([\d.]+)%\s*idle/gi)].at(-1);
+		if (last) {
+			const user = roundMetric(Number(last[1]));
+			const sys = roundMetric(Number(last[2]));
+			const idle = roundMetric(Number(last[3]));
+			return {
+				userPercent: user,
+				sysPercent: sys,
+				idlePercent: idle,
+				usedPercent: roundMetric(Math.max(0, 100 - idle))
+			};
+		}
+	}
+	const ncpu = Math.max(1, Number(sh("/usr/sbin/sysctl", ["-n", "hw.logicalcpu"]) || "1"));
+	const ps = sh("/bin/ps", [
+		"-A",
+		"-o",
+		"%cpu="
+	]);
+	let sum = 0;
+	for (const line of ps.split("\n")) {
+		const v = Number(line.trim());
+		if (Number.isFinite(v)) sum += v;
+	}
+	const used = roundMetric(Math.min(100, sum / ncpu));
+	return {
+		usedPercent: used,
+		userPercent: used,
+		sysPercent: 0,
+		idlePercent: roundMetric(Math.max(0, 100 - used))
+	};
+}
+/** GPU util from IOAccelerator PerformanceStatistics when present. */
+function getGpuMetrics() {
+	const text = sh("/usr/sbin/ioreg", [
+		"-r",
+		"-d",
+		"1",
+		"-w",
+		"0",
+		"-c",
+		"IOAccelerator"
+	]);
+	const device = text.match(/"Device Utilization %"\s*=\s*([\d.]+)/);
+	const renderer = text.match(/"Renderer Utilization %"\s*=\s*([\d.]+)/);
+	const tiler = text.match(/"Tiler Utilization %"\s*=\s*([\d.]+)/);
+	const parse = (m) => m ? roundMetric(Number(m[1])) : null;
+	return {
+		usedPercent: parse(device),
+		rendererPercent: parse(renderer),
+		tilerPercent: parse(tiler)
+	};
+}
+function getDiskMetrics(path = "/") {
+	const lines = sh("/bin/df", ["-k", path]).split("\n").filter(Boolean);
+	const parts = (lines[lines.length - 1] ?? "").split(/\s+/);
+	const totalK = Number(parts[1]) || 0;
+	const usedK = Number(parts[2]) || 0;
+	const availK = Number(parts[3]) || 0;
+	const totalBytes = totalK * 1024;
+	const usedBytes = usedK * 1024;
+	return {
+		totalBytes,
+		usedBytes,
+		freeBytes: availK * 1024,
+		usedPercent: totalBytes > 0 ? roundMetric(usedBytes / totalBytes * 100) : 0
 	};
 }
 function getThermalMetrics() {
@@ -2326,8 +2414,7 @@ function getThermalMetrics() {
 	const therm = sh("/usr/bin/pmset", ["-g", "therm"]);
 	for (const line of therm.split("\n")) {
 		const t = line.trim();
-		if (!t) continue;
-		if (/No .+ has been recorded/i.test(t)) continue;
+		if (!t || /No .+ has been recorded/i.test(t)) continue;
 		notes.push(t.replace(/^Note:\s*/i, ""));
 	}
 	let batteryCelsius = null;
@@ -2337,9 +2424,9 @@ function getThermalMetrics() {
 		"AppleSmartBattery",
 		"-l"
 	]).match(/"Temperature"\s*=\s*(\d+)/);
-	if (m) batteryCelsius = Math.round(Number(m[1]) / 10) / 10;
+	if (m) batteryCelsius = roundMetric(Number(m[1]) / 100);
 	const parts = [];
-	if (batteryCelsius != null) parts.push(`Battery ${batteryCelsius.toFixed(1)}°C`);
+	if (batteryCelsius != null) parts.push(`Battery ${batteryCelsius}°C`);
 	if (notes.length) parts.push(notes[0]);
 	if (!parts.length) parts.push("Nominal");
 	return {
@@ -2348,17 +2435,32 @@ function getThermalMetrics() {
 		summary: parts.join(" · ")
 	};
 }
-function getSystemMetrics() {
+function getSystemMetrics(opts = {}) {
 	const la = loadavg();
 	return {
 		memory: getMemoryMetrics(),
+		cpu: getCpuMetrics(!!opts.accurateCpu),
+		gpu: getGpuMetrics(),
+		disk: getDiskMetrics("/"),
 		thermal: getThermalMetrics(),
 		loadAvg: [
-			Math.round(la[0] * 100) / 100,
-			Math.round(la[1] * 100) / 100,
-			Math.round(la[2] * 100) / 100
+			roundMetric(la[0]),
+			roundMetric(la[1]),
+			roundMetric(la[2])
 		],
 		uptimeSeconds: Math.floor(uptime())
+	};
+}
+/** Compact labels for menu / JSON consumers. */
+function metricsSummaryLabels(m) {
+	return {
+		diskFree: formatSize(m.disk.freeBytes),
+		diskUsedPercent: m.disk.usedPercent,
+		cpuPercent: m.cpu.usedPercent,
+		gpuPercent: m.gpu.usedPercent,
+		ramPercent: m.memory.usedPercent,
+		ramUsed: formatSize(m.memory.usedBytes),
+		ramTotal: formatSize(m.memory.totalBytes)
 	};
 }
 // src/commands/monitor.ts
@@ -2382,7 +2484,8 @@ function pressureLabel(p, zh) {
 }
 function runMonitor(opts = {}) {
 	const p = getPlatformInfo();
-	const metrics = getSystemMetrics();
+	const metrics = getSystemMetrics({ accurateCpu: !!opts.accurate });
+	const labels = metricsSummaryLabels(metrics);
 	let load = "";
 	try {
 		load = execFileSync("/usr/bin/uptime", { encoding: "utf8" }).trim();
@@ -2400,6 +2503,7 @@ function runMonitor(opts = {}) {
 		topCpu,
 		topMem,
 		metrics,
+		summary: labels,
 		memory: {
 			total: formatSize(metrics.memory.totalBytes),
 			used: formatSize(metrics.memory.usedBytes),
@@ -2408,6 +2512,13 @@ function runMonitor(opts = {}) {
 			pressure: metrics.memory.pressure,
 			swapUsed: formatSize(metrics.memory.swapUsedBytes),
 			swapTotal: formatSize(metrics.memory.swapTotalBytes)
+		},
+		cpu: metrics.cpu,
+		gpu: metrics.gpu,
+		volume: {
+			free: formatSize(metrics.disk.freeBytes),
+			total: formatSize(metrics.disk.totalBytes),
+			usedPercent: metrics.disk.usedPercent
 		},
 		thermal: metrics.thermal,
 		loadAvg: metrics.loadAvg
@@ -2422,12 +2533,16 @@ function runMonitor(opts = {}) {
 	console.log(chalk.dim("─".repeat(48)));
 	console.log(`${p.chipName} · ${p.arch} · macOS ${p.version}`);
 	if (load) console.log(load);
-	console.log(chalk.cyan(zh ? "\n内存（Stats 风格估算）" : "\nMemory (Stats-style estimate)"));
-	console.log(`  ${metrics.memory.usedPercent}%  ${formatSize(metrics.memory.usedBytes)} / ${formatSize(metrics.memory.totalBytes)}  ${zh ? "压力" : "pressure"}: ${pressureLabel(metrics.memory.pressure, zh)}`);
-	console.log(chalk.dim(`  app ${formatSize(metrics.memory.appBytes)} · wired ${formatSize(metrics.memory.wiredBytes)} · compressed ${formatSize(metrics.memory.compressedBytes)} · swap ${formatSize(metrics.memory.swapUsedBytes)}/${formatSize(metrics.memory.swapTotalBytes)}`));
+	console.log(chalk.cyan(zh ? "\n概览" : "\nOverview"));
+	console.log(`  Disk  ${labels.diskFree} free  (${formatPercent(labels.diskUsedPercent)} used)`);
+	console.log(`  CPU   ${formatPercent(labels.cpuPercent)}`);
+	console.log(`  GPU   ${labels.gpuPercent == null ? "n/a" : formatPercent(labels.gpuPercent)}`);
+	console.log(`  RAM   ${formatPercent(labels.ramPercent)}  ${labels.ramUsed} / ${labels.ramTotal}`);
+	console.log(chalk.cyan(zh ? "\n内存细节" : "\nMemory detail"));
+	console.log(`  ${zh ? "压力" : "pressure"}: ${pressureLabel(metrics.memory.pressure, zh)}  ·  swap ${formatSize(metrics.memory.swapUsedBytes)}/${formatSize(metrics.memory.swapTotalBytes)}`);
+	console.log(chalk.dim(`  app ${formatSize(metrics.memory.appBytes)} · wired ${formatSize(metrics.memory.wiredBytes)} · compressed ${formatSize(metrics.memory.compressedBytes)}`));
 	console.log(chalk.cyan(zh ? "\n温度 / 热状态" : "\nThermal"));
 	console.log(`  ${metrics.thermal.summary}`);
-	console.log(chalk.dim(zh ? "  （CPU 核心温度需 SMC，与 Stats 类似；此处用电池温度 + pmset 热状态，无需 root）" : "  (CPU die °C needs SMC like Stats; battery + pmset therm, no root)"));
 	console.log(chalk.cyan(zh ? "\n负载" : "\nLoad"));
 	console.log(`  ${metrics.loadAvg.join("  ")}`);
 	console.log(chalk.cyan(zh ? "\n磁盘" : "\nDisk"));
@@ -2709,7 +2824,7 @@ async function runMenubar(opts = {}) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.1.3");
+program.name("macctl").description(t("cli.description")).version("0.1.4");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -2728,7 +2843,7 @@ program.command("scan").description(t("cmd.scan")).option("-c, --category <id>",
 program.command("analyze").alias("disk").description(t("cmd.analyze")).option("--json", t("opt.json")).action(async (opts) => {
 	await runAnalyze(opts);
 });
-program.command("status").alias("monitor").description(t("cmd.status")).option("--json", t("opt.json")).action((opts) => {
+program.command("status").alias("monitor").description(t("cmd.status")).option("--json", t("opt.json")).option("--accurate", "slower CPU sample via top").action((opts) => {
 	runMonitor(opts);
 });
 program.command("uninstall").description(t("cmd.uninstall")).option("--leftovers-only", "leftovers only").option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).action(async (opts) => {

@@ -1,4 +1,13 @@
-export function formatSize(bytes: number): string {
+/** Max fraction digits for human sizes / percents in UI. */
+export const METRICS_DECIMALS = 1;
+
+export function roundMetric(n: number, decimals = METRICS_DECIMALS): number {
+  if (!Number.isFinite(n)) return 0;
+  const f = 10 ** Math.max(0, decimals);
+  return Math.round(n * f) / f;
+}
+
+export function formatSize(bytes: number, decimals = METRICS_DECIMALS): string {
   if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   let n = bytes;
@@ -7,5 +16,10 @@ export function formatSize(bytes: number): string {
     n /= 1024;
     i++;
   }
-  return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+  if (i === 0) return `${Math.round(n)} ${units[i]}`;
+  return `${roundMetric(n, decimals)} ${units[i]}`;
+}
+
+export function formatPercent(n: number, decimals = METRICS_DECIMALS): string {
+  return `${roundMetric(n, decimals)}%`;
 }
