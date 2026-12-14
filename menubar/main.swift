@@ -814,8 +814,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       return ProcResult(ok: false, stdout: "", stderr: error.localizedDescription)
     }
     let stdout = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    let stderr = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-    return ProcResult(ok: p.terminationStatus == 0, stdout: stdout, stderr: stderr)
+    var stderr = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let status = p.terminationStatus
+    // 137 = SIGKILL — common when stripped/broken Node signature on Apple Silicon
+    if status != 0, stdout.isEmpty, stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      if status == 137 || p.terminationReason == .uncaughtSignal {
+        stderr = L("engineKilled")
+      } else {
+        stderr = String(format: L("engineExit"), status)
+      }
+    }
+    return ProcResult(ok: status == 0, stdout: stdout, stderr: stderr)
   }
 
   static func formatBytes(_ n: Int64) -> String {

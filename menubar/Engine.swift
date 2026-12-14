@@ -1,8 +1,8 @@
 import Foundation
 
-/// Slim Release zip ships `cli.cjs` only. Fetch one arch-matched Node once into
-/// Application Support — **never** use Homebrew `/opt/homebrew/bin/node` for the menu bar
-/// (that binary gets its own TCC identity and re-prompts on Apple Silicon).
+/// Slim Release zip ships `cli.cjs` only. Fetch one arch-matched Node once.
+/// Never `strip` official Node builds — that breaks the code signature and macOS
+/// **SIGKILL**s the binary on Apple Silicon (Clean failed → empty).
 enum EngineBootstrap {
   static let defaultNodeVersion = "v22.12.0"
   private static let supportDirName = "com.shellingfordh.macctl.menubar"
@@ -27,11 +27,10 @@ enum EngineBootstrap {
     supportRuntimeDir.appendingPathComponent("node")
   }
 
-  /// Prefer writing Helpers inside the .app when the bundle is user-writable (~/Applications).
   static var bundleHelperNodeURL: URL? {
     guard let helpers = Bundle.main.executableURL?
-      .deletingLastPathComponent() // MacOS
-      .deletingLastPathComponent() // Contents
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
       .appendingPathComponent("Helpers", isDirectory: true) else { return nil }
     return helpers.appendingPathComponent("macctl-node")
   }
@@ -51,29 +50,47 @@ enum EngineBootstrap {
     return n
   }
 
-  /// App-owned Node only — excludes Homebrew /usr/local (avoids per-click TCC on M chips).
+  /// App-owned Node only (not Homebrew). Must actually run (`-e` probe).
   static func existingNode() -> String? {
     let fm = FileManager.default
-    if let helper = bundleHelperNodeURL?.path, fm.isExecutableFile(atPath: helper) {
-      return helper
+    let candidates: [String] = [
+      bundleHelperNodeURL?.path,
+      supportNodeURL.path,
+      "\(NSHomeDirectory())/.macctl/runtime/bin/node",
+    ].compactMap { $0 }
+
+    for path in candidates {
+      guard fm.isExecutableFile(atPath: path), !isHomebrewNode(path) else { continue }
+      if nodeRuns(path) { return path }
+      // Broken signature / SIGKILL leftover — remove and re-fetch
+      try? fm.removeItem(atPath: path)
     }
-    if fm.isExecutableFile(atPath: supportNodeURL.path) {
-      return supportNodeURL.path
-    }
-    // install.sh portable runtime (still app-ish, absolute path)
-    let home = NSHomeDirectory()
-    let macctlRuntime = "\(home)/.macctl/runtime/bin/node"
-    if fm.isExecutableFile(atPath: macctlRuntime) { return macctlRuntime }
-    if let pinned = try? String(contentsOfFile: "\(home)/.macctl/node-path", encoding: .utf8) {
+
+    if let pinned = try? String(contentsOfFile: "\(NSHomeDirectory())/.macctl/node-path", encoding: .utf8) {
       let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
-      // Skip Homebrew paths even if pinned
-      if fm.isExecutableFile(atPath: p), !isHomebrewNode(p) { return p }
+      if fm.isExecutableFile(atPath: p), !isHomebrewNode(p), nodeRuns(p) { return p }
     }
     return nil
   }
 
   private static func isHomebrewNode(_ path: String) -> Bool {
     path.contains("/opt/homebrew/") || path.contains("/usr/local/Cellar/") || path.hasPrefix("/usr/local/bin/node")
+  }
+
+  /// Returns false when macOS SIGKILLs a signature-broken Node (exit 137).
+  static func nodeRuns(_ path: String) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = ["-e", "process.exit(0)"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do {
+      try p.run()
+      p.waitUntilExit()
+      return p.terminationStatus == 0
+    } catch {
+      return false
+    }
   }
 
   private static func downloadPortableNode() throws {
@@ -107,31 +124,20 @@ enum EngineBootstrap {
     if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
     try fm.copyItem(at: src, to: dest)
     try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
-    strip(dest)
+    // Do NOT strip — keeps Node.js code signature intact (required on Apple Silicon)
     clearQuarantine(dest)
     clearQuarantine(supportRuntimeDir)
+    guard nodeRuns(dest.path) else { throw EngineError.installFailed }
 
-    // Best-effort: also place inside .app Helpers for stronger TCC association
     if let helper = bundleHelperNodeURL {
       let dir = helper.deletingLastPathComponent()
       try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
       try? fm.removeItem(at: helper)
       try? fm.copyItem(at: dest, to: helper)
       try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
-      strip(helper)
       clearQuarantine(helper)
       clearQuarantine(dir)
     }
-  }
-
-  private static func strip(_ url: URL) {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/strip")
-    p.arguments = ["-x", url.path]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    try? p.run()
-    p.waitUntilExit()
   }
 
   private static func clearQuarantine(_ url: URL) {
