@@ -378,8 +378,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Quick clean: safe/moderate defaults, no picker / no confirm.
   @objc private func runQuickClean() {
-    guard Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
-      alert(L("notFound"), L("installFirstDetail"))
+    guard Self.bundledEntry() != nil || Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
+      alert(L("notFound"), L("appCorrupt"))
       return
     }
     setBusy(true)
@@ -401,8 +401,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Clean with category picker (sensitive choice) → confirm → delete.
   @objc private func runCleanFlow() {
-    guard Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
-      alert(L("notFound"), L("installFirstDetail"))
+    guard Self.bundledEntry() != nil || Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
+      alert(L("notFound"), L("appCorrupt"))
       return
     }
     setBusy(true)
@@ -658,7 +658,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     FileManager.default.fileExists(atPath: path)
   }
 
+  /// Bundled inside MacctlMenu.app — preferred. App is a separate product from Terminal CLI.
+  private static func bundledNode() -> String? {
+    guard let res = Bundle.main.resourceURL else { return nil }
+    #if arch(arm64)
+    let name = "node-darwin-arm64"
+    #else
+    let name = "node-darwin-x64"
+    #endif
+    let path = res.appendingPathComponent("runtime/\(name)").path
+    return isExec(path) ? path : nil
+  }
+
+  private static func bundledEntry() -> String? {
+    guard let res = Bundle.main.resourceURL else { return nil }
+    let cjs = res.appendingPathComponent("macctl/cli.cjs").path
+    if fileExists(cjs) { return cjs }
+    let mjs = res.appendingPathComponent("macctl/dist/index.mjs").path
+    return fileExists(mjs) ? mjs : nil
+  }
+
   private static func resolveNode() -> String? {
+    if let n = bundledNode() { return n }
     let home = NSHomeDirectory()
     if let pinned = try? String(contentsOfFile: "\(home)/.macctl/node-path", encoding: .utf8) {
       let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -671,7 +692,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       "/usr/bin/node",
     ]
     for c in candidates where isExec(c) { return c }
-    // Login shell (nvm / fnm / asdf) — last resort
     let r = runRaw("/bin/zsh", ["-lc", "command -v node"], path: enrichedPath())
     let path = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     if r.ok, !path.isEmpty, isExec(path) { return path }
@@ -679,6 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private static func resolveEntryMjs() -> String? {
+    if let e = bundledEntry() { return e }
     let home = NSHomeDirectory()
     if let pinned = try? String(contentsOfFile: "\(home)/.macctl/entry-mjs", encoding: .utf8) {
       let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -691,15 +712,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       "\(home)/.npm-global/lib/node_modules/macctl/dist/index.mjs",
     ]
     for c in candidates where fileExists(c) { return c }
-    // Follow `macctl` on PATH: may be the mjs itself or a symlink into node_modules
     let which = runRaw("/bin/zsh", ["-lc", "command -v macctl"], path: enrichedPath())
     var path = which.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     if which.ok, !path.isEmpty {
       if let real = try? FileManager.default.destinationOfSymbolicLink(atPath: path) {
-        path = (real as NSString).isAbsolutePath ? real : ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(real)
+        path = (real as NSString).isAbsolutePath
+          ? real
+          : ((path as NSString).deletingLastPathComponent as NSString).appendingPathComponent(real)
       }
       if path.hasSuffix("index.mjs"), fileExists(path) { return path }
-      // npm bin shim near package
       let nearby = (path as NSString).deletingLastPathComponent + "/../lib/node_modules/macctl/dist/index.mjs"
       let normalized = URL(fileURLWithPath: nearby).standardizedFileURL.path
       if fileExists(normalized) { return normalized }
@@ -723,22 +744,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private static func runMacctl(_ args: [String]) -> ProcResult {
-    // Mature path: absolute node + index.mjs (works from menu bar on Intel & Apple Silicon)
-    if let node = resolveNode(), let mjs = resolveEntryMjs() {
-      let r = runRaw(node, [mjs] + args, path: enrichedPath())
+    // 1) App-bundled Node + cli.cjs (standalone — no Terminal CLI install)
+    // 2) Optional system / install.sh CLI as fallback
+    if let node = resolveNode(), let entry = resolveEntryMjs() {
+      let r = runRaw(node, [entry] + args, path: enrichedPath())
       if r.ok || !isNodeEnvError(r) { return r }
     }
-    // Fallback: wrapper / npm shim with enriched PATH
     guard let bin = resolveMacctl() else {
-      return ProcResult(ok: false, stdout: "", stderr: L("installFirstDetail"))
+      return ProcResult(ok: false, stdout: "", stderr: L("appCorrupt"))
     }
     let r = runRaw(bin, args, path: enrichedPath())
     if !r.ok, isNodeEnvError(r) {
       return ProcResult(ok: false, stdout: r.stdout, stderr: L("cliNodeMissing"))
-    }
-    if !r.ok, r.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-       r.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-      return ProcResult(ok: false, stdout: "", stderr: L("installFirstDetail"))
     }
     return r
   }

@@ -9,3 +9,4 @@ coverage/
 *.tsbuildinfo
 .maccleanerrc.bak
 menubar/AppIcon.iconset/
+menubar/.cache/

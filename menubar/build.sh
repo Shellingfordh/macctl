@@ -49,8 +49,10 @@ mkdir -p "$OUT/Contents/Resources"
 if [[ -f "$ROOT/AppIcon.icns" ]]; then
   cp "$ROOT/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 fi
+# Self-contained CLI inside the app (separate from Terminal install.sh CLI)
+bash "$ROOT/bundle-cli.sh" "$OUT"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.9" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.9" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.2.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.2.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
-echo "✓ $OUT"
+echo "✓ $OUT (standalone app — no external CLI required)"

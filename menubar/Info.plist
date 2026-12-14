@@ -9,9 +9,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.shellingfordh.macctl.menubar</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.9</string>
+	<string>0.2.0</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.9</string>
+	<string>0.2.0</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIconName</key>
@@ -27,6 +27,6 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>macctl opens Terminal for interactive cleanup.</string>
+	<string>macctl may use system services for cleanup inside the app.</string>
 </dict>
 </plist>

@@ -212,11 +212,12 @@ if ! install_menubar_release; then
   fi
 fi
 
-green "✓ macctl installed"
-echo "  run:     macctl"
-echo "  menubar: open -a \"$MENU_DEST\""
+green "✓ macctl CLI installed"
+echo "  cli:     macctl"
+echo "  menubar: open -a \"$MENU_DEST\"   # standalone app (bundled engine)"
 echo "  update:  macctl update"
 echo "  path:    $BIN_DIR/macctl"
+dim "Note: MacctlMenu.app and the Terminal CLI are separate products."
 if ! command -v macctl >/dev/null 2>&1; then
   dim "Open a new terminal, or: export PATH=\"$BIN_DIR:\$PATH\""
 fi

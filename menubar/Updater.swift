@@ -57,18 +57,7 @@ enum AutoUpdater {
       try fm.removeItem(at: dest)
     }
     try fm.copyItem(at: appURL, to: dest)
-
-    // Refresh CLI (install.sh pulls latest main + dist); ignore failure — app zip is enough
-    let install = Process()
-    install.executableURL = URL(fileURLWithPath: "/bin/bash")
-    install.arguments = [
-      "-c",
-      "curl -fsSL https://raw.githubusercontent.com/\(repo)/main/install.sh | bash >/dev/null 2>&1",
-    ]
-    install.standardOutput = FileHandle.nullDevice
-    install.standardError = FileHandle.nullDevice
-    try? install.run()
-    install.waitUntilExit()
+    // App zip is self-contained (bundled Node + CLI). Terminal CLI is a separate product.
 
     DispatchQueue.main.async {
       relaunch(from: dest)
