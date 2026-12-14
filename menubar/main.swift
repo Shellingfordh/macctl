@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
 private let launchAgentLabel = "com.shellingfordh.macctl.menubar"
 private let launchAgentPath = NSHomeDirectory() + "/Library/LaunchAgents/\(launchAgentLabel).plist"
@@ -236,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy))
     menu.addItem(.separator())
     startAtLoginItem = item(L("startAtLogin"), #selector(toggleStartAtLogin), enabled: true)
-    startAtLoginItem.state = isStartAtLoginEnabled() ? .on : .off
+    applyStartAtLoginCheckmark()
     menu.addItem(startAtLoginItem)
     menu.addItem(.separator())
     menu.addItem(item(L("quit"), #selector(quit), enabled: true))
@@ -411,15 +412,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     alert(L("doctor"), r.ok ? r.stdout : r.stderr)
   }
 
-  // MARK: - Start at Login
+  // MARK: - Start at Login (SMAppService → System Settings Login Items)
 
   @objc private func toggleStartAtLogin() {
-    if isStartAtLoginEnabled() { disableStartAtLogin() } else { enableStartAtLogin() }
+    if isStartAtLoginWanted() {
+      disableStartAtLogin()
+    } else {
+      enableStartAtLogin()
+    }
     rebuildMenu()
   }
 
+  /// Checked / mixed when registered (even if Settings approval still pending).
+  private func isStartAtLoginWanted() -> Bool {
+    if #available(macOS 13.0, *) {
+      let s = SMAppService.mainApp.status
+      return s == .enabled || s == .requiresApproval
+    }
+    return FileManager.default.fileExists(atPath: launchAgentPath)
+  }
+
+  /// True only when the system will actually launch us at login.
   private func isStartAtLoginEnabled() -> Bool {
-    FileManager.default.fileExists(atPath: launchAgentPath)
+    if #available(macOS 13.0, *) {
+      return SMAppService.mainApp.status == .enabled
+    }
+    return FileManager.default.fileExists(atPath: launchAgentPath)
+  }
+
+  private func applyStartAtLoginCheckmark() {
+    if #available(macOS 13.0, *) {
+      switch SMAppService.mainApp.status {
+      case .enabled:
+        startAtLoginItem.state = .on
+      case .requiresApproval:
+        startAtLoginItem.state = .mixed
+      default:
+        startAtLoginItem.state = .off
+      }
+      return
+    }
+    startAtLoginItem.state = isStartAtLoginEnabled() ? .on : .off
   }
 
   private func enableStartAtLogin() {
@@ -428,13 +461,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       alert(L("error"), L("appPath"))
       return
     }
+    // Prefer official Login Item API (shows in System Settings; no password).
+    if #available(macOS 13.0, *) {
+      removeLegacyLaunchAgent()
+      do {
+        try SMAppService.mainApp.register()
+      } catch {
+        // Already registered is fine — fall through to status check
+      }
+      switch SMAppService.mainApp.status {
+      case .enabled:
+        alert(L("loginOk"), L("loginEnabled"))
+      case .requiresApproval:
+        SMAppService.openSystemSettingsLoginItems()
+        alert(L("loginOk"), L("loginNeedsApproval"))
+      case .notFound:
+        alert(L("error"), L("loginNotFound"))
+      default:
+        alert(L("error"), L("loginFailed"))
+      }
+      return
+    }
+    // macOS 12 fallback: user LaunchAgent (won't appear under Login Items)
     writeLaunchAgent(appPath: appPath)
-    _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
-    _ = Self.run("/bin/launchctl", ["load", "-w", launchAgentPath])
+    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(launchAgentLabel)"])
+    _ = Self.run("/bin/launchctl", ["bootstrap", "gui/\(getuid())", launchAgentPath])
+    alert(L("loginOk"), L("loginLegacy"))
   }
 
   private func disableStartAtLogin() {
-    _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
+    if #available(macOS 13.0, *) {
+      do { try SMAppService.mainApp.unregister() } catch {}
+    }
+    removeLegacyLaunchAgent()
+  }
+
+  private func removeLegacyLaunchAgent() {
+    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(launchAgentLabel)"])
     try? FileManager.default.removeItem(atPath: launchAgentPath)
   }
 

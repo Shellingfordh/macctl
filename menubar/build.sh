@@ -24,6 +24,7 @@ compile() {
     -o "$dest"
     -framework AppKit
     -framework Foundation
+    -framework ServiceManagement
   )
   if [[ -n "$SDK" ]]; then
     args+=(-sdk "$SDK")
@@ -44,7 +45,7 @@ file "$OUT/Contents/MacOS/MacctlMenu"
 
 cp "$ROOT/Info.plist" "$OUT/Contents/Info.plist"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.5" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.5" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.6" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.6" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
 echo "✓ $OUT"
