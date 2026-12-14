@@ -34,10 +34,13 @@ export const P = {
   firefox: join(HOME, 'Library', 'Caches', 'Firefox', 'Profiles'),
   arc: join(HOME, 'Library', 'Caches', 'company.thebrowser.Browser'),
   edge: join(HOME, 'Library', 'Caches', 'com.microsoft.edgemac'),
+  edgeAlt: join(HOME, 'Library', 'Caches', 'Microsoft Edge'),
   brave: join(HOME, 'Library', 'Caches', 'BraveSoftware', 'Brave-Browser'),
   chromium: join(HOME, 'Library', 'Caches', 'Chromium'),
   opera: join(HOME, 'Library', 'Caches', 'com.operasoftware.Opera'),
   vivaldi: join(HOME, 'Library', 'Caches', 'Vivaldi'),
+  /** from autocleanmac */
+  tor: join(HOME, 'Library', 'Caches', 'TorBrowser-Data'),
 
   npm: join(HOME, '.npm', '_cacache'),
   yarn: join(HOME, 'Library', 'Caches', 'Yarn'),
@@ -45,6 +48,8 @@ export const P = {
   bun: join(HOME, '.bun', 'install', 'cache'),
   pip: join(HOME, '.cache', 'pip'),
   poetry: join(HOME, 'Library', 'Caches', 'pypoetry'),
+  pipenv: join(HOME, '.cache', 'pipenv'),
+  virtualenvs: join(HOME, '.local', 'share', 'virtualenvs'),
   cargo: join(HOME, '.cargo', 'registry'),
   cargoGit: join(HOME, '.cargo', 'git'),
   goBuild: join(HOME, 'Library', 'Caches', 'go-build'),
@@ -64,6 +69,9 @@ export const P = {
 
   adobeMedia: join(HOME, 'Library', 'Application Support', 'Adobe', 'Common', 'Media Cache Files'),
   adobeCache: join(HOME, 'Library', 'Caches', 'Adobe'),
+  adobePhotoshop: join(HOME, 'Library', 'Caches', 'Adobe', 'Photoshop'),
+  adobePremiere: join(HOME, 'Library', 'Caches', 'Adobe', 'Premiere Pro'),
+  adobeAfterEffects: join(HOME, 'Library', 'Caches', 'Adobe', 'After Effects'),
   steam: join(HOME, 'Library', 'Application Support', 'Steam', 'appcache'),
   discord: join(HOME, 'Library', 'Application Support', 'discord', 'Cache'),
   spotify: join(HOME, 'Library', 'Caches', 'com.spotify.client'),
@@ -75,14 +83,23 @@ export const P = {
   obsidian: join(HOME, 'Library', 'Application Support', 'obsidian', 'Cache'),
   dropbox: join(HOME, 'Library', 'Caches', 'Dropbox'),
   gdrive: join(HOME, 'Library', 'Caches', 'com.google.drivefs'),
+  /** CN apps from autocleanmac — cache/logs only, never chat media */
+  wechatCache: join(HOME, 'Library', 'Containers', 'com.tencent.xinWeChat', 'Data', 'Library', 'Caches'),
+  wechatLogs: join(HOME, 'Library', 'Containers', 'com.tencent.xinWeChat', 'Data', 'Library', 'Logs'),
+  qqCache: join(HOME, 'Library', 'Containers', 'com.tencent.qq', 'Data', 'Library', 'Caches'),
+  wpsCache: join(HOME, 'Library', 'Containers', 'com.kingsoft.wpsoffice.mac', 'Data', 'Library', 'Caches'),
+  officeFileCache: join(HOME, 'Library', 'Group Containers', 'UBF8T346G9.Office', 'OfficeFileCache'),
+  crashReporter: join(HOME, 'Library', 'Application Support', 'CrashReporter'),
   quicklook: join(HOME, 'Library', 'Caches', 'com.apple.QuickLook.thumbnailcache'),
   fonts: join(HOME, 'Library', 'Caches', 'com.apple.ATS'),
+  loginItems: join(HOME, 'Library', 'Preferences', 'com.apple.loginitems.plist'),
 };
 
 /** Caches that belong to dedicated scanners — skip in generic user-cache sweep. */
 export const RESERVED_CACHE_NAMES = new Set([
   'Google', 'com.apple.Safari', 'Firefox', 'company.thebrowser.Browser',
-  'com.microsoft.edgemac', 'BraveSoftware', 'Chromium', 'com.operasoftware.Opera', 'Vivaldi',
+  'com.microsoft.edgemac', 'Microsoft Edge', 'BraveSoftware', 'Chromium',
+  'com.operasoftware.Opera', 'Vivaldi', 'TorBrowser-Data',
   'Yarn', 'CocoaPods', 'JetBrains', 'Homebrew', 'Adobe', 'Dropbox', 'com.google.drivefs',
   'com.spotify.client', 'us.zoom.xos', 'com.apple.QuickLook.thumbnailcache', 'com.apple.ATS',
 ]);

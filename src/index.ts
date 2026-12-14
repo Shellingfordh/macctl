@@ -83,6 +83,7 @@ program
   .option('--memory', 'purge')
   .option('--quicklook', 'Quick Look')
   .option('--spotlight', 'Spotlight')
+  .option('--login-cache', 'login items cache')
   .option('-d, --dry-run', t('opt.dryRun'))
   .option('-y, --yes', t('opt.yes'))
   .action(async (opts) => { await runSystem(opts); });

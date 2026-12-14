@@ -22,6 +22,7 @@ export async function runSystem(opts: {
   memory?: boolean;
   quicklook?: boolean;
   spotlight?: boolean;
+  loginCache?: boolean;
   dryRun?: boolean;
   yes?: boolean;
 }): Promise<void> {
@@ -64,9 +65,36 @@ export async function runSystem(opts: {
       },
     });
   }
+  if (opts.loginCache) {
+    // from autocleanmac optimize_mac — clear login items cache plists (user scope)
+    tasks.push({
+      name: 'Clear login items cache',
+      run: async () => {
+        const home = process.env.HOME || '';
+        const targets = [
+          `${home}/Library/Preferences/com.apple.loginitems.plist`,
+        ];
+        const { rm } = await import('fs/promises');
+        const { readdir } = await import('fs/promises');
+        const { join } = await import('path');
+        let n = 0;
+        for (const p of targets) {
+          try { await rm(p, { force: true }); n += 1; } catch { /* */ }
+        }
+        try {
+          const byHost = join(home, 'Library', 'Preferences', 'ByHost');
+          for (const name of await readdir(byHost)) {
+            if (!name.startsWith('com.apple.loginitems.')) continue;
+            try { await rm(join(byHost, name), { force: true }); n += 1; } catch { /* */ }
+          }
+        } catch { /* */ }
+        return { ok: true, out: `removed ${n} login-items cache file(s)` };
+      },
+    });
+  }
 
   if (!tasks.length) {
-    console.log(chalk.yellow('\n未指定维护任务。可用: --dns --purgeable --memory --quicklook --spotlight\n'));
+    console.log(chalk.yellow('\nNo tasks. Use: --dns --purgeable --memory --quicklook --spotlight --login-cache\n'));
     return;
   }
 

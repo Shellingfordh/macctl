@@ -136,6 +136,7 @@ macctl system --quicklook
 macctl system --spotlight      # 需管理员权限
 macctl system --memory         # sudo purge；不保证长期「加速」
 macctl system --purgeable
+macctl system --login-cache    # 清理登录项缓存 plist
 ```
 
 说明：macOS 自有内存压缩；`purge` 只是维护手段，不是魔法加速器。
@@ -169,11 +170,11 @@ Agent 应先展示计划，用户确认后再执行 `macctl clean -y`。
 | `trash` | 废纸篓 | safe |
 | `temp` | 临时文件 | safe |
 | `finder` | QuickLook / 字体缓存 / `.DS_Store` | safe |
-| `browser` | Chrome/Safari/Firefox/Edge/Brave/Arc… **仅缓存** | safe |
+| `browser` | Chrome/Safari/Firefox/Edge/Brave/Arc/Tor… **仅缓存** | safe |
 | `user-cache` | 其他 `~/Library/Caches` | moderate |
 | `user-logs` | 用户日志 | moderate |
-| `dev` | npm/yarn/pnpm/bun、pip、Cargo、Go、Xcode、Android、JetBrains… | moderate |
-| `apps` | Adobe/Steam/Teams/Discord/Spotify… | moderate |
+| `dev` | npm/yarn/pnpm/bun、pip/pipenv/poetry、Cargo、Go、Xcode、Android、JetBrains… | moderate |
+| `apps` | 微信/QQ/WPS/Office/Adobe/Steam/Teams/Discord/Spotify… | moderate |
 | `homebrew` | brew 缓存（双前缀感知） | moderate |
 | `launch-orphans` | 指向不存在程序的 LaunchAgents | moderate |
 | `installer` | 旧 DMG/PKG/ZIP | risky |
@@ -276,5 +277,6 @@ MIT © 2026
 - [georgekhananaev/spark-clean](https://github.com/georgekhananaev/spark-clean) — 风险分级与存储分析启发  
 - [leoAnimesh/OpenClean](https://github.com/leoAnimesh/OpenClean) — 可解释清理与恢复启发  
 - [mac-cleanup/mac-cleanup-py](https://github.com/mac-cleanup/mac-cleanup-py) — 模块化缓存路径  
+- [Shellingfordh/autocleanmac](https://github.com/Shellingfordh/autocleanmac) — 微信/QQ/WPS/Office/Tor、外置盘废纸篓、登录项缓存等路径（已去重整合；不搬危险的全盘 `rm` / 聊天媒体 md5 乱删）  
 
 macctl 是独立实现，不包含上述项目的 GPL / 专有代码拷贝。

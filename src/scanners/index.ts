@@ -49,15 +49,17 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
       return named([{ name: 'User Logs', path: P.logs, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true }]);
     case 'browser':
       return named([
-        { name: 'Chrome Cache', path: P.chrome, category: id, risk: 'safe', rebuildable: true, note: '不含 Cookie/密码' },
+        { name: 'Chrome Cache', path: P.chrome, category: id, risk: 'safe', rebuildable: true, note: 'no cookies/passwords' },
         { name: 'Safari Cache', path: P.safari, category: id, risk: 'safe', rebuildable: true },
         { name: 'Firefox Cache', path: P.firefox, category: id, risk: 'safe', rebuildable: true },
         { name: 'Arc Cache', path: P.arc, category: id, risk: 'safe', rebuildable: true },
         { name: 'Edge Cache', path: P.edge, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Edge Cache (alt)', path: P.edgeAlt, category: id, risk: 'safe', rebuildable: true },
         { name: 'Brave Cache', path: P.brave, category: id, risk: 'safe', rebuildable: true },
         { name: 'Chromium Cache', path: P.chromium, category: id, risk: 'safe', rebuildable: true },
         { name: 'Opera Cache', path: P.opera, category: id, risk: 'safe', rebuildable: true },
         { name: 'Vivaldi Cache', path: P.vivaldi, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Tor Browser Cache', path: P.tor, category: id, risk: 'safe', rebuildable: true },
       ]);
     case 'dev':
       return named([
@@ -67,6 +69,8 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'Bun cache', path: P.bun, category: id, risk: 'moderate', rebuildable: true },
         { name: 'pip cache', path: P.pip, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Poetry cache', path: P.poetry, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'pipenv cache', path: P.pipenv, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'virtualenvs', path: P.virtualenvs, category: id, risk: 'moderate', rebuildable: true, note: 'pipenv virtualenvs' },
         { name: 'Cargo registry', path: P.cargo, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Cargo git', path: P.cargoGit, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Go build cache', path: P.goBuild, category: id, risk: 'moderate', rebuildable: true },
@@ -76,7 +80,7 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'NuGet packages', path: P.nuget, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Composer cache', path: P.composer, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Xcode DerivedData', path: P.xcodeDerived, category: id, risk: 'moderate', rebuildable: true },
-        { name: 'Xcode Archives', path: P.xcodeArchives, category: id, risk: 'moderate', rebuildable: false, note: '归档可能需要保留' },
+        { name: 'Xcode Archives', path: P.xcodeArchives, category: id, risk: 'moderate', rebuildable: false, note: 'may need keep' },
         { name: 'Xcode Simulator Caches', path: P.xcodeSimCache, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Xcode DeviceSupport', path: P.xcodeDevice, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Android cache', path: P.androidCache, category: id, risk: 'moderate', rebuildable: true },
@@ -84,10 +88,19 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'JetBrains caches', path: P.jetbrainsCaches, category: id, risk: 'moderate', rebuildable: true },
         { name: 'JetBrains logs', path: P.jetbrainsLogs, category: id, risk: 'moderate', rebuildable: true },
       ]);
-    case 'apps':
-      return named([
+    case 'apps': {
+      const known = await named([
         { name: 'Adobe Media Cache', path: P.adobeMedia, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Adobe Cache', path: P.adobeCache, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Adobe Photoshop Cache', path: P.adobePhotoshop, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Adobe Premiere Cache', path: P.adobePremiere, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Adobe After Effects Cache', path: P.adobeAfterEffects, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'WeChat Cache', path: P.wechatCache, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true, note: 'cache only; chat media kept' },
+        { name: 'WeChat Logs', path: P.wechatLogs, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+        { name: 'QQ Cache', path: P.qqCache, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+        { name: 'WPS Cache', path: P.wpsCache, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+        { name: 'Office File Cache', path: P.officeFileCache, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'CrashReporter', path: P.crashReporter, category: id, risk: 'safe', rebuildable: true },
         { name: 'Steam appcache', path: P.steam, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Discord Cache', path: P.discord, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Spotify Cache', path: P.spotify, category: id, risk: 'moderate', rebuildable: true },
@@ -98,8 +111,12 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'Obsidian Cache', path: P.obsidian, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Dropbox Cache', path: P.dropbox, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Google Drive Cache', path: P.gdrive, category: id, risk: 'moderate', rebuildable: true },
-        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, note: '可能含媒体缓存，请确认' },
+        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, note: 'may include media cache' },
       ]);
+      const support = await scanAppSupportCaches();
+      const seen = new Set(known.map((i) => i.path));
+      return [...known, ...support.filter((i) => !seen.has(i.path))];
+    }
     case 'finder':
       return scanFinder();
     case 'installer':
@@ -126,8 +143,49 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
 }
 
 async function scanTemp(): Promise<CleanableItem[]> {
-  // 只扫 /tmp；/var/folders 权限杂、体积走查很慢，默认跳过
-  return named([{ name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true, emptyOnly: true }]);
+  // /tmp only; /var/folders is slow/noisy. Volume trashes from autocleanmac.
+  const items = await named([
+    { name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true, emptyOnly: true },
+  ]);
+  try {
+    const vols = await readdir('/Volumes');
+    for (const vol of vols) {
+      if (vol.startsWith('.')) continue;
+      const trash = join('/Volumes', vol, '.Trashes');
+      if (!(await exists(trash))) continue;
+      const size = await getSize(trash);
+      if (size < 1024 * 1024) continue;
+      items.push({
+        path: trash, size, name: `Volume Trash · ${vol}`, isDirectory: true,
+        risk: 'safe', category: 'temp', rebuildable: true, emptyOnly: true,
+      });
+    }
+  } catch {
+    // no /Volumes access
+  }
+  return items;
+}
+
+/** App Support/*/Cache — from autocleanmac, shallow only. */
+async function scanAppSupportCaches(): Promise<CleanableItem[]> {
+  if (!(await exists(P.appSupport))) return [];
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.appSupport)) {
+      if (name.startsWith('.') || name === 'MobileSync' || name === 'CrashReporter') continue;
+      const cache = join(P.appSupport, name, 'Cache');
+      if (!(await exists(cache))) continue;
+      const size = await getSize(cache);
+      if (size < 1024 * 1024) continue;
+      out.push({
+        path: cache, size, name: `App Support Cache · ${name}`, isDirectory: true,
+        risk: 'moderate', category: 'apps', rebuildable: true, emptyOnly: true,
+      });
+    }
+  } catch {
+    // skip
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 25);
 }
 
 async function scanUserCache(): Promise<CleanableItem[]> {
