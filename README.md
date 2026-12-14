@@ -1,0 +1,285 @@
+# macctl
+
+**Universal macOS CLI** — 同时支持 **Apple Silicon（M 系列）** 与 **Intel**。
+
+一套命令完成：系统垃圾扫描 / 安全清理、开发环境缓存、应用卸载与残留、磁盘分析、系统维护，以及给 Cursor / Codex / Claude 用的 **Agent 只读计划接口**。
+
+> 设计参考（能力整合，非代码搬运）：[Mole](https://github.com/tw93/Mole)、[guhcostan/mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli)、[QDenka/MacCleanCLI](https://github.com/QDenka/MacCleanCLI)、[TidyLeft](https://github.com/seanay-sys/tidyleft)、[SparkClean](https://github.com/georgekhananaev/spark-clean)、[OpenClean](https://github.com/leoAnimesh/OpenClean)、[abansod/mac-cleaner](https://github.com/abansod/mac-cleaner)。
+
+```bash
+# 最简单的启动方式
+macctl
+macctl scan
+macctl clean --dry-run
+```
+
+---
+
+## 为什么做 macctl
+
+开源生态里名字容易混淆：
+
+| 项目 | 定位 |
+|------|------|
+| **Mole** | 综合管家（清理 + 卸载 + 分析 + 维护 + Agent Skill） |
+| **mac-cleaner-cli** | 开发者向：项目产物、Docker、JSON 自动化 |
+| **MacCleanCLI** | Python TUI，功能广但测试覆盖有限 |
+| **TidyLeft** | 卸载残留专项（Bundle ID / Team ID） |
+| **SparkClean / OpenClean** | 图形化 + 磁盘地图（常要求 macOS 14+） |
+
+**macctl** 把这些能力收成一条 Intel / M 芯片通用的 CLI：路径规则不绑定架构，Homebrew 双前缀自动识别，默认 **dry-run**，Agent 只能拿计划不能直接删。
+
+---
+
+## 平台兼容
+
+| | |
+|--|--|
+| 系统 | macOS 12+（在 macOS 15/26/27 开发测试） |
+| 芯片 | **Apple Silicon（arm64）** 与 **Intel（x64）** |
+| 运行时 | Node.js ≥ 20.12 |
+| Homebrew | `/opt/homebrew`（Apple Silicon）与 `/usr/local`（Intel）均可 |
+
+```bash
+macctl doctor
+```
+
+会打印芯片、架构、系统版本，以及当前是否受支持。
+
+---
+
+## 安装
+
+```bash
+# 开发 / 本地
+cd macctl
+npm install
+npm run build
+npm link
+
+# 之后任意目录
+macctl
+```
+
+或直接：
+
+```bash
+npm run dev -- scan
+npm run dev -- analyze
+```
+
+---
+
+## 命令一览
+
+```
+macctl
+├── scan          扫描（只读）
+├── clean         清理（默认 dry-run）
+├── analyze|disk  磁盘 + 平台热点
+├── status|monitor CPU / 内存 / 磁盘快照
+├── uninstall     卸载 App + Bundle ID 关联文件
+├── system        DNS / Spotlight / Quick Look / purge
+├── history       本地操作审计
+├── categories    分类列表
+├── agent         Agent 计划 JSON（永不删除）
+└── doctor        Intel / Apple Silicon 兼容检查
+```
+
+### 1. 扫描
+
+```bash
+macctl scan
+macctl scan -v
+macctl scan -c dev
+macctl scan --risky
+macctl scan --json          # 给脚本 / Agent
+```
+
+### 2. 清理（安全默认）
+
+```bash
+macctl clean --dry-run      # 默认就是预演；推荐先跑
+macctl clean --all --dry-run
+macctl clean -c browser --yes
+macctl clean --all --yes    # 真正删除安全/中等项
+macctl clean --all --risky --dry-run   # 含安装包/残留等，务必预演
+```
+
+**规则：**
+
+- 未加 `--yes` → 只预演，不删除  
+- `risky` 分类必须显式 `--risky`  
+- Docker **Volume / 用户数据盘永不自动删**  
+- iOS 备份、邮件附件只作为「人工确认」目标  
+
+### 3. 磁盘分析
+
+```bash
+macctl analyze
+macctl analyze --json
+```
+
+输出：芯片与架构、内存、`df`、常见热点目录体积（Caches、Xcode、Downloads、Homebrew…）。
+
+### 4. 卸载与残留
+
+```bash
+macctl uninstall                 # 交互选择 App，预览关联文件
+macctl uninstall --dry-run
+macctl uninstall --leftovers-only
+macctl clean -c leftovers --risky --dry-run
+```
+
+关联扫描参考 TidyLeft 思路：用 `CFBundleIdentifier` 匹配 Preferences / Caches / Containers / LaunchAgents / Saved State。
+
+### 5. 系统维护
+
+```bash
+macctl system --dns --dry-run
+macctl system --quicklook
+macctl system --spotlight      # 需管理员权限
+macctl system --memory         # sudo purge；不保证长期「加速」
+macctl system --purgeable
+```
+
+说明：macOS 自有内存压缩；`purge` 只是维护手段，不是魔法加速器。
+
+### 6. 状态与历史
+
+```bash
+macctl status
+macctl history
+macctl history --json
+```
+
+历史写在 `~/.macctl/history.jsonl`。
+
+### 7. Agent 接口
+
+```bash
+macctl agent
+macctl agent --risky
+```
+
+输出机器可读计划 JSON：平台信息、分类汇总、建议命令、**禁止自动删除清单**。  
+Agent 应先展示计划，用户确认后再执行 `macctl clean --yes`。
+
+---
+
+## 清理分类
+
+| ID | 说明 | 风险 |
+|----|------|------|
+| `trash` | 废纸篓 | safe |
+| `temp` | 临时文件 | safe |
+| `finder` | QuickLook / 字体缓存 / `.DS_Store` | safe |
+| `browser` | Chrome/Safari/Firefox/Edge/Brave/Arc… **仅缓存** | safe |
+| `user-cache` | 其他 `~/Library/Caches` | moderate |
+| `user-logs` | 用户日志 | moderate |
+| `dev` | npm/yarn/pnpm/bun、pip、Cargo、Go、Xcode、Android、JetBrains… | moderate |
+| `apps` | Adobe/Steam/Teams/Discord/Spotify… | moderate |
+| `homebrew` | brew 缓存（双前缀感知） | moderate |
+| `launch-orphans` | 指向不存在程序的 LaunchAgents | moderate |
+| `installer` | 旧 DMG/PKG/ZIP | risky |
+| `leftovers` | 卸载残留 | risky |
+| `large-files` | 大文件预览 | risky |
+| `duplicates` | 同名同大小候选（未做内容哈希） | risky |
+| `ios-backups` | iPhone/iPad 本地备份 | risky |
+| `mail-attachments` | 邮件附件 | risky |
+| `docker` | `docker system df` 提示（不删 Volume） | risky |
+
+```bash
+macctl categories
+```
+
+---
+
+## 能力对照（我们实现了什么）
+
+对照选型清单的 13 个模块：
+
+| 模块 | macctl |
+|------|--------|
+| 系统垃圾 / 浏览器缓存 / 日志 | ✅ |
+| 开发环境缓存（多栈） | ✅ |
+| 应用卸载 + Bundle ID 残留 | ✅ |
+| 磁盘热点分析 | ✅ |
+| 重复文件（轻量） | ✅ 文件名+大小 |
+| Docker 提示 | ✅ 只读提示，Volume 保护 |
+| DNS / Quick Look / Spotlight / purge | ✅ |
+| 启动项孤儿检测 | ✅ |
+| iOS 备份列出 | ✅ 强制人工确认 |
+| Time Machine 可清除空间 | ◐ 通过 `tmutil thinlocalsnapshots` |
+| 状态监控 | ✅ 快照级 |
+| Dry-run / 风险分级 / 历史审计 | ✅ |
+| Agent JSON 计划 | ✅ |
+| APFS 可视化地图 / 菜单栏常驻 | ❌ 刻意不做 GUI |
+| Ollama 模型管理 | ❌ 避免误删用户数据 |
+
+---
+
+## 安全原则
+
+1. **默认 dry-run**  
+2. **风险分级**：safe / moderate / risky  
+3. **系统路径保护**：拒绝删 `/System`、`/usr`、家目录根等  
+4. **符号链接不当作普通目录递归清空**  
+5. **浏览器**：只碰 Cache，不碰 Cookie / Keychain / 扩展配置  
+6. **Docker Volume、iOS 备份、邮件附件**：永不静默删除  
+7. **操作写 history**，方便审计  
+
+APFS 下「逻辑大小 ≠ 可释放空间」。analyze / scan 的数字是估算，不是承诺。
+
+---
+
+## 配置
+
+当前版本优先零配置使用。可选：
+
+- 历史：`~/.macctl/history.jsonl`
+- 若本机仍有 `~/.maccleanerrc`（旧工具），互不影响
+
+---
+
+## 开发
+
+```bash
+npm install
+npm run build
+npm link
+macctl doctor
+macctl scan --json | head
+```
+
+目录结构：
+
+```
+src/
+  index.ts           # CLI 入口（简单启动）
+  platform.ts        # Intel / Apple Silicon 检测
+  types.ts           # 分类与风险
+  scanners/          # 扫描实现
+  commands/          # scan/clean/analyze/...
+  lib/               # fs / paths / history / size
+```
+
+---
+
+## 许可
+
+MIT © 2026
+
+---
+
+## 致谢与参考
+
+- [tw93/Mole](https://github.com/tw93/Mole) — 命令架构与 Agent 工作流  
+- [guhcostan/mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli) — 开发者清理与 JSON 自动化  
+- [QDenka/MacCleanCLI](https://github.com/QDenka/MacCleanCLI) — 分类覆盖面  
+- [seanay-sys/tidyleft](https://github.com/seanay-sys/tidyleft) — Bundle ID 残留思路  
+- [georgekhananaev/spark-clean](https://github.com/georgekhananaev/spark-clean) — 风险分级与存储分析启发  
+- [leoAnimesh/OpenClean](https://github.com/leoAnimesh/OpenClean) — 可解释清理与恢复启发  
+- [mac-cleanup/mac-cleanup-py](https://github.com/mac-cleanup/mac-cleanup-py) — 模块化缓存路径  
+
+macctl 是独立实现，不包含上述项目的 GPL / 专有代码拷贝。

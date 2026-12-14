@@ -1,0 +1,440 @@
+import { readdir, readFile, stat } from 'fs/promises';
+import { basename, extname, join } from 'path';
+import { execFileSync } from 'child_process';
+import type { CategoryId, CleanableItem } from '../types.js';
+import { CATEGORIES } from '../types.js';
+import { named } from '../lib/collect.js';
+import { exists, getSize, listChildren } from '../lib/fs.js';
+import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
+
+export type ScanOptions = {
+  categories?: CategoryId[];
+  includeRisky?: boolean;
+  minLargeBytes?: number;
+  installerDays?: number;
+};
+
+const DEFAULT_SAFE: CategoryId[] = [
+  'trash', 'temp', 'finder', 'browser', 'user-cache', 'user-logs', 'dev', 'apps', 'homebrew', 'launch-orphans',
+];
+
+const RISKY: CategoryId[] = [
+  'installer', 'leftovers', 'docker', 'large-files', 'ios-backups', 'mail-attachments', 'duplicates',
+];
+
+export function defaultCategories(includeRisky = false): CategoryId[] {
+  return includeRisky ? [...DEFAULT_SAFE, ...RISKY] : [...DEFAULT_SAFE];
+}
+
+export async function scanAll(options: ScanOptions = {}): Promise<CleanableItem[]> {
+  const ids = options.categories?.length ? options.categories : defaultCategories(options.includeRisky);
+  const items: CleanableItem[] = [];
+  for (const id of ids) {
+    items.push(...await scanCategory(id, options));
+  }
+  return items.sort((a, b) => b.size - a.size);
+}
+
+export async function scanCategory(id: CategoryId, options: ScanOptions = {}): Promise<CleanableItem[]> {
+  switch (id) {
+    case 'trash':
+      return named([{ name: 'Trash', path: P.trash, category: id, risk: 'safe', rebuildable: true }]);
+    case 'temp':
+      return scanTemp();
+    case 'user-cache':
+      return scanUserCache();
+    case 'user-logs':
+      return named([{ name: 'User Logs', path: P.logs, category: id, risk: 'moderate', rebuildable: true }]);
+    case 'browser':
+      return named([
+        { name: 'Chrome Cache', path: P.chrome, category: id, risk: 'safe', rebuildable: true, note: '不含 Cookie/密码' },
+        { name: 'Safari Cache', path: P.safari, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Firefox Cache', path: P.firefox, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Arc Cache', path: P.arc, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Edge Cache', path: P.edge, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Brave Cache', path: P.brave, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Chromium Cache', path: P.chromium, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Opera Cache', path: P.opera, category: id, risk: 'safe', rebuildable: true },
+        { name: 'Vivaldi Cache', path: P.vivaldi, category: id, risk: 'safe', rebuildable: true },
+      ]);
+    case 'dev':
+      return named([
+        { name: 'npm cache', path: P.npm, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Yarn cache', path: P.yarn, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'pnpm store', path: P.pnpm, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Bun cache', path: P.bun, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'pip cache', path: P.pip, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Poetry cache', path: P.poetry, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Cargo registry', path: P.cargo, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Cargo git', path: P.cargoGit, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Go build cache', path: P.goBuild, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Go modules', path: P.goMod, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Gradle caches', path: P.gradle, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'CocoaPods', path: P.cocoapods, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'NuGet packages', path: P.nuget, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Composer cache', path: P.composer, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Xcode DerivedData', path: P.xcodeDerived, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Xcode Archives', path: P.xcodeArchives, category: id, risk: 'moderate', rebuildable: false, note: '归档可能需要保留' },
+        { name: 'Xcode Simulator Caches', path: P.xcodeSimCache, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Xcode DeviceSupport', path: P.xcodeDevice, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Android cache', path: P.androidCache, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Android SDK downloads', path: P.androidSdkDl, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'JetBrains caches', path: P.jetbrainsCaches, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'JetBrains logs', path: P.jetbrainsLogs, category: id, risk: 'moderate', rebuildable: true },
+      ]);
+    case 'apps':
+      return named([
+        { name: 'Adobe Media Cache', path: P.adobeMedia, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Adobe Cache', path: P.adobeCache, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Steam appcache', path: P.steam, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Discord Cache', path: P.discord, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Spotify Cache', path: P.spotify, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Slack Cache', path: P.slack, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Zoom Cache', path: P.zoom, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Teams Cache', path: P.teams, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'WhatsApp Cache', path: P.whatsapp, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Obsidian Cache', path: P.obsidian, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Dropbox Cache', path: P.dropbox, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Google Drive Cache', path: P.gdrive, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, note: '可能含媒体缓存，请确认' },
+      ]);
+    case 'finder':
+      return scanFinder();
+    case 'installer':
+      return scanInstallers(options.installerDays ?? 30);
+    case 'leftovers':
+      return scanLeftovers();
+    case 'homebrew':
+      return scanHomebrew();
+    case 'docker':
+      return scanDockerHint();
+    case 'large-files':
+      return scanLargeFiles(options.minLargeBytes ?? 500 * 1024 * 1024);
+    case 'ios-backups':
+      return scanIosBackups();
+    case 'mail-attachments':
+      return named([{ name: 'Mail Downloads', path: P.mailDownloads, category: id, risk: 'risky', rebuildable: false, note: '用户附件，勿当垃圾' }]);
+    case 'duplicates':
+      return scanDuplicates();
+    case 'launch-orphans':
+      return scanLaunchOrphans();
+    default:
+      return [];
+  }
+}
+
+async function scanTemp(): Promise<CleanableItem[]> {
+  const items = await named([{ name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true }]);
+  // user temp under /var/folders/*/T — shallow peek only
+  try {
+    const folders = await readdir('/var/folders');
+    for (const a of folders.slice(0, 8)) {
+      const mid = join('/var/folders', a);
+      const children = await listChildren(mid);
+      for (const c of children.slice(0, 8)) {
+        const t = join(c, 'T');
+        if (await exists(t)) {
+          const size = await getSize(t);
+          if (size > 1024 * 1024) {
+            items.push({ path: t, size, name: `User temp ${basename(c)}`, isDirectory: true, risk: 'safe', category: 'temp', rebuildable: true });
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore permission
+  }
+  return items;
+}
+
+async function scanUserCache(): Promise<CleanableItem[]> {
+  if (!(await exists(P.caches))) return [];
+  const out: CleanableItem[] = [];
+  for (const name of await readdir(P.caches)) {
+    if (RESERVED_CACHE_NAMES.has(name) || name.startsWith('.')) continue;
+    const path = join(P.caches, name);
+    try {
+      const size = await getSize(path);
+      if (size < 1024 * 1024) continue;
+      const s = await stat(path);
+      out.push({ path, size, name: `Cache · ${name}`, isDirectory: s.isDirectory(), risk: 'moderate', category: 'user-cache', rebuildable: true });
+    } catch {
+      // skip
+    }
+  }
+  return out;
+}
+
+async function scanFinder(): Promise<CleanableItem[]> {
+  const items = await named([
+    { name: 'QuickLook thumbnails', path: P.quicklook, category: 'finder', risk: 'safe', rebuildable: true },
+    { name: 'Font caches', path: P.fonts, category: 'finder', risk: 'safe', rebuildable: true },
+  ]);
+  for (const root of [HOME, P.downloads, P.desktop, P.documents, join(HOME, 'Projects')]) {
+    if (!(await exists(root))) continue;
+    try {
+      const entries = await readdir(root, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.isFile() && e.name === '.DS_Store') {
+          const path = join(root, e.name);
+          const size = await getSize(path);
+          if (size > 0) items.push({ path, size, name: `.DS_Store · ${root.replace(HOME, '~')}`, isDirectory: false, risk: 'safe', category: 'finder', rebuildable: true });
+        }
+      }
+    } catch {
+      // skip
+    }
+  }
+  return items;
+}
+
+async function scanInstallers(days: number): Promise<CleanableItem[]> {
+  if (!(await exists(P.downloads))) return [];
+  const cutoff = Date.now() - days * 86400_000;
+  const exts = new Set(['.dmg', '.pkg', '.zip', '.iso']);
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.downloads)) {
+      const path = join(P.downloads, name);
+      const ext = extname(name).toLowerCase();
+      if (!exts.has(ext)) continue;
+      try {
+        const s = await stat(path);
+        if (!s.isFile() || s.mtimeMs > cutoff) continue;
+        out.push({ path, size: s.size, name, isDirectory: false, risk: 'risky', category: 'installer', rebuildable: false, note: `超过 ${days} 天的安装包`, modifiedAt: s.mtime });
+      } catch {
+        // skip
+      }
+    }
+  } catch {
+    // skip
+  }
+  return out;
+}
+
+/** TidyLeft-inspired leftover detection via Bundle ID heuristics. */
+async function scanLeftovers(): Promise<CleanableItem[]> {
+  const installed = await installedBundleIds();
+  const out: CleanableItem[] = [];
+
+  // Preferences plists that look like app ids but app gone
+  if (await exists(P.preferences)) {
+    for (const name of await readdir(P.preferences)) {
+      if (!name.endsWith('.plist')) continue;
+      if (name.startsWith('com.apple.') || name.startsWith('.Global')) continue;
+      const id = name.replace(/\.plist$/, '');
+      if (!id.includes('.')) continue;
+      if (installed.has(id)) continue;
+      // only flag if no matching .app name fragment in Applications
+      const path = join(P.preferences, name);
+      try {
+        const s = await stat(path);
+        if (s.size < 64) continue;
+        out.push({
+          path, size: s.size, name: `Orphan preference · ${id}`, isDirectory: false,
+          risk: 'risky', category: 'leftovers', rebuildable: false,
+          note: '未找到对应已安装 App，请确认后再删',
+        });
+      } catch {
+        // skip
+      }
+    }
+  }
+
+  // Saved Application State
+  if (await exists(P.savedState)) {
+    for (const name of await readdir(P.savedState)) {
+      const id = name.replace(/\.savedState$/, '');
+      if (installed.has(id) || id.startsWith('com.apple.')) continue;
+      const path = join(P.savedState, name);
+      const size = await getSize(path);
+      if (size <= 0) continue;
+      out.push({ path, size, name: `Saved state · ${id}`, isDirectory: true, risk: 'risky', category: 'leftovers', rebuildable: false });
+    }
+  }
+
+  // Cap noise: keep top 40 by size
+  return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+
+async function installedBundleIds(): Promise<Set<string>> {
+  const ids = new Set<string>();
+  for (const root of [P.applications, P.userApplications]) {
+    if (!(await exists(root))) continue;
+    try {
+      for (const name of await readdir(root)) {
+        if (!name.endsWith('.app')) continue;
+        const plist = join(root, name, 'Contents', 'Info.plist');
+        if (!(await exists(plist))) continue;
+        try {
+          const xml = await readFile(plist, 'utf8');
+          const m = xml.match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/);
+          if (m?.[1]) ids.add(m[1]);
+        } catch {
+          // skip
+        }
+      }
+    } catch {
+      // skip
+    }
+  }
+  return ids;
+}
+
+async function scanHomebrew(): Promise<CleanableItem[]> {
+  const out: CleanableItem[] = [];
+  for (const prefix of homebrewPrefixes()) {
+    const cache = join(prefix, 'var', 'homebrew', 'cache' as string);
+    // actual brew cache is often ~/Library/Caches/Homebrew
+    void cache;
+  }
+  const userBrew = join(P.caches, 'Homebrew');
+  if (await exists(userBrew)) {
+    const size = await getSize(userBrew);
+    if (size > 0) {
+      out.push({
+        path: userBrew, size, name: `Homebrew cache (${homebrewPrefixes().join(' + ') || 'detected'})`,
+        isDirectory: true, risk: 'moderate', category: 'homebrew', rebuildable: true,
+        note: '正式清理建议配合 brew cleanup；Intel=/usr/local，Apple Silicon=/opt/homebrew',
+      });
+    }
+  }
+  return out;
+}
+
+async function scanDockerHint(): Promise<CleanableItem[]> {
+  const out: CleanableItem[] = [];
+  try {
+    const text = execFileSync('docker', ['system', 'df', '--format', '{{.Type}}\t{{.Size}}\t{{.Reclaimable}}'], {
+      encoding: 'utf8', timeout: 8000,
+    });
+    out.push({
+      path: '(docker system)',
+      size: 0,
+      name: 'Docker reclaimable (preview only)',
+      isDirectory: false,
+      risk: 'risky',
+      category: 'docker',
+      rebuildable: false,
+      note: text.trim().slice(0, 500) + ' — Volume 永不自动删除',
+    });
+  } catch {
+    // docker not installed / not running
+  }
+  return out;
+}
+
+async function scanLargeFiles(minBytes: number): Promise<CleanableItem[]> {
+  const out: CleanableItem[] = [];
+  for (const root of [P.downloads, P.desktop, P.documents, join(HOME, 'Movies')]) {
+    if (!(await exists(root))) continue;
+    try {
+      for (const name of await readdir(root)) {
+        const path = join(root, name);
+        try {
+          const s = await stat(path);
+          if (!s.isFile() || s.size < minBytes) continue;
+          out.push({ path, size: s.size, name, isDirectory: false, risk: 'risky', category: 'large-files', rebuildable: false, modifiedAt: s.mtime });
+        } catch {
+          // skip
+        }
+      }
+    } catch {
+      // skip
+    }
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 30);
+}
+
+async function scanIosBackups(): Promise<CleanableItem[]> {
+  if (!(await exists(P.iosBackups))) return [];
+  const out: CleanableItem[] = [];
+  for (const name of await readdir(P.iosBackups)) {
+    const path = join(P.iosBackups, name);
+    const size = await getSize(path);
+    if (size <= 0) continue;
+    out.push({
+      path, size, name: `iOS Backup · ${name.slice(0, 12)}…`, isDirectory: true,
+      risk: 'risky', category: 'ios-backups', rebuildable: false, note: '用户数据，必须人工确认',
+    });
+  }
+  return out;
+}
+
+async function scanDuplicates(): Promise<CleanableItem[]> {
+  // lightweight: same name + same size in Downloads
+  if (!(await exists(P.downloads))) return [];
+  const map = new Map<string, { path: string; size: number; name: string }[]>();
+  try {
+    for (const name of await readdir(P.downloads)) {
+      const path = join(P.downloads, name);
+      try {
+        const s = await stat(path);
+        if (!s.isFile() || s.size < 1024 * 1024) continue;
+        const key = `${name.toLowerCase()}::${s.size}`;
+        const arr = map.get(key) ?? [];
+        arr.push({ path, size: s.size, name });
+        map.set(key, arr);
+      } catch {
+        // skip
+      }
+    }
+  } catch {
+    return [];
+  }
+  const out: CleanableItem[] = [];
+  for (const group of map.values()) {
+    if (group.length < 2) continue;
+    // keep first, flag others
+    for (const dup of group.slice(1)) {
+      out.push({
+        path: dup.path, size: dup.size, name: `可能重复 · ${dup.name}`, isDirectory: false,
+        risk: 'risky', category: 'duplicates', rebuildable: false, note: '仅按文件名+大小，未做内容哈希',
+      });
+    }
+  }
+  return out.slice(0, 40);
+}
+
+async function scanLaunchOrphans(): Promise<CleanableItem[]> {
+  if (!(await exists(P.launchAgents))) return [];
+  const out: CleanableItem[] = [];
+  for (const name of await readdir(P.launchAgents)) {
+    if (!name.endsWith('.plist')) continue;
+    const path = join(P.launchAgents, name);
+    try {
+      const xml = await readFile(path, 'utf8');
+      const prog = xml.match(/<key>ProgramArguments<\/key>[\s\S]*?<string>([^<]+)<\/string>/)
+        || xml.match(/<key>Program<\/key>\s*<string>([^<]+)<\/string>/);
+      const target = prog?.[1];
+      if (!target) continue;
+      if (await exists(target)) continue;
+      const s = await stat(path);
+      out.push({
+        path, size: s.size, name: `Orphan LaunchAgent · ${name}`, isDirectory: false,
+        risk: 'moderate', category: 'launch-orphans', rebuildable: false,
+        note: `指向不存在的程序: ${target}`,
+      });
+    } catch {
+      // skip
+    }
+  }
+  return out;
+}
+
+export function summarize(items: CleanableItem[]) {
+  const byCat = new Map<CategoryId, { count: number; size: number }>();
+  for (const item of items) {
+    const cur = byCat.get(item.category) ?? { count: 0, size: 0 };
+    cur.count += 1;
+    cur.size += item.size;
+    byCat.set(item.category, cur);
+  }
+  return [...byCat.entries()].map(([id, v]) => ({
+    id,
+    name: CATEGORIES[id].name,
+    group: CATEGORIES[id].group,
+    risk: CATEGORIES[id].risk,
+    ...v,
+  })).sort((a, b) => b.size - a.size);
+}
