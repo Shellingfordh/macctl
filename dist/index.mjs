@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import chalk from "chalk";
-import { arch, cpus, freemem, homedir, platform, release, totalmem } from "os";
+import { arch, cpus, freemem, homedir, loadavg, platform, release, totalmem, uptime } from "os";
 import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import ora from "ora";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
@@ -2240,6 +2240,127 @@ async function runSystem(opts) {
 		chip: getPlatformInfo().chip
 	});
 }
+// src/lib/metrics.ts
+/**
+* Memory / thermal metrics inspired by open-source monitors such as
+* exelban/stats (MIT) — independent implementation via public macOS tools
+* (vm_stat, sysctl, ioreg, pmset). No SMC private API / no root required.
+*/
+function sh(cmd, args, timeout = 3e3) {
+	try {
+		return execFileSync(cmd, args, {
+			encoding: "utf8",
+			timeout,
+			maxBuffer: 2097152
+		}).trim();
+	} catch {
+		return "";
+	}
+}
+function parseVmStat() {
+	const text = sh("/usr/bin/vm_stat", []);
+	const pageSize = Number(text.match(/page size of (\d+)/)?.[1] ?? 4096);
+	const num = (label) => {
+		const m = text.match(new RegExp(`${label}:\\s+(\\d+)`, "i"));
+		return m ? Number(m[1]) : 0;
+	};
+	return {
+		pageSize,
+		free: num("Pages free"),
+		active: num("Pages active"),
+		inactive: num("Pages inactive"),
+		speculative: num("Pages speculative"),
+		wired: num("Pages wired down"),
+		purgeable: num("Pages purgeable"),
+		compressor: num("Pages occupied by compressor")
+	};
+}
+function pressureFromRaw(raw) {
+	if (raw === 0) return "normal";
+	if (raw === 1) return "warning";
+	if (raw === 2) return "urgent";
+	if (raw >= 4) return "critical";
+	return "unknown";
+}
+function parseSwap() {
+	const text = sh("/usr/sbin/sysctl", ["-n", "vm.swapusage"]);
+	const toBytes = (s) => {
+		if (!s) return 0;
+		const m = s.match(/([\d.]+)([KMGT])?/i);
+		if (!m) return 0;
+		const n = Number(m[1]);
+		const u = (m[2] || "B").toUpperCase();
+		return Math.round(n * (u === "G" ? 1024 ** 3 : u === "M" ? 1024 ** 2 : u === "K" ? 1024 : 1));
+	};
+	return {
+		total: toBytes(text.match(/total\s*=\s*([\d.]+[KMGT]?)/i)?.[1]),
+		used: toBytes(text.match(/used\s*=\s*([\d.]+[KMGT]?)/i)?.[1])
+	};
+}
+function getMemoryMetrics() {
+	const vm = parseVmStat();
+	const totalBytes = totalmem();
+	const appBytes = vm.active * vm.pageSize;
+	const wiredBytes = vm.wired * vm.pageSize;
+	const compressedBytes = vm.compressor * vm.pageSize;
+	const usedBytes = Math.min(totalBytes, appBytes + wiredBytes + compressedBytes);
+	const freeBytes = Math.max(0, freemem());
+	const pressureRaw = Number(sh("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]) || "0");
+	const swap = parseSwap();
+	return {
+		totalBytes,
+		usedBytes,
+		freeBytes,
+		appBytes,
+		wiredBytes,
+		compressedBytes,
+		usedPercent: totalBytes > 0 ? Math.round(usedBytes / totalBytes * 1e3) / 10 : 0,
+		pressure: pressureFromRaw(Number.isFinite(pressureRaw) ? pressureRaw : 0),
+		pressureRaw: Number.isFinite(pressureRaw) ? pressureRaw : -1,
+		swapTotalBytes: swap.total,
+		swapUsedBytes: swap.used
+	};
+}
+function getThermalMetrics() {
+	const notes = [];
+	const therm = sh("/usr/bin/pmset", ["-g", "therm"]);
+	for (const line of therm.split("\n")) {
+		const t = line.trim();
+		if (!t) continue;
+		if (/No .+ has been recorded/i.test(t)) continue;
+		notes.push(t.replace(/^Note:\s*/i, ""));
+	}
+	let batteryCelsius = null;
+	const m = sh("/usr/sbin/ioreg", [
+		"-r",
+		"-c",
+		"AppleSmartBattery",
+		"-l"
+	]).match(/"Temperature"\s*=\s*(\d+)/);
+	if (m) batteryCelsius = Math.round(Number(m[1]) / 10) / 10;
+	const parts = [];
+	if (batteryCelsius != null) parts.push(`Battery ${batteryCelsius.toFixed(1)}°C`);
+	if (notes.length) parts.push(notes[0]);
+	if (!parts.length) parts.push("Nominal");
+	return {
+		batteryCelsius,
+		thermalNotes: notes,
+		summary: parts.join(" · ")
+	};
+}
+function getSystemMetrics() {
+	const la = loadavg();
+	return {
+		memory: getMemoryMetrics(),
+		thermal: getThermalMetrics(),
+		loadAvg: [
+			Math.round(la[0] * 100) / 100,
+			Math.round(la[1] * 100) / 100,
+			Math.round(la[2] * 100) / 100
+		],
+		uptimeSeconds: Math.floor(uptime())
+	};
+}
 // src/commands/monitor.ts
 function topBy(sortKey, n = 10) {
 	try {
@@ -2248,8 +2369,20 @@ function topBy(sortKey, n = 10) {
 		return "";
 	}
 }
+function pressureLabel(p, zh) {
+	const map = {
+		normal: ["Normal", "正常"],
+		warning: ["Warning", "警告"],
+		urgent: ["Urgent", "紧迫"],
+		critical: ["Critical", "严重"],
+		unknown: ["Unknown", "未知"]
+	};
+	const pair = map[p] ?? map.unknown;
+	return zh ? pair[1] : pair[0];
+}
 function runMonitor(opts = {}) {
 	const p = getPlatformInfo();
+	const metrics = getSystemMetrics();
 	let load = "";
 	try {
 		load = execFileSync("/usr/bin/uptime", { encoding: "utf8" }).trim();
@@ -2266,10 +2399,18 @@ function runMonitor(opts = {}) {
 		disk: df,
 		topCpu,
 		topMem,
+		metrics,
 		memory: {
-			total: formatSize(p.memoryTotalGb * 1024 ** 3),
-			freeApprox: formatSize(p.memoryFreeGb * 1024 ** 3)
-		}
+			total: formatSize(metrics.memory.totalBytes),
+			used: formatSize(metrics.memory.usedBytes),
+			freeApprox: formatSize(metrics.memory.freeBytes),
+			usedPercent: metrics.memory.usedPercent,
+			pressure: metrics.memory.pressure,
+			swapUsed: formatSize(metrics.memory.swapUsedBytes),
+			swapTotal: formatSize(metrics.memory.swapTotalBytes)
+		},
+		thermal: metrics.thermal,
+		loadAvg: metrics.loadAvg
 	};
 	if (opts.json) {
 		console.log(JSON.stringify(payload, null, 2));
@@ -2280,8 +2421,15 @@ function runMonitor(opts = {}) {
 	console.log(chalk.bold("macctl status"));
 	console.log(chalk.dim("─".repeat(48)));
 	console.log(`${p.chipName} · ${p.arch} · macOS ${p.version}`);
-	console.log(zh ? `内存约 ${p.memoryFreeGb}GB 可用 / ${p.memoryTotalGb}GB` : `Memory ~${p.memoryFreeGb}GB free / ${p.memoryTotalGb}GB`);
 	if (load) console.log(load);
+	console.log(chalk.cyan(zh ? "\n内存（Stats 风格估算）" : "\nMemory (Stats-style estimate)"));
+	console.log(`  ${metrics.memory.usedPercent}%  ${formatSize(metrics.memory.usedBytes)} / ${formatSize(metrics.memory.totalBytes)}  ${zh ? "压力" : "pressure"}: ${pressureLabel(metrics.memory.pressure, zh)}`);
+	console.log(chalk.dim(`  app ${formatSize(metrics.memory.appBytes)} · wired ${formatSize(metrics.memory.wiredBytes)} · compressed ${formatSize(metrics.memory.compressedBytes)} · swap ${formatSize(metrics.memory.swapUsedBytes)}/${formatSize(metrics.memory.swapTotalBytes)}`));
+	console.log(chalk.cyan(zh ? "\n温度 / 热状态" : "\nThermal"));
+	console.log(`  ${metrics.thermal.summary}`);
+	console.log(chalk.dim(zh ? "  （CPU 核心温度需 SMC，与 Stats 类似；此处用电池温度 + pmset 热状态，无需 root）" : "  (CPU die °C needs SMC like Stats; battery + pmset therm, no root)"));
+	console.log(chalk.cyan(zh ? "\n负载" : "\nLoad"));
+	console.log(`  ${metrics.loadAvg.join("  ")}`);
 	console.log(chalk.cyan(zh ? "\n磁盘" : "\nDisk"));
 	console.log(df);
 	console.log(chalk.cyan(zh ? "\nCPU 占用较高" : "\nTop CPU"));
@@ -2561,7 +2709,7 @@ async function runMenubar(opts = {}) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.1.2");
+program.name("macctl").description(t("cli.description")).version("0.1.3");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({

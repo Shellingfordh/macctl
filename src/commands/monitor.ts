@@ -3,10 +3,10 @@ import chalk from 'chalk';
 import { getPlatformInfo } from '../platform.js';
 import { formatSize } from '../lib/size.js';
 import { detectLocale } from '../lib/i18n.js';
+import { getSystemMetrics } from '../lib/metrics.js';
 
 function topBy(sortKey: '%mem' | '%cpu', n = 10): string {
   try {
-    // autocleanmac-style top consumers (portable BSD ps on macOS)
     const flag = sortKey === '%mem' ? '-m' : '-r';
     return execFileSync('/bin/ps', [`${flag}cwwwxo`, 'pid,%cpu,rss,comm'], { encoding: 'utf8' })
       .trim()
@@ -18,8 +18,21 @@ function topBy(sortKey: '%mem' | '%cpu', n = 10): string {
   }
 }
 
+function pressureLabel(p: string, zh: boolean): string {
+  const map: Record<string, [string, string]> = {
+    normal: ['Normal', '正常'],
+    warning: ['Warning', '警告'],
+    urgent: ['Urgent', '紧迫'],
+    critical: ['Critical', '严重'],
+    unknown: ['Unknown', '未知'],
+  };
+  const pair = map[p] ?? map.unknown!;
+  return zh ? pair[1]! : pair[0]!;
+}
+
 export function runMonitor(opts: { json?: boolean } = {}): void {
   const p = getPlatformInfo();
+  const metrics = getSystemMetrics();
   let load = '';
   try { load = execFileSync('/usr/bin/uptime', { encoding: 'utf8' }).trim(); } catch { /* */ }
 
@@ -35,10 +48,18 @@ export function runMonitor(opts: { json?: boolean } = {}): void {
     disk: df,
     topCpu,
     topMem,
+    metrics,
     memory: {
-      total: formatSize(p.memoryTotalGb * 1024 ** 3),
-      freeApprox: formatSize(p.memoryFreeGb * 1024 ** 3),
+      total: formatSize(metrics.memory.totalBytes),
+      used: formatSize(metrics.memory.usedBytes),
+      freeApprox: formatSize(metrics.memory.freeBytes),
+      usedPercent: metrics.memory.usedPercent,
+      pressure: metrics.memory.pressure,
+      swapUsed: formatSize(metrics.memory.swapUsedBytes),
+      swapTotal: formatSize(metrics.memory.swapTotalBytes),
     },
+    thermal: metrics.thermal,
+    loadAvg: metrics.loadAvg,
   };
 
   if (opts.json) {
@@ -51,10 +72,33 @@ export function runMonitor(opts: { json?: boolean } = {}): void {
   console.log(chalk.bold('macctl status'));
   console.log(chalk.dim('─'.repeat(48)));
   console.log(`${p.chipName} · ${p.arch} · macOS ${p.version}`);
-  console.log(zh
-    ? `内存约 ${p.memoryFreeGb}GB 可用 / ${p.memoryTotalGb}GB`
-    : `Memory ~${p.memoryFreeGb}GB free / ${p.memoryTotalGb}GB`);
   if (load) console.log(load);
+
+  console.log(chalk.cyan(zh ? '\n内存（Stats 风格估算）' : '\nMemory (Stats-style estimate)'));
+  console.log(
+    `  ${metrics.memory.usedPercent}%  ` +
+    `${formatSize(metrics.memory.usedBytes)} / ${formatSize(metrics.memory.totalBytes)}  ` +
+    `${zh ? '压力' : 'pressure'}: ${pressureLabel(metrics.memory.pressure, zh)}`,
+  );
+  console.log(
+    chalk.dim(
+      `  app ${formatSize(metrics.memory.appBytes)} · wired ${formatSize(metrics.memory.wiredBytes)} · ` +
+      `compressed ${formatSize(metrics.memory.compressedBytes)} · ` +
+      `swap ${formatSize(metrics.memory.swapUsedBytes)}/${formatSize(metrics.memory.swapTotalBytes)}`,
+    ),
+  );
+
+  console.log(chalk.cyan(zh ? '\n温度 / 热状态' : '\nThermal'));
+  console.log(`  ${metrics.thermal.summary}`);
+  console.log(chalk.dim(
+    zh
+      ? '  （CPU 核心温度需 SMC，与 Stats 类似；此处用电池温度 + pmset 热状态，无需 root）'
+      : '  (CPU die °C needs SMC like Stats; battery + pmset therm, no root)',
+  ));
+
+  console.log(chalk.cyan(zh ? '\n负载' : '\nLoad'));
+  console.log(`  ${metrics.loadAvg.join('  ')}`);
+
   console.log(chalk.cyan(zh ? '\n磁盘' : '\nDisk'));
   console.log(df);
   console.log(chalk.cyan(zh ? '\nCPU 占用较高' : '\nTop CPU'));

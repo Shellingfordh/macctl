@@ -156,11 +156,13 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var statusItem: NSStatusItem!
   private var busy = false
   private var startAtLoginItem: NSMenuItem!
   private var cleanPanel: CleanPanelController?
+  private var cachedMetrics: [String: Any]?
+  private var metricItems: [NSMenuItem] = []
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
@@ -175,11 +177,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       button.toolTip = "macctl"
     }
     rebuildMenu()
+    refreshMetricsAsync()
+  }
+
+  func menuWillOpen(_ menu: NSMenu) {
+    applyMetricsToMenu()
+    refreshMetricsAsync()
   }
 
   private func rebuildMenu() {
     let menu = NSMenu()
+    menu.delegate = self
     menu.autoenablesItems = false
+
+    // Stats-like live block at top of dropdown
+    let header = NSMenuItem(title: L("monHeader"), action: nil, keyEquivalent: "")
+    header.isEnabled = false
+    menu.addItem(header)
+
+    metricItems = (0..<5).map { _ in
+      let mi = NSMenuItem(title: "…", action: nil, keyEquivalent: "")
+      mi.isEnabled = false
+      menu.addItem(mi)
+      return mi
+    }
+    menu.addItem(.separator())
+
     menu.addItem(item(L("scan"), #selector(runScan), enabled: !busy))
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy))
     menu.addItem(item(L("quickClean"), #selector(runCleanFlow), enabled: !busy))
@@ -193,6 +216,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     menu.addItem(.separator())
     menu.addItem(item(L("quit"), #selector(quit), enabled: true))
     statusItem.menu = menu
+    applyMetricsToMenu()
+  }
+
+  private func metricsMenuLines() -> [String] {
+    guard let json = cachedMetrics else { return ["…"] }
+    var lines: [String] = []
+    if let mem = json["memory"] as? [String: Any] {
+      let pct = (mem["usedPercent"] as? NSNumber)?.stringValue ?? "?"
+      let used = mem["used"] as? String ?? ""
+      let total = mem["total"] as? String ?? ""
+      lines.append(String(format: L("monMemory"), pct, "\(used) / \(total)"))
+      let pr = mem["pressure"] as? String ?? "unknown"
+      lines.append(String(format: L("monPressure"), L("pressure.\(pr)")))
+      let swapU = mem["swapUsed"] as? String ?? "?"
+      let swapT = mem["swapTotal"] as? String ?? "?"
+      lines.append(String(format: L("monSwap"), "\(swapU) / \(swapT)"))
+    }
+    if let load = json["loadAvg"] as? [Any] {
+      let s = load.map { "\($0)" }.joined(separator: "  ")
+      lines.append(String(format: L("monLoad"), s))
+    }
+    if let thermal = json["thermal"] as? [String: Any],
+       let summary = thermal["summary"] as? String {
+      lines.append(String(format: L("monThermal"), summary))
+    }
+    return lines.isEmpty ? ["…"] : lines
+  }
+
+  private func applyMetricsToMenu() {
+    let lines = metricsMenuLines()
+    for (i, mi) in metricItems.enumerated() {
+      mi.title = i < lines.count ? lines[i] : " "
+      mi.isHidden = i >= max(lines.count, 1)
+    }
+    if let mem = cachedMetrics?["memory"] as? [String: Any],
+       let pct = mem["usedPercent"] as? NSNumber {
+      statusItem.button?.title = " \(Int(pct.doubleValue))%"
+      statusItem.button?.imagePosition = .imageLeading
+    }
+  }
+
+  private func refreshMetricsAsync() {
+    DispatchQueue.global(qos: .utility).async {
+      let r = Self.runMacctl(["status", "--json"])
+      guard r.ok, let data = r.stdout.data(using: .utf8),
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+      DispatchQueue.main.async {
+        self.cachedMetrics = json
+        self.applyMetricsToMenu()
+      }
+    }
   }
 
   private func item(_ title: String, _ sel: Selector, enabled: Bool) -> NSMenuItem {

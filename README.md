@@ -223,7 +223,7 @@ macctl categories
 | 启动项孤儿检测 | ✅ |
 | iOS 备份列出 | ✅ 强制人工确认 |
 | Time Machine 可清除空间 | ◐ 通过 `tmutil thinlocalsnapshots` |
-| 状态监控 | ✅ 快照级 |
+| 状态监控 | ✅ 内存压力/占用 + 温度/热状态（参考 [Stats](https://github.com/exelban/stats) MIT 思路，独立实现） |
 | Dry-run / 风险分级 / 历史审计 | ✅ |
 | Agent JSON 计划 | ✅ |
 | 菜单栏下拉清理 | ✅ `macctl menubar`（原生 AppKit，非 Electron） |
@@ -295,5 +295,6 @@ MIT © 2026
 - [leoAnimesh/OpenClean](https://github.com/leoAnimesh/OpenClean) — 可解释清理与恢复启发  
 - [mac-cleanup/mac-cleanup-py](https://github.com/mac-cleanup/mac-cleanup-py) — 模块化缓存路径  
 - [Shellingfordh/autocleanmac](https://github.com/Shellingfordh/autocleanmac) — 微信/QQ/WPS/Office/Tor、外置盘废纸篓、登录项缓存等路径（已去重整合；不搬危险的全盘 `rm` / 聊天媒体 md5 乱删）  
+- [exelban/stats](https://github.com/exelban/stats) — 菜单栏内存/压力/热状态展示思路（MIT；macctl 用 `vm_stat` / `sysctl` / `ioreg` / `pmset` 独立实现，不拷贝 Stats 源码）  
 
 macctl 是独立实现，不包含上述项目的 GPL / 专有代码拷贝。
