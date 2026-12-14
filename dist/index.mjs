@@ -8,8 +8,8 @@ import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFil
 import { extname, join, resolve } from "path";
 import { constants, existsSync } from "fs";
 import { promisify } from "util";
-import confirm from "@inquirer/confirm";
 import checkbox from "@inquirer/checkbox";
+import confirm from "@inquirer/confirm";
 // \0rolldown/runtime.js
 var __defProp = Object.defineProperty;
 var __exportAll = (all, no_symbols) => {
@@ -48,7 +48,7 @@ function detectChip() {
 		name: brand || a
 	};
 }
-function getPlatformInfo$1() {
+function getPlatformInfo() {
 	const chip = detectChip();
 	const product = safe("/usr/bin/sw_vers", ["-productVersion"]);
 	const build = safe("/usr/bin/sw_vers", ["-buildVersion"]);
@@ -68,7 +68,7 @@ function getPlatformInfo$1() {
 	};
 }
 /** Paths and commands that differ by arch — keep logic branching here only. */
-function archNotes(info = getPlatformInfo$1()) {
+function archNotes(info = getPlatformInfo()) {
 	const notes = [];
 	if (info.chip === "apple-silicon") {
 		notes.push("Apple Silicon: Homebrew 默认前缀 /opt/homebrew");
@@ -78,124 +78,91 @@ function archNotes(info = getPlatformInfo$1()) {
 	return notes;
 }
 // src/types.ts
+/** Canonical category registry (display strings come from i18n). */
 const CATEGORIES = {
 	trash: {
 		id: "trash",
-		name: "废纸篓",
-		group: "系统垃圾",
-		description: "~/.Trash",
+		group: "System junk",
 		risk: "safe"
 	},
 	temp: {
 		id: "temp",
-		name: "临时文件",
-		group: "系统垃圾",
-		description: "/tmp 与用户临时目录",
+		group: "System junk",
 		risk: "safe"
 	},
 	"user-cache": {
 		id: "user-cache",
-		name: "用户缓存",
-		group: "系统垃圾",
-		description: "~/Library/Caches（排除浏览器与开发缓存）",
+		group: "System junk",
 		risk: "moderate"
 	},
 	"user-logs": {
 		id: "user-logs",
-		name: "用户日志",
-		group: "系统垃圾",
-		description: "~/Library/Logs",
+		group: "System junk",
 		risk: "moderate"
 	},
 	browser: {
 		id: "browser",
-		name: "浏览器缓存",
-		group: "浏览器",
-		description: "Safari/Chrome/Firefox/Edge/Brave/Arc 等缓存（不含 Cookie/密码）",
+		group: "Browser",
 		risk: "safe"
 	},
 	dev: {
 		id: "dev",
-		name: "开发缓存",
-		group: "开发环境",
-		description: "npm/yarn/pnpm/bun、pip、Cargo、Go、Xcode、Android、JetBrains 等",
+		group: "Development",
 		risk: "moderate"
 	},
 	apps: {
 		id: "apps",
-		name: "应用缓存",
-		group: "应用",
-		description: "Adobe/Steam/Teams/Discord/Spotify 等",
+		group: "Apps",
 		risk: "moderate"
 	},
 	finder: {
 		id: "finder",
-		name: "Finder 垃圾",
-		group: "系统垃圾",
-		description: "QuickLook、字体缓存、.DS_Store",
+		group: "System junk",
 		risk: "safe"
 	},
 	installer: {
 		id: "installer",
-		name: "安装包残留",
-		group: "存储",
-		description: "Downloads 中较旧的 DMG/PKG/ZIP",
+		group: "Storage",
 		risk: "risky"
 	},
 	leftovers: {
 		id: "leftovers",
-		name: "卸载残留",
-		group: "应用",
-		description: "已卸载应用留下的 Preferences/Caches/Containers/LaunchAgents",
+		group: "Apps",
 		risk: "risky"
 	},
 	homebrew: {
 		id: "homebrew",
-		name: "Homebrew",
-		group: "开发环境",
-		description: "brew 下载缓存（Intel 与 Apple Silicon 双前缀）",
+		group: "Development",
 		risk: "moderate"
 	},
 	docker: {
 		id: "docker",
-		name: "Docker 可回收项",
-		group: "开发环境",
-		description: "仅预览 dangling / stopped 提示，不触碰 Volume",
+		group: "Development",
 		risk: "risky"
 	},
 	"large-files": {
 		id: "large-files",
-		name: "大文件",
-		group: "存储",
-		description: "用户目录下超过阈值的大文件预览",
+		group: "Storage",
 		risk: "risky"
 	},
 	"ios-backups": {
 		id: "ios-backups",
-		name: "iOS 备份",
-		group: "备份",
-		description: "MobileSync 本地备份（用户数据）",
+		group: "Backups",
 		risk: "risky"
 	},
 	"mail-attachments": {
 		id: "mail-attachments",
-		name: "邮件附件",
-		group: "存储",
-		description: "Mail Downloads",
+		group: "Storage",
 		risk: "risky"
 	},
 	duplicates: {
 		id: "duplicates",
-		name: "重复文件",
-		group: "存储",
-		description: "Downloads 同名同大小候选（需人工确认）",
+		group: "Storage",
 		risk: "risky"
 	},
 	"launch-orphans": {
 		id: "launch-orphans",
-		name: "孤儿启动项",
-		group: "系统维护",
-		description: "指向不存在 App 的 LaunchAgents",
+		group: "Maintenance",
 		risk: "moderate"
 	}
 };
@@ -409,6 +376,273 @@ const RESERVED_CACHE_NAMES = /* @__PURE__ */ new Set([
 	"com.apple.QuickLook.thumbnailcache",
 	"com.apple.ATS"
 ]);
+// src/lib/i18n.ts
+const catalogs = {
+	en: {
+		"cli.description": "macOS cleaner (Intel / Apple Silicon) — scan, select, then clean",
+		"cmd.scan": "Scan only (read-only)",
+		"cmd.clean": "Scan, select categories, then clean",
+		"cmd.analyze": "Disk analysis",
+		"cmd.status": "System status",
+		"cmd.uninstall": "Uninstall apps / find leftovers",
+		"cmd.system": "System maintenance",
+		"cmd.history": "Operation history",
+		"cmd.categories": "List categories",
+		"cmd.agent": "Agent plan JSON (read-only)",
+		"cmd.doctor": "Architecture check",
+		"opt.category": "Limit to one category",
+		"opt.categories": "Comma-separated categories",
+		"opt.all": "Select all scanned categories (no checkbox)",
+		"opt.risky": "Include risky categories",
+		"opt.verbose": "List largest items",
+		"opt.json": "JSON output",
+		"opt.yes": "Skip confirmation",
+		"opt.dryRun": "Preview only, do not delete",
+		"scan.scanning": "Scanning…",
+		"scan.scanningCat": "Scanning · {name}",
+		"scan.platform": "Platform: {chip} · {arch} · macOS {version}",
+		"scan.results": "Scan results",
+		"scan.itemsGroup": "{count} items · {group}",
+		"scan.estimate": "Estimated reclaimable (logical size)",
+		"scan.largest": "Largest items",
+		"scan.tipRisky": "Tip: add --risky to include installers, leftovers, iOS backups, large files, etc.",
+		"scan.apfsNote": "Total estimate {size} (APFS reclaimable space may be less)",
+		"scan.empty": "Nothing to clean.\n",
+		"clean.selectTitle": "Select categories to clean (space toggle, enter confirm):",
+		"clean.selectMessage": "Categories",
+		"clean.itemMeta": "({count} items)",
+		"clean.noneSelected": "No categories selected. Nothing cleaned.\n",
+		"clean.confirm": "Delete {count} items (~{size})?",
+		"clean.cancelled": "Cancelled.\n",
+		"clean.dryRun": "Dry-run only. Drop --dry-run to delete after selection.\n",
+		"clean.deleting": "Deleting…",
+		"clean.deletingPath": "Deleting · {path}",
+		"clean.done": "Deleted {count} items, freed ~{size}",
+		"clean.failed": "Failed {count} items",
+		"clean.nothing": "Nothing to clean.\n",
+		"risk.safe": "safe",
+		"risk.moderate": "moderate",
+		"risk.risky": "risky",
+		"categories.title": "macctl categories",
+		"categories.legend": "Risk: ● safe  ● moderate  ● risky (needs --risky)",
+		"doctor.title": "macctl doctor",
+		"doctor.supported": "Supported:",
+		"agent.stderr": "(stderr) Agents must not delete; show the plan and wait for approval before clean -y",
+		"group.systemJunk": "System junk",
+		"group.browser": "Browser",
+		"group.dev": "Development",
+		"group.apps": "Apps",
+		"group.storage": "Storage",
+		"group.backup": "Backups",
+		"group.maintain": "Maintenance",
+		"cat.trash": "Trash",
+		"cat.temp": "Temp files",
+		"cat.user-cache": "User caches",
+		"cat.user-logs": "User logs",
+		"cat.browser": "Browser caches",
+		"cat.dev": "Dev caches",
+		"cat.apps": "App caches",
+		"cat.finder": "Finder junk",
+		"cat.installer": "Old installers",
+		"cat.leftovers": "Uninstall leftovers",
+		"cat.homebrew": "Homebrew",
+		"cat.docker": "Docker reclaimable",
+		"cat.large-files": "Large files",
+		"cat.ios-backups": "iOS backups",
+		"cat.mail-attachments": "Mail attachments",
+		"cat.duplicates": "Duplicates",
+		"cat.launch-orphans": "Orphan launch agents",
+		"desc.trash": "~/.Trash",
+		"desc.temp": "/tmp and user temp",
+		"desc.user-cache": "~/Library/Caches (excluding browser/dev)",
+		"desc.user-logs": "~/Library/Logs",
+		"desc.browser": "Safari/Chrome/Firefox/Edge/Brave/Arc caches (no cookies/passwords)",
+		"desc.dev": "npm/yarn/pnpm/bun, pip, Cargo, Go, Xcode, Android, JetBrains…",
+		"desc.apps": "Adobe/Steam/Teams/Discord/Spotify…",
+		"desc.finder": "QuickLook, font caches, .DS_Store",
+		"desc.installer": "Older DMG/PKG/ZIP in Downloads",
+		"desc.leftovers": "Prefs/Caches/Containers/LaunchAgents left after uninstall",
+		"desc.homebrew": "brew download cache (Intel + Apple Silicon prefixes)",
+		"desc.docker": "Preview only; never touch Volumes",
+		"desc.large-files": "Large files under user folders",
+		"desc.ios-backups": "MobileSync local backups (user data)",
+		"desc.mail-attachments": "Mail Downloads",
+		"desc.duplicates": "Same name+size candidates in Downloads",
+		"desc.launch-orphans": "LaunchAgents pointing at missing apps"
+	},
+	zh: {
+		"cli.description": "macOS 清理工具（Intel / Apple Silicon）— 先扫描，勾选后再清理",
+		"cmd.scan": "仅扫描（只读）",
+		"cmd.clean": "扫描 → 勾选分类 → 确认清理",
+		"cmd.analyze": "磁盘分析",
+		"cmd.status": "系统状态",
+		"cmd.uninstall": "卸载应用 / 查残留",
+		"cmd.system": "系统维护",
+		"cmd.history": "操作历史",
+		"cmd.categories": "分类列表",
+		"cmd.agent": "Agent 计划 JSON（只读）",
+		"cmd.doctor": "架构检查",
+		"opt.category": "只处理一个分类",
+		"opt.categories": "逗号分隔多个分类",
+		"opt.all": "全选已扫到的分类（跳过勾选）",
+		"opt.risky": "包含高风险分类",
+		"opt.verbose": "列出最大条目",
+		"opt.json": "JSON 输出",
+		"opt.yes": "跳过确认",
+		"opt.dryRun": "只预览不删除",
+		"scan.scanning": "扫描中…",
+		"scan.scanningCat": "扫描中 · {name}",
+		"scan.platform": "平台: {chip} · {arch} · macOS {version}",
+		"scan.results": "扫描结果",
+		"scan.itemsGroup": "{count} 项 · {group}",
+		"scan.estimate": "可清理估算（逻辑大小）",
+		"scan.largest": "最大条目",
+		"scan.tipRisky": "提示: 加 --risky 可包含安装包、卸载残留、iOS 备份、大文件等",
+		"scan.apfsNote": "合计估算 {size}（APFS 实际可释放空间可能更少）",
+		"scan.empty": "没有可清理项。\n",
+		"clean.selectTitle": "勾选要清理的分类（空格切换，回车确认）：",
+		"clean.selectMessage": "分类",
+		"clean.itemMeta": "（{count} 项）",
+		"clean.noneSelected": "未选择分类，未清理。\n",
+		"clean.confirm": "删除 {count} 项（约 {size}）？",
+		"clean.cancelled": "已取消。\n",
+		"clean.dryRun": "仅预览。去掉 --dry-run 并勾选后才会删除。\n",
+		"clean.deleting": "正在删除…",
+		"clean.deletingPath": "正在删除 · {path}",
+		"clean.done": "已删除 {count} 项，估算释放 {size}",
+		"clean.failed": "失败 {count} 项",
+		"clean.nothing": "没有可清理项。\n",
+		"risk.safe": "安全",
+		"risk.moderate": "中等",
+		"risk.risky": "高风险",
+		"categories.title": "macctl 分类",
+		"categories.legend": "风险: ● 安全  ● 中等  ● 高风险（需 --risky）",
+		"doctor.title": "macctl doctor",
+		"doctor.supported": "受支持:",
+		"agent.stderr": "（stderr）Agent 请勿直接删除；将计划展示给用户确认后再执行 clean -y",
+		"group.systemJunk": "系统垃圾",
+		"group.browser": "浏览器",
+		"group.dev": "开发环境",
+		"group.apps": "应用",
+		"group.storage": "存储",
+		"group.backup": "备份",
+		"group.maintain": "系统维护",
+		"cat.trash": "废纸篓",
+		"cat.temp": "临时文件",
+		"cat.user-cache": "用户缓存",
+		"cat.user-logs": "用户日志",
+		"cat.browser": "浏览器缓存",
+		"cat.dev": "开发缓存",
+		"cat.apps": "应用缓存",
+		"cat.finder": "Finder 垃圾",
+		"cat.installer": "安装包残留",
+		"cat.leftovers": "卸载残留",
+		"cat.homebrew": "Homebrew",
+		"cat.docker": "Docker 可回收项",
+		"cat.large-files": "大文件",
+		"cat.ios-backups": "iOS 备份",
+		"cat.mail-attachments": "邮件附件",
+		"cat.duplicates": "重复文件",
+		"cat.launch-orphans": "孤儿启动项",
+		"desc.trash": "~/.Trash",
+		"desc.temp": "/tmp 与用户临时目录",
+		"desc.user-cache": "~/Library/Caches（排除浏览器与开发缓存）",
+		"desc.user-logs": "~/Library/Logs",
+		"desc.browser": "Safari/Chrome/Firefox/Edge/Brave/Arc 等缓存（不含 Cookie/密码）",
+		"desc.dev": "npm/yarn/pnpm/bun、pip、Cargo、Go、Xcode、Android、JetBrains…",
+		"desc.apps": "Adobe/Steam/Teams/Discord/Spotify…",
+		"desc.finder": "QuickLook、字体缓存、.DS_Store",
+		"desc.installer": "Downloads 中较旧的 DMG/PKG/ZIP",
+		"desc.leftovers": "已卸载应用留下的 Preferences/Caches/Containers/LaunchAgents",
+		"desc.homebrew": "brew 下载缓存（Intel 与 Apple Silicon 双前缀）",
+		"desc.docker": "仅预览，不触碰 Volume",
+		"desc.large-files": "用户目录下超过阈值的大文件预览",
+		"desc.ios-backups": "MobileSync 本地备份（用户数据）",
+		"desc.mail-attachments": "Mail Downloads",
+		"desc.duplicates": "Downloads 同名同大小候选（需人工确认）",
+		"desc.launch-orphans": "指向不存在 App 的 LaunchAgents"
+	}
+};
+const GROUP_KEY = {
+	"系统垃圾": "group.systemJunk",
+	"浏览器": "group.browser",
+	"开发环境": "group.dev",
+	"应用": "group.apps",
+	"存储": "group.storage",
+	"备份": "group.backup",
+	"系统维护": "group.maintain",
+	"System junk": "group.systemJunk",
+	Browser: "group.browser",
+	Development: "group.dev",
+	Apps: "group.apps",
+	Storage: "group.storage",
+	Backups: "group.backup",
+	Maintenance: "group.maintain"
+};
+let cached = null;
+function safeDefaults(domain, key) {
+	try {
+		return execFileSync("/usr/bin/defaults", [
+			"read",
+			"-g",
+			key
+		], {
+			encoding: "utf8",
+			timeout: 2e3
+		}).trim();
+	} catch {
+		return "";
+	}
+}
+function normalizeLocale(raw) {
+	const s = raw.toLowerCase().replace(/_/g, "-");
+	if (!s || s === "c" || s.startsWith("c.")) return null;
+	if (s.startsWith("zh")) return "zh";
+	if (/^[a-z]{2}/.test(s)) return "en";
+	return null;
+}
+/** Prefer macOS UI language, then LANG; override with MACCTL_LANG=zh|en. */
+function detectLocale() {
+	if (cached) return cached;
+	const override = (process.env.MACCTL_LANG || process.env.macctl_lang || "").trim().toLowerCase();
+	if (override.startsWith("zh")) return cached = "zh";
+	if (override.startsWith("en")) return cached = "en";
+	const m = safeDefaults("NSGlobalDomain", "AppleLanguages").match(/"([a-z]{2}(?:-[A-Za-z0-9]+)?)"/i);
+	if (m?.[1]) {
+		const hit = normalizeLocale(m[1]);
+		if (hit) return cached = hit;
+	}
+	const appleLocale = safeDefaults("NSGlobalDomain", "AppleLocale");
+	{
+		const hit = normalizeLocale(appleLocale);
+		if (hit) return cached = hit;
+	}
+	for (const key of [
+		"LC_ALL",
+		"LC_MESSAGES",
+		"LANG"
+	]) {
+		const hit = normalizeLocale(process.env[key] || "");
+		if (hit) return cached = hit;
+	}
+	return cached = "en";
+}
+function t(key, vars) {
+	const locale = detectLocale();
+	let s = catalogs[locale][key] ?? catalogs.en[key] ?? key;
+	if (vars) for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, String(v));
+	return s;
+}
+function categoryName(id) {
+	return t(`cat.${id}`);
+}
+function categoryDesc(id) {
+	return t(`desc.${id}`);
+}
+function groupName(group) {
+	const key = GROUP_KEY[group];
+	return key ? t(key) : group;
+}
 // src/scanners/index.ts
 var scanners_exports = /* @__PURE__ */ __exportAll({ scanCategory: () => scanCategory });
 const DEFAULT_SAFE = [
@@ -437,7 +671,7 @@ function defaultCategories(includeRisky = false) {
 }
 async function scanAll(options = {}) {
 	return (await mapPool(options.categories?.length ? options.categories : defaultCategories(options.includeRisky), 4, async (id) => {
-		options.onProgress?.(CATEGORIES[id]?.name ?? id);
+		options.onProgress?.(categoryName(id));
 		return scanCategory(id, options);
 	})).flat().sort((a, b) => b.size - a.size);
 }
@@ -1135,8 +1369,8 @@ function summarize(items) {
 	}
 	return [...byCat.entries()].map(([id, v]) => ({
 		id,
-		name: CATEGORIES[id].name,
-		group: CATEGORIES[id].group,
+		name: categoryName(id),
+		group: groupName(CATEGORIES[id].group),
 		risk: CATEGORIES[id].risk,
 		...v
 	})).sort((a, b) => b.size - a.size);
@@ -1166,18 +1400,21 @@ function shortPath(p) {
 function printScanTable(items, verbose = false) {
 	const rows = summarize(items);
 	console.log();
-	console.log(chalk.bold("扫描结果"));
+	console.log(chalk.bold(t("scan.results")));
 	console.log(chalk.dim("─".repeat(64)));
 	let total = 0;
 	for (const row of rows) {
 		total += row.size;
 		const icon = row.risk === "safe" ? chalk.green("●") : row.risk === "moderate" ? chalk.yellow("●") : chalk.red("●");
-		console.log(`  ${icon} ${row.name.padEnd(16)} ${formatSize(row.size).padStart(10)}  ${chalk.dim(`${row.count} 项 · ${row.group}`)}`);
+		console.log(`  ${icon} ${row.name.padEnd(16)} ${formatSize(row.size).padStart(10)}  ${chalk.dim(t("scan.itemsGroup", {
+			count: row.count,
+			group: row.group
+		}))}`);
 	}
 	console.log(chalk.dim("─".repeat(64)));
-	console.log(`  ${chalk.bold(formatSize(total).padStart(10))}  可清理估算（逻辑大小）`);
+	console.log(`  ${chalk.bold(formatSize(total).padStart(10))}  ${t("scan.estimate")}`);
 	if (verbose) {
-		console.log(chalk.cyan("\n最大条目"));
+		console.log(chalk.cyan(`\n${t("scan.largest")}`));
 		for (const item of items.slice(0, 15)) {
 			console.log(`  ${formatSize(item.size).padStart(10)}  ${item.name}`);
 			console.log(chalk.dim(`             ${shortPath(item.path)}`));
@@ -1189,24 +1426,24 @@ function printScanTable(items, verbose = false) {
 async function runScan(opts) {
 	const categories = opts.category ? [opts.category] : defaultCategories(!!opts.risky);
 	for (const id of categories) if (!(id in CATEGORIES)) {
-		console.error(chalk.red(`未知分类: ${id}`));
+		console.error(chalk.red(`Unknown category: ${id}`));
 		process.exitCode = 1;
 		return;
 	}
-	const platform = getPlatformInfo$1();
+	const platform = getPlatformInfo();
 	const interactive = !opts.json && !!process.stdout.isTTY;
 	const spinner = interactive ? ora({
-		text: "扫描中…",
+		text: t("scan.scanning"),
 		discardStdin: false
 	}).start() : null;
-	if (!opts.json && !interactive) console.error(chalk.dim("扫描中…"));
+	if (!opts.json && !interactive) console.error(chalk.dim(t("scan.scanning")));
 	let items;
 	try {
 		items = await scanAll({
 			categories,
 			includeRisky: opts.risky,
 			onProgress: (label) => {
-				if (spinner) spinner.text = `扫描中 · ${label}`;
+				if (spinner) spinner.text = t("scan.scanningCat", { name: label });
 			}
 		});
 	} finally {
@@ -1229,29 +1466,35 @@ async function runScan(opts) {
 		}, null, 2));
 		return;
 	}
-	console.log(chalk.dim(`平台: ${platform.chipName} · ${platform.arch} · macOS ${platform.version}`));
+	console.log(chalk.dim(t("scan.platform", {
+		chip: platform.chipName,
+		arch: platform.arch,
+		version: platform.version
+	})));
 	printScanTable(items, opts.verbose);
-	if (!opts.risky) console.log(chalk.dim("提示: 加 --risky 可包含安装包、卸载残留、iOS 备份、大文件等"));
-	console.log(chalk.dim(`合计估算 ${formatSize(items.reduce((s, i) => s + i.size, 0))}（APFS 实际可释放空间可能更少）\n`));
+	if (!opts.risky) console.log(chalk.dim(t("scan.tipRisky")));
+	console.log(chalk.dim(t("scan.apfsNote", { size: formatSize(items.reduce((s, i) => s + i.size, 0)) }) + "\n"));
 }
 function listCategories() {
 	console.log();
-	console.log(chalk.bold("macctl 分类"));
+	console.log(chalk.bold(t("categories.title")));
 	console.log(chalk.dim("─".repeat(64)));
 	const groups = /* @__PURE__ */ new Map();
 	for (const c of Object.values(CATEGORIES)) {
-		const arr = groups.get(c.group) ?? [];
-		arr.push(c);
-		groups.set(c.group, arr);
+		const g = groupName(c.group);
+		const arr = groups.get(g) ?? [];
+		arr.push(c.id);
+		groups.set(g, arr);
 	}
-	for (const [group, cats] of groups) {
+	for (const [group, ids] of groups) {
 		console.log(chalk.cyan(`\n${group}`));
-		for (const c of cats) {
+		for (const id of ids) {
+			const c = CATEGORIES[id];
 			const icon = c.risk === "safe" ? chalk.green("●") : c.risk === "moderate" ? chalk.yellow("●") : chalk.red("●");
-			console.log(`  ${icon} ${c.id.padEnd(18)} ${chalk.dim(c.description)}`);
+			console.log(`  ${icon} ${id.padEnd(18)} ${chalk.dim(categoryDesc(id))}`);
 		}
 	}
-	console.log(chalk.dim("\n安全: ● safe  ● moderate  ● risky（需 --risky）\n"));
+	console.log(chalk.dim(`\n${t("categories.legend")}\n`));
 }
 // src/lib/history.ts
 const DIR = join(HOME, ".macctl");
@@ -1283,17 +1526,17 @@ async function runClean(opts) {
 	const scanIds = opts.categories?.length ? opts.categories : opts.category ? [opts.category] : defaultCategories(!!opts.risky);
 	const interactive = !opts.json && !!process.stdout.isTTY;
 	const spinner = interactive ? ora({
-		text: "扫描中…",
+		text: t("scan.scanning"),
 		discardStdin: false
 	}).start() : null;
-	if (!opts.json && !interactive) console.error(chalk.dim("扫描中…"));
+	if (!opts.json && !interactive) console.error(chalk.dim(t("scan.scanning")));
 	let items;
 	try {
 		items = await scanAll({
 			categories: scanIds,
 			includeRisky: opts.risky,
 			onProgress: (label) => {
-				if (spinner) spinner.text = `扫描中 · ${label}`;
+				if (spinner) spinner.text = t("scan.scanningCat", { name: label });
 			}
 		});
 	} finally {
@@ -1308,42 +1551,96 @@ async function runClean(opts) {
 		console.log(JSON.stringify({
 			dryRun,
 			totalBytes: actionable.reduce((s, i) => s + i.size, 0),
-			items: actionable
+			items: actionable,
+			categories: summarize(actionable)
 		}, null, 2));
 		return;
 	}
+	const platform = getPlatformInfo();
+	console.log(chalk.dim(t("scan.platform", {
+		chip: platform.chipName,
+		arch: platform.arch,
+		version: platform.version
+	})));
 	printScanTable(actionable, true);
 	if (actionable.length === 0) {
-		console.log(chalk.green("没有可清理项。\n"));
+		console.log(chalk.green(t("clean.nothing")));
 		return;
 	}
+	const byCat = /* @__PURE__ */ new Map();
+	for (const item of actionable) {
+		const arr = byCat.get(item.category) ?? [];
+		arr.push(item);
+		byCat.set(item.category, arr);
+	}
+	let selectedIds;
+	if (opts.all || !!opts.category || !!opts.categories?.length) selectedIds = [...byCat.keys()];
+	else if (!interactive) {
+		console.log(chalk.yellow(t("clean.noneSelected")));
+		console.log(chalk.dim("Use -a -y for non-interactive clean.\n"));
+		return;
+	} else {
+		console.log(chalk.bold(t("clean.selectTitle")));
+		const rows = [...byCat.entries()].map(([id, catItems]) => {
+			const size = catItems.reduce((s, i) => s + i.size, 0);
+			const risk = catItems[0]?.risk ?? "moderate";
+			return {
+				name: `${risk === "safe" ? chalk.green("●") : risk === "moderate" ? chalk.yellow("●") : chalk.red("●")} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t("clean.itemMeta", { count: catItems.length }))}`,
+				value: id,
+				checked: risk !== "risky"
+			};
+		});
+		selectedIds = await checkbox({
+			message: t("clean.selectMessage"),
+			choices: rows,
+			pageSize: Math.min(16, rows.length + 2)
+		});
+	}
+	if (selectedIds.length === 0) {
+		console.log(chalk.yellow(t("clean.noneSelected")));
+		return;
+	}
+	const selected = actionable.filter((i) => selectedIds.includes(i.category));
+	const totalBytes = selected.reduce((s, i) => s + i.size, 0);
 	if (dryRun) {
-		console.log(chalk.yellow("仅预览，未删除。去掉 --dry-run 即开始清理。\n"));
+		console.log(chalk.yellow(t("clean.dryRun")));
 		await appendHistory({
 			at: (/* @__PURE__ */ new Date()).toISOString(),
 			action: "clean",
 			dryRun: true,
-			categories: [...new Set(actionable.map((i) => i.category))],
-			freedBytes: actionable.reduce((s, i) => s + i.size, 0),
-			items: actionable.length,
-			arch: getPlatformInfo().arch,
-			chip: getPlatformInfo().chip
+			categories: selectedIds,
+			freedBytes: totalBytes,
+			items: selected.length,
+			arch: platform.arch,
+			chip: platform.chip
 		});
 		return;
 	}
 	if (!opts.yes) {
+		if (!interactive) {
+			console.log(chalk.yellow(t("clean.cancelled")));
+			return;
+		}
 		if (!await confirm({
-			message: `删除 ${actionable.length} 项（约 ${formatSize(actionable.reduce((s, i) => s + i.size, 0))}）？`,
-			default: true
+			message: t("clean.confirm", {
+				count: selected.length,
+				size: formatSize(totalBytes)
+			}),
+			default: false
 		})) {
-			console.log(chalk.yellow("已取消。\n"));
+			console.log(chalk.yellow(t("clean.cancelled")));
 			return;
 		}
 	}
+	const delSpinner = interactive ? ora({
+		text: t("clean.deleting"),
+		discardStdin: false
+	}).start() : null;
 	let freed = 0;
 	let okCount = 0;
 	const errors = [];
-	for (const item of actionable) {
+	for (const item of selected) {
+		if (delSpinner) delSpinner.text = t("clean.deletingPath", { path: shortPath(item.path) });
 		const err = await removePath(item.path);
 		if (err) errors.push(`${shortPath(item.path)}: ${err}`);
 		else {
@@ -1351,9 +1648,13 @@ async function runClean(opts) {
 			okCount += 1;
 		}
 	}
-	console.log(chalk.green(`\n已删除 ${okCount} 项，估算释放 ${formatSize(freed)}`));
+	delSpinner?.stop();
+	console.log(chalk.green(`\n${t("clean.done", {
+		count: okCount,
+		size: formatSize(freed)
+	})}`));
 	if (errors.length) {
-		console.log(chalk.red(`失败 ${errors.length} 项`));
+		console.log(chalk.red(t("clean.failed", { count: errors.length })));
 		for (const e of errors.slice(0, 10)) console.log(chalk.dim(`  ${e}`));
 	}
 	console.log();
@@ -1361,11 +1662,11 @@ async function runClean(opts) {
 		at: (/* @__PURE__ */ new Date()).toISOString(),
 		action: "clean",
 		dryRun: false,
-		categories: [...new Set(actionable.map((i) => i.category))],
+		categories: selectedIds,
 		freedBytes: freed,
 		items: okCount,
-		arch: getPlatformInfo().arch,
-		chip: getPlatformInfo().chip
+		arch: platform.arch,
+		chip: platform.chip
 	});
 }
 // src/commands/analyze.ts
@@ -1446,7 +1747,7 @@ const HOTSPOTS = [
 	}
 ];
 async function runAnalyze(opts = {}) {
-	const platform = getPlatformInfo$1();
+	const platform = getPlatformInfo();
 	let df = "";
 	try {
 		df = await run$1("/bin/df", ["-h", "/"]);
@@ -1599,13 +1900,13 @@ async function runSystem(opts) {
 		action: "system",
 		dryRun: !!opts.dryRun,
 		note: tasks.map((t) => t.name).join(", "),
-		arch: getPlatformInfo$1().arch,
-		chip: getPlatformInfo$1().chip
+		arch: getPlatformInfo().arch,
+		chip: getPlatformInfo().chip
 	});
 }
 // src/commands/monitor.ts
 function runMonitor(opts = {}) {
-	const p = getPlatformInfo$1();
+	const p = getPlatformInfo();
 	let load = "";
 	let topCpu = "";
 	try {
@@ -1787,8 +2088,8 @@ async function runUninstall(opts = {}) {
 		freedBytes: freed,
 		items: targets.length,
 		note: targets.map((t) => t.name).join(", "),
-		arch: getPlatformInfo$1().arch,
-		chip: getPlatformInfo$1().chip
+		arch: getPlatformInfo().arch,
+		chip: getPlatformInfo().chip
 	});
 }
 // src/commands/history.ts
@@ -1823,10 +2124,9 @@ async function runHistory(opts = {}) {
 // src/commands/agent.ts
 /**
 * Agent-facing plan: scan only, never delete.
-* Cursor / Codex / Claude 应先拿 JSON 计划，再经用户审批后调用 clean --yes。
 */
 async function runAgentPlan(opts = {}) {
-	const platform = getPlatformInfo$1();
+	const platform = getPlatformInfo();
 	const items = await scanAll({
 		includeRisky: !!opts.risky,
 		categories: defaultCategories(!!opts.risky)
@@ -1835,7 +2135,7 @@ async function runAgentPlan(opts = {}) {
 		tool: "macctl",
 		mode: "plan",
 		policy: {
-			defaultAction: "dry-run",
+			defaultAction: "scan-select-confirm",
 			requireApprovalFor: [
 				"risky",
 				"leftovers",
@@ -1861,61 +2161,63 @@ async function runAgentPlan(opts = {}) {
 		totalBytes: items.reduce((s, i) => s + i.size, 0),
 		totalItems: items.length,
 		suggestedCommands: [
-			"macctl --json",
-			"macctl clean -y",
-			opts.risky ? "macctl clean -r -y" : "macctl -r --json"
+			"macctl scan --json",
+			"macctl clean -a -y",
+			opts.risky ? "macctl clean -r -a -y" : "macctl scan -r --json"
 		]
 	};
 	console.log(JSON.stringify(plan, null, 2));
-	console.error(chalk.dim("（stderr）Agent 请勿直接删除；将计划展示给用户确认后再执行 clean --yes"));
+	console.error(chalk.dim(t("agent.stderr")));
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description("macOS 清理工具（Intel / Apple Silicon）— 直接 macctl 即扫描").version("0.1.0").option("-c, --category <id>", "只处理一个分类").option("-r, --risky", "包含高风险分类").option("-v, --verbose", "列出最大条目").option("--json", "JSON 输出").action(async (opts) => {
-	await runScan({
-		category: opts.category,
-		risky: opts.risky,
-		verbose: opts.verbose,
-		json: opts.json
-	});
-});
-program.command("scan").description("扫描可清理项").option("-c, --category <id>", "只扫一个分类").option("-r, --risky", "包含高风险分类").option("-v, --verbose", "列出最大条目").option("--json", "JSON 输出").action(async (opts) => {
-	await runScan(opts);
-});
-program.command("clean").description("直接清理（确认后删除；加 --yes 跳过确认）").option("-c, --category <id>", "只清理一个分类").option("--categories <ids>", "逗号分隔多个分类", (v) => v.split(",").map((s) => s.trim())).option("-a, --all", "清理默认安全/中等分类").option("-r, --risky", "允许高风险分类").option("-y, --yes", "跳过确认，直接删").option("-d, --dry-run", "只预览不删除").option("--json", "JSON 输出").action(async (opts) => {
+program.name("macctl").description(t("cli.description")).version("0.1.0");
+program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
+	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
+		await runScan({
+			category: opts.category,
+			risky: opts.risky,
+			verbose: opts.verbose,
+			json: true
+		});
+		return;
+	}
 	await runClean(opts);
 });
-program.command("analyze").alias("disk").description("磁盘分析").option("--json", "JSON 输出").action(async (opts) => {
+program.command("scan").description(t("cmd.scan")).option("-c, --category <id>", t("opt.category")).option("-r, --risky", t("opt.risky")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
+	await runScan(opts);
+});
+program.command("analyze").alias("disk").description(t("cmd.analyze")).option("--json", t("opt.json")).action(async (opts) => {
 	await runAnalyze(opts);
 });
-program.command("status").alias("monitor").description("系统状态").option("--json", "JSON 输出").action((opts) => {
+program.command("status").alias("monitor").description(t("cmd.status")).option("--json", t("opt.json")).action((opts) => {
 	runMonitor(opts);
 });
-program.command("uninstall").description("卸载应用 / 查残留").option("--leftovers-only", "只扫卸载残留").option("-y, --yes", "跳过确认").option("-d, --dry-run", "只预览").action(async (opts) => {
+program.command("uninstall").description(t("cmd.uninstall")).option("--leftovers-only", "leftovers only").option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).action(async (opts) => {
 	await runUninstall(opts);
 });
-program.command("system").description("系统维护").option("--dns", "刷新 DNS").option("--purgeable", "释放可清除空间").option("--memory", "purge 内存").option("--quicklook", "重置 Quick Look").option("--spotlight", "重建 Spotlight").option("-d, --dry-run", "只预览").option("-y, --yes", "执行").action(async (opts) => {
+program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
 	await runSystem(opts);
 });
-program.command("history").description("操作历史").option("--clear", "清空").option("--json", "JSON 输出").action(async (opts) => {
+program.command("history").description(t("cmd.history")).option("--clear", "clear").option("--json", t("opt.json")).action(async (opts) => {
 	await runHistory(opts);
 });
-program.command("categories").description("分类列表").action(() => {
+program.command("categories").description(t("cmd.categories")).action(() => {
 	listCategories();
 });
-program.command("agent").description("Agent 计划 JSON（只读）").option("-r, --risky", "含高风险").action(async (opts) => {
+program.command("agent").description(t("cmd.agent")).option("-r, --risky", t("opt.risky")).action(async (opts) => {
 	await runAgentPlan(opts);
 });
-program.command("doctor").description("架构检查").action(() => {
-	const p = getPlatformInfo$1();
+program.command("doctor").description(t("cmd.doctor")).action(() => {
+	const p = getPlatformInfo();
 	console.log();
-	console.log(chalk.bold("macctl doctor"));
+	console.log(chalk.bold(t("doctor.title")));
 	console.log(chalk.dim("─".repeat(48)));
 	console.log(`OS:       darwin ${p.version} (${p.build})`);
 	console.log(`Arch:     ${p.arch}`);
 	console.log(`Chip:     ${p.chipName} (${p.chip})`);
 	console.log(`Node:     ${p.node}`);
-	console.log(`Supported:${p.supported ? chalk.green(" yes") : chalk.red(" no")}`);
+	console.log(`${t("doctor.supported")}${p.supported ? chalk.green(" yes") : chalk.red(" no")}`);
 	console.log();
 	if (!p.supported) process.exitCode = 1;
 });

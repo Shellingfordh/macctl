@@ -6,6 +6,7 @@ import { CATEGORIES } from '../types.js';
 import { named } from '../lib/collect.js';
 import { exists, getSize, mapPool } from '../lib/fs.js';
 import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
+import { categoryName, groupName } from '../lib/i18n.js';
 
 export type ScanOptions = {
   categories?: CategoryId[];
@@ -30,7 +31,7 @@ export function defaultCategories(includeRisky = false): CategoryId[] {
 export async function scanAll(options: ScanOptions = {}): Promise<CleanableItem[]> {
   const ids = options.categories?.length ? options.categories : defaultCategories(options.includeRisky);
   const batches = await mapPool(ids, 4, async (id) => {
-    options.onProgress?.(CATEGORIES[id]?.name ?? id);
+    options.onProgress?.(categoryName(id));
     return scanCategory(id, options);
   });
   return batches.flat().sort((a, b) => b.size - a.size);
@@ -415,8 +416,8 @@ export function summarize(items: CleanableItem[]) {
   }
   return [...byCat.entries()].map(([id, v]) => ({
     id,
-    name: CATEGORIES[id].name,
-    group: CATEGORIES[id].group,
+    name: categoryName(id),
+    group: groupName(CATEGORIES[id].group),
     risk: CATEGORIES[id].risk,
     ...v,
   })).sort((a, b) => b.size - a.size);

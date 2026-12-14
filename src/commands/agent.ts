@@ -1,10 +1,10 @@
 import chalk from 'chalk';
 import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
 import { getPlatformInfo } from '../platform.js';
+import { t } from '../lib/i18n.js';
 
 /**
  * Agent-facing plan: scan only, never delete.
- * Cursor / Codex / Claude 应先拿 JSON 计划，再经用户审批后调用 clean --yes。
  */
 export async function runAgentPlan(opts: { risky?: boolean } = {}): Promise<void> {
   const platform = getPlatformInfo();
@@ -13,7 +13,7 @@ export async function runAgentPlan(opts: { risky?: boolean } = {}): Promise<void
     tool: 'macctl',
     mode: 'plan',
     policy: {
-      defaultAction: 'dry-run',
+      defaultAction: 'scan-select-confirm',
       requireApprovalFor: ['risky', 'leftovers', 'ios-backups', 'docker', 'uninstall'],
       neverAutoDelete: ['Docker volumes', 'Ollama models', 'iOS backups', 'Mail attachments'],
     },
@@ -28,11 +28,11 @@ export async function runAgentPlan(opts: { risky?: boolean } = {}): Promise<void
     totalBytes: items.reduce((s, i) => s + i.size, 0),
     totalItems: items.length,
     suggestedCommands: [
-      'macctl --json',
-      'macctl clean -y',
-      opts.risky ? 'macctl clean -r -y' : 'macctl -r --json',
+      'macctl scan --json',
+      'macctl clean -a -y',
+      opts.risky ? 'macctl clean -r -a -y' : 'macctl scan -r --json',
     ],
   };
   console.log(JSON.stringify(plan, null, 2));
-  console.error(chalk.dim('（stderr）Agent 请勿直接删除；将计划展示给用户确认后再执行 clean --yes'));
+  console.error(chalk.dim(t('agent.stderr')));
 }

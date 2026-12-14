@@ -7,9 +7,9 @@
 > 设计参考（能力整合，非代码搬运）：[Mole](https://github.com/tw93/Mole)、[guhcostan/mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli)、[QDenka/MacCleanCLI](https://github.com/QDenka/MacCleanCLI)、[TidyLeft](https://github.com/seanay-sys/tidyleft)、[SparkClean](https://github.com/georgekhananaev/spark-clean)、[OpenClean](https://github.com/leoAnimesh/OpenClean)、[abansod/mac-cleaner](https://github.com/abansod/mac-cleaner)。
 
 ```bash
-macctl              # 直接扫描
-macctl clean        # 直接清理（确认后删除）
-macctl clean -y     # 跳过确认
+macctl              # 扫描 → 勾选分类 → 确认清理
+macctl scan         # 只扫描
+macctl clean -a -y  # 全选并跳过确认（脚本用）
 ```
 
 ---
@@ -26,7 +26,7 @@ macctl clean -y     # 跳过确认
 | **TidyLeft** | 卸载残留专项（Bundle ID / Team ID） |
 | **SparkClean / OpenClean** | 图形化 + 磁盘地图（常要求 macOS 14+） |
 
-**macctl** 把这些能力收成一条 Intel / M 芯片通用的 CLI：路径规则不绑定架构，Homebrew 双前缀自动识别；启动即扫描，清理默认真删，Agent 只能拿计划不能直接删。
+**macctl** 把这些能力收成一条 Intel / M 芯片通用的 CLI：路径规则不绑定架构，Homebrew 双前缀自动识别；默认流程与 mac-cleaner-cli 一致——**先扫描、勾选分类、再确认删除**。界面语言跟随系统（`AppleLanguages` / `LANG`，可用 `MACCTL_LANG=zh|en` 强制）。
 
 ---
 
@@ -69,9 +69,9 @@ macctl doctor
 
 ```
 macctl
-├── （无子命令）  直接扫描
-├── scan          扫描（只读）
-├── clean         清理（确认后删除；-y 跳过确认）
+├── （无子命令）  扫描 → 勾选 → 确认清理
+├── scan          仅扫描（只读）
+├── clean         同默认流程；-a 全选，-y 跳过确认
 ├── analyze|disk  磁盘 + 平台热点
 ├── status|monitor CPU / 内存 / 磁盘快照
 ├── uninstall     卸载 App + Bundle ID 关联文件
@@ -82,32 +82,32 @@ macctl
 └── doctor        Intel / Apple Silicon 兼容检查
 ```
 
-### 1. 扫描（默认入口）
+### 1. 默认流程（扫描 → 勾选 → 确认）
 
 ```bash
-macctl                  # 等同 scan
-macctl scan -v
-macctl scan -c dev
+macctl                  # 交互清理
 macctl -r               # 含高风险分类
-macctl --json           # 给脚本 / Agent
+macctl scan             # 只看不删
+macctl scan --json      # 脚本 / Agent
 ```
 
-### 2. 清理（默认直接清）
+### 2. 清理
 
 ```bash
-macctl clean            # 扫描后确认，确认即删
-macctl clean -y         # 不询问，直接删
+macctl clean            # 扫描后勾选分类，再确认删除
+macctl clean -a -y      # 全选 + 跳过确认（脚本）
 macctl clean -c browser
 macctl clean -r         # 含高风险分类
-macctl clean --dry-run  # 可选：只看不删
+macctl clean --dry-run  # 勾选后只预览
 ```
 
 **规则：**
 
-- `macctl clean` = 直接清理（默认会问一句确认；`-y` 跳过）  
-- 只有加 `--dry-run` 才只预览  
+- 默认先扫描，再勾选分类，最后确认才删  
+- `-a` / `-c` / `-y` 可跳过勾选；仅 `-y` 时仍会勾选界面除非配 `-a`  
 - `risky` 分类必须显式 `-r`  
 - Docker Volume / iOS 备份 / 邮件附件不会静默删  
+- 语言：跟随系统；`MACCTL_LANG=zh` 或 `en` 可强制  
 
 ### 3. 磁盘分析
 
@@ -216,7 +216,7 @@ macctl categories
 
 ## 安全原则
 
-1. **启动即扫描；清理默认真删**（可加确认；`--dry-run` 可选）  
+1. **先扫描、勾选、再确认删除**（`-a -y` 可脚本化；`--dry-run` 可选）  
 2. **风险分级**：safe / moderate / risky  
 3. **系统路径保护**：拒绝删 `/System`、`/usr`、家目录根等  
 4. **符号链接不当作普通目录递归清空**  

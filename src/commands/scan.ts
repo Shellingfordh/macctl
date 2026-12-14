@@ -6,6 +6,7 @@ import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
 import { formatSize } from '../lib/size.js';
 import { printScanTable } from './shared.js';
 import { getPlatformInfo } from '../platform.js';
+import { categoryDesc, categoryName, groupName, t } from '../lib/i18n.js';
 
 export async function runScan(opts: {
   category?: string;
@@ -19,7 +20,7 @@ export async function runScan(opts: {
 
   for (const id of categories) {
     if (!(id in CATEGORIES)) {
-      console.error(chalk.red(`未知分类: ${id}`));
+      console.error(chalk.red(`Unknown category: ${id}`));
       process.exitCode = 1;
       return;
     }
@@ -28,10 +29,10 @@ export async function runScan(opts: {
   const platform = getPlatformInfo();
   const interactive = !opts.json && !!process.stdout.isTTY;
   const spinner = interactive
-    ? ora({ text: '扫描中…', discardStdin: false }).start()
+    ? ora({ text: t('scan.scanning'), discardStdin: false }).start()
     : null;
   if (!opts.json && !interactive) {
-    console.error(chalk.dim('扫描中…'));
+    console.error(chalk.dim(t('scan.scanning')));
   }
 
   let items;
@@ -40,7 +41,7 @@ export async function runScan(opts: {
       categories,
       includeRisky: opts.risky,
       onProgress: (label) => {
-        if (spinner) spinner.text = `扫描中 · ${label}`;
+        if (spinner) spinner.text = t('scan.scanningCat', { name: label });
       },
     });
   } finally {
@@ -65,30 +66,40 @@ export async function runScan(opts: {
     return;
   }
 
-  console.log(chalk.dim(`平台: ${platform.chipName} · ${platform.arch} · macOS ${platform.version}`));
+  console.log(chalk.dim(t('scan.platform', {
+    chip: platform.chipName,
+    arch: platform.arch,
+    version: platform.version,
+  })));
   printScanTable(items, opts.verbose);
   if (!opts.risky) {
-    console.log(chalk.dim('提示: 加 --risky 可包含安装包、卸载残留、iOS 备份、大文件等'));
+    console.log(chalk.dim(t('scan.tipRisky')));
   }
-  console.log(chalk.dim(`合计估算 ${formatSize(items.reduce((s, i) => s + i.size, 0))}（APFS 实际可释放空间可能更少）\n`));
+  console.log(chalk.dim(t('scan.apfsNote', {
+    size: formatSize(items.reduce((s, i) => s + i.size, 0)),
+  }) + '\n'));
 }
 
 export function listCategories(): void {
   console.log();
-  console.log(chalk.bold('macctl 分类'));
+  console.log(chalk.bold(t('categories.title')));
   console.log(chalk.dim('─'.repeat(64)));
-  const groups = new Map<string, typeof CATEGORIES[CategoryId][]>();
+  const groups = new Map<string, CategoryId[]>();
   for (const c of Object.values(CATEGORIES)) {
-    const arr = groups.get(c.group) ?? [];
-    arr.push(c);
-    groups.set(c.group, arr);
+    const g = groupName(c.group);
+    const arr = groups.get(g) ?? [];
+    arr.push(c.id);
+    groups.set(g, arr);
   }
-  for (const [group, cats] of groups) {
+  for (const [group, ids] of groups) {
     console.log(chalk.cyan(`\n${group}`));
-    for (const c of cats) {
+    for (const id of ids) {
+      const c = CATEGORIES[id];
       const icon = c.risk === 'safe' ? chalk.green('●') : c.risk === 'moderate' ? chalk.yellow('●') : chalk.red('●');
-      console.log(`  ${icon} ${c.id.padEnd(18)} ${chalk.dim(c.description)}`);
+      console.log(`  ${icon} ${id.padEnd(18)} ${chalk.dim(categoryDesc(id))}`);
     }
   }
-  console.log(chalk.dim('\n安全: ● safe  ● moderate  ● risky（需 --risky）\n'));
+  console.log(chalk.dim(`\n${t('categories.legend')}\n`));
 }
+
+export { categoryName };
