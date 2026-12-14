@@ -384,22 +384,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
-  /// Quick clean: safe defaults, no confirm. Plan via engine; **delete in-app** (TCC → MacctlMenu).
+  /// Quick clean: 100% native (no Node) — TCC sticks to MacctlMenu once.
   @objc private func runQuickClean() {
-    guard Self.bundledEntry() != nil || Self.resolveMacctl() != nil else {
-      alert(L("notFound"), L("appCorrupt"))
-      return
-    }
     setBusy(true)
     statusItem.button?.toolTip = L("quickRunning")
     DispatchQueue.global(qos: .userInitiated).async {
-      let cats = "trash,temp,finder,browser,user-cache,user-logs,homebrew"
-      let plan = Self.runMacctl(["clean", "--json", "--categories", cats])
+      let items = AppCleaner.items(forCategoryIds: AppCleaner.menuCategories)
       let outcome: (ok: Bool, text: String) = {
-        guard plan.ok else {
-          return (false, plan.stderr.isEmpty ? plan.stdout : plan.stderr)
-        }
-        let items = AppCleaner.parseCleanJson(plan.stdout)
         if items.isEmpty { return (true, L("nothing")) }
         let r = AppCleaner.delete(items)
         return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
@@ -425,28 +416,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
-  /// Clean with category picker (sensitive choice) → confirm → delete.
+  /// Clean with category picker — native scan/delete only (no Node → no repeat file prompts).
   @objc private func runCleanFlow() {
-    guard Self.bundledEntry() != nil || Self.resolveMacctl() != nil else {
-      alert(L("notFound"), L("appCorrupt"))
-      return
-    }
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
-      let r = Self.runMacctl(["scan", "--json"])
+      let rows = AppCleaner.scanCategories()
       DispatchQueue.main.async {
         self.setBusy(false)
-        guard let summary = Self.parseScan(r) else {
-          self.alert(L("scanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
-          return
-        }
-        guard !summary.rows.isEmpty else {
+        guard !rows.isEmpty else {
           self.alert(L("scanDone"), L("nothing"))
           return
         }
         self.cleanPanel = CleanPanelController(
-          rows: summary.rows,
-          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: summary.rows) },
+          rows: rows,
+          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: rows) },
           onCancel: { [weak self] in self?.cleanPanel = nil }
         )
         self.cleanPanel?.show()
@@ -469,13 +452,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
-      // Plan with engine (JSON only); delete inside MacctlMenu so TCC sticks on Apple Silicon
-      let plan = Self.runMacctl(["clean", "--json", "--categories", ids.joined(separator: ",")])
+      let items = AppCleaner.items(forCategoryIds: ids)
       let outcome: (ok: Bool, text: String) = {
-        guard plan.ok else {
-          return (false, plan.stderr.isEmpty ? plan.stdout : plan.stderr)
-        }
-        let items = AppCleaner.parseCleanJson(plan.stdout)
         if items.isEmpty { return (true, L("nothing")) }
         let r = AppCleaner.delete(items)
         return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
