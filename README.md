@@ -8,7 +8,7 @@ Two separate products for macOS (**Apple Silicon** and **Intel**):
 |--|--|--|
 | What | Menu bar UI — monitor + clean | Terminal tool for scripts / agents |
 | Install | [Releases](https://github.com/Shellingfordh/macctl/releases) → `MacctlMenu-macos-universal.zip` | `install.sh` or `npm i -g` |
-| Needs the other? | **No** — ships its own engine + Node | **No** — optional; independent of the app |
+| Needs the other? | **No** — ships engine (`cli.cjs`); uses system Node or downloads one arch-matched Node **once** (~25MB) | **No** — optional; independent of the app |
 
 ```bash
 # Terminal CLI (optional)
@@ -25,7 +25,7 @@ macctl clean -a -y
 2. Download `MacctlMenu-macos-universal.zip` (universal: Intel + Apple Silicon)  
 3. Unzip to `~/Applications` and open  
 
-The app embeds a portable Node runtime and the clean engine. **You do not install the Terminal CLI to use the menu bar.** Cleaning runs inside the app (no Terminal TCC loops). Optional Start at Login. UI follows system language. The app checks GitHub Releases and can update itself.
+The Release zip stays small (engine only — **not** dual-arch Node). On first clean/scan it uses system Node if present, otherwise downloads a portable Node for **your chip only** into Application Support. **You do not need the Terminal CLI.** Cleaning runs inside the app (no Terminal TCC loops). Optional Start at Login. UI follows system language; the app can self-update from Releases.
 
 ---
 

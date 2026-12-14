@@ -57,7 +57,7 @@ enum AutoUpdater {
       try fm.removeItem(at: dest)
     }
     try fm.copyItem(at: appURL, to: dest)
-    // App zip is self-contained (bundled Node + CLI). Terminal CLI is a separate product.
+    // Slim app zip (engine only). Portable Node lives in Application Support if needed.
 
     DispatchQueue.main.async {
       relaunch(from: dest)

@@ -378,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Quick clean: safe/moderate defaults, no picker / no confirm.
   @objc private func runQuickClean() {
-    guard Self.bundledEntry() != nil || Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
+    guard Self.bundledEntry() != nil || Self.resolveMacctl() != nil else {
       alert(L("notFound"), L("appCorrupt"))
       return
     }
@@ -401,7 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   /// Clean with category picker (sensitive choice) → confirm → delete.
   @objc private func runCleanFlow() {
-    guard Self.bundledEntry() != nil || Self.resolveNode() != nil || Self.resolveMacctl() != nil else {
+    guard Self.bundledEntry() != nil || Self.resolveMacctl() != nil else {
       alert(L("notFound"), L("appCorrupt"))
       return
     }
@@ -658,18 +658,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     FileManager.default.fileExists(atPath: path)
   }
 
-  /// Bundled inside MacctlMenu.app — preferred. App is a separate product from Terminal CLI.
-  private static func bundledNode() -> String? {
-    guard let res = Bundle.main.resourceURL else { return nil }
-    #if arch(arm64)
-    let name = "node-darwin-arm64"
-    #else
-    let name = "node-darwin-x64"
-    #endif
-    let path = res.appendingPathComponent("runtime/\(name)").path
-    return isExec(path) ? path : nil
-  }
-
+  /// Slim zip ships `cli.cjs` only; Node is system / Application Support (download once).
   private static func bundledEntry() -> String? {
     guard let res = Bundle.main.resourceURL else { return nil }
     let cjs = res.appendingPathComponent("macctl/cli.cjs").path
@@ -679,23 +668,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private static func resolveNode() -> String? {
-    if let n = bundledNode() { return n }
-    let home = NSHomeDirectory()
-    if let pinned = try? String(contentsOfFile: "\(home)/.macctl/node-path", encoding: .utf8) {
-      let p = pinned.trimmingCharacters(in: .whitespacesAndNewlines)
-      if isExec(p) { return p }
+    EngineBootstrap.existingNode()
+  }
+
+  /// Ensures Node exists (may download ~25MB once for this Mac’s arch). Off main thread.
+  @discardableResult
+  private static func ensureEngine() -> ProcResult? {
+    if EngineBootstrap.existingNode() != nil { return nil }
+    do {
+      _ = try EngineBootstrap.ensureNode()
+      return nil
+    } catch {
+      return ProcResult(ok: false, stdout: "", stderr: L("engineDownloadFail"))
     }
-    let candidates = [
-      "\(home)/.macctl/runtime/bin/node",
-      "/opt/homebrew/bin/node",
-      "/usr/local/bin/node",
-      "/usr/bin/node",
-    ]
-    for c in candidates where isExec(c) { return c }
-    let r = runRaw("/bin/zsh", ["-lc", "command -v node"], path: enrichedPath())
-    let path = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-    if r.ok, !path.isEmpty, isExec(path) { return path }
-    return nil
   }
 
   private static func resolveEntryMjs() -> String? {
@@ -744,8 +729,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private static func runMacctl(_ args: [String]) -> ProcResult {
-    // 1) App-bundled Node + cli.cjs (standalone — no Terminal CLI install)
-    // 2) Optional system / install.sh CLI as fallback
+    // Slim app: bundled cli.cjs + Node (system or one-time download). No fat dual-arch Node in zip.
+    if let fail = ensureEngine() { return fail }
     if let node = resolveNode(), let entry = resolveEntryMjs() {
       let r = runRaw(node, [entry] + args, path: enrichedPath())
       if r.ok || !isNodeEnvError(r) { return r }

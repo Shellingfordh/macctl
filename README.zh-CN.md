@@ -8,7 +8,7 @@
 |--|--|--|
 | 用途 | 点菜单监测 / 清理 | 脚本、SSH、Agent |
 | 安装 | [Releases](https://github.com/Shellingfordh/macctl/releases) → `MacctlMenu-macos-universal.zip` | `install.sh` 或 `npm i -g` |
-| 是否依赖对方 | **否** — App 自带引擎 + Node | **否** — 与菜单栏互不绑定 |
+| 是否依赖对方 | **否** — 自带清理引擎；有系统 Node 就用，否则**按本机芯片下一次**便携 Node（约 25MB） | **否** — 与菜单栏互不绑定 |
 
 ```bash
 # 终端 CLI（可选）
@@ -25,7 +25,7 @@ macctl clean -a -y
 2. 下载 `MacctlMenu-macos-universal.zip`（Intel + Apple Silicon 通用）  
 3. 解压到 `~/Applications`，双击打开  
 
-App **内置**便携 Node 与清理引擎，**不必**再装终端 CLI。清理在 App 内完成，不会反复弹 Terminal 隐私授权。可选「登录时启动」。界面跟随系统语言；启动后可静默检查 Release 自更新。
+Release 包保持轻量（只带清理引擎，**不**塞双架构 Node）。首次清理/扫描：有系统 Node 就用，否则只下载**当前芯片**的便携 Node 到 Application Support。**不必**再装终端 CLI。清理在 App 内完成，不弹 Terminal 授权。可选登录启动；可自更新。
 
 ---
 

@@ -18,6 +18,7 @@ compile() {
   local args=(
     "$ROOT/Localize.swift"
     "$ROOT/Metrics.swift"
+    "$ROOT/Engine.swift"
     "$ROOT/Updater.swift"
     "$ROOT/main.swift"
     -O
@@ -52,7 +53,8 @@ fi
 # Self-contained CLI inside the app (separate from Terminal install.sh CLI)
 bash "$ROOT/bundle-cli.sh" "$OUT"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.2.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.2.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.2.1" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.2.1" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
-echo "✓ $OUT (standalone app — no external CLI required)"
+echo "✓ $OUT (slim zip — Node downloaded once per Mac if needed)"
+du -sh "$OUT" | sed 's/^/  size: /'
