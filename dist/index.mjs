@@ -456,6 +456,10 @@ const en = {
 	"cmd.agent": "Agent plan JSON (read-only)",
 	"cmd.doctor": "Architecture check",
 	"cmd.menubar": "Menu bar app (scan / clean dropdown)",
+	"cmd.update": "Update CLI + menu bar from GitHub Releases",
+	"update.title": "Updating macctl from GitHub…",
+	"update.done": "Update finished. Menu bar relaunches itself when a newer build is available.",
+	"update.fail": "Update failed.",
 	"opt.menubarBuild": "Rebuild MacctlMenu.app",
 	"opt.category": "Limit to one category",
 	"opt.categories": "Comma-separated categories",
@@ -550,6 +554,10 @@ const zh = {
 	"cmd.agent": "Agent 计划 JSON（只读）",
 	"cmd.doctor": "架构检查",
 	"cmd.menubar": "菜单栏（下拉扫描 / 清理）",
+	"cmd.update": "从 GitHub Release 更新 CLI 与菜单栏",
+	"update.title": "正在从 GitHub 更新 macctl…",
+	"update.done": "更新完成。有新菜单栏版本时会自行替换并重启。",
+	"update.fail": "更新失败。",
 	"opt.menubarBuild": "重新编译 MacctlMenu.app",
 	"opt.category": "只处理一个分类",
 	"opt.categories": "逗号分隔多个分类",
@@ -2822,9 +2830,26 @@ async function runMenubar(opts = {}) {
 	console.log(chalk.green(zh ? `已启动菜单栏：${app}` : `Menu bar started: ${app}`));
 	console.log(chalk.dim(zh ? "看屏幕右上角磁盘图标；点开可扫描 / 清理。" : "Look for the drive icon in the menu bar."));
 }
+// src/commands/update.ts
+const INSTALL_URL = "https://raw.githubusercontent.com/Shellingfordh/macctl/main/install.sh";
+/** Re-run the official installer (CLI + menubar from latest Release). */
+function runUpdate() {
+	console.log(chalk.bold(`\n${t("update.title")}\n`));
+	console.log(chalk.dim(INSTALL_URL));
+	const r = spawnSync("/bin/bash", ["-c", `curl -fsSL '${INSTALL_URL}' | bash`], {
+		stdio: "inherit",
+		env: process.env
+	});
+	if (r.status !== 0) {
+		console.error(chalk.red(t("update.fail")));
+		process.exitCode = r.status ?? 1;
+		return;
+	}
+	console.log(chalk.green(`\n${t("update.done")}\n`));
+}
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.1.6");
+program.name("macctl").description(t("cli.description")).version("0.1.7");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -2863,6 +2888,9 @@ program.command("agent").description(t("cmd.agent")).option("-r, --risky", t("op
 });
 program.command("menubar").alias("gui").description(t("cmd.menubar")).option("--build", t("opt.menubarBuild")).action(async (opts) => {
 	await runMenubar(opts);
+});
+program.command("update").description(t("cmd.update")).action(() => {
+	runUpdate();
 });
 program.command("doctor").description(t("cmd.doctor")).action(() => {
 	const p = getPlatformInfo();

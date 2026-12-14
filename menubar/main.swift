@@ -188,16 +188,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       name: NSWorkspace.didWakeNotification,
       object: nil
     )
+    // Auto-update from GitHub Releases (silent; relaunches if newer)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+      AutoUpdater.checkInBackground(force: false)
+    }
+  }
+
+  @objc private func onWake() {
+    refreshMetricsAsync(heavy: false, force: true)
+    AutoUpdater.checkInBackground(force: false)
   }
 
   func menuWillOpen(_ menu: NSMenu) {
     applyMetricsToMenu()
     // Menu open: allow heavy GPU/battery once; TTL still avoids spam
     refreshMetricsAsync(heavy: true, force: false)
-  }
-
-  @objc private func onWake() {
-    refreshMetricsAsync(heavy: false, force: true)
   }
 
   /// Slow background refresh for menubar title only — ~2 min, utility QoS.

@@ -150,21 +150,66 @@ if [[ "$path_ok" -eq 0 ]]; then
   fi
 fi
 
-# --- Optional menu bar app (Swift / AppKit; skip if no swiftc) ---
-if command -v swiftc >/dev/null 2>&1 && [[ -f "$APP_DIR/menubar/build.sh" ]]; then
-  echo "→ Building menu bar app…"
-  if bash "$APP_DIR/menubar/build.sh" "$APP_DIR/menubar/dist/MacctlMenu.app"; then
-    dim "Menu bar: macctl menubar"
-  else
-    dim "Menu bar build skipped (swiftc failed)"
+# --- Menu bar: prefer GitHub Release zip → ~/Applications (auto-update target) ---
+MENU_DEST="${MACCTL_MENU_DEST:-$HOME/Applications/MacctlMenu.app}"
+install_menubar_release() {
+  need_cmd unzip
+  local api json url
+  api="https://api.github.com/repos/${REPO}/releases/latest"
+  echo "→ Installing menu bar from latest GitHub Release…"
+  json="$(curl -fsSL -H 'Accept: application/vnd.github+json' -H 'User-Agent: macctl-install' "$api")"
+  url="$(printf '%s' "$json" | /usr/bin/python3 -c '
+import json,sys
+j=json.load(sys.stdin)
+for a in j.get("assets") or []:
+  if a.get("name")=="MacctlMenu-macos-universal.zip":
+    print(a.get("browser_download_url") or "")
+    break
+' 2>/dev/null || true)"
+  if [[ -z "$url" ]]; then
+    return 1
   fi
-else
-  dim "Menu bar skipped (no swiftc). Later: macctl menubar --build"
+  curl -fsSL "$url" -o "$tmpdir/MacctlMenu.zip"
+  rm -rf "$tmpdir/menu_extract"
+  mkdir -p "$tmpdir/menu_extract"
+  unzip -qo "$tmpdir/MacctlMenu.zip" -d "$tmpdir/menu_extract"
+  local app
+  app="$(find "$tmpdir/menu_extract" -name 'MacctlMenu.app' -type d | head -1)"
+  if [[ -z "$app" || ! -d "$app" ]]; then
+    return 1
+  fi
+  mkdir -p "$(dirname "$MENU_DEST")"
+  rm -rf "$MENU_DEST"
+  # ditto preserves code attributes better than cp -R
+  if command -v ditto >/dev/null 2>&1; then
+    ditto "$app" "$MENU_DEST"
+  else
+    cp -R "$app" "$MENU_DEST"
+  fi
+  green "✓ Menu bar → $MENU_DEST"
+  return 0
+}
+
+if ! install_menubar_release; then
+  if command -v swiftc >/dev/null 2>&1 && [[ -f "$APP_DIR/menubar/build.sh" ]]; then
+    echo "→ Building menu bar app locally…"
+    if bash "$APP_DIR/menubar/build.sh" "$APP_DIR/menubar/dist/MacctlMenu.app"; then
+      mkdir -p "$(dirname "$MENU_DEST")"
+      rm -rf "$MENU_DEST"
+      ditto "$APP_DIR/menubar/dist/MacctlMenu.app" "$MENU_DEST"
+      dim "Menu bar built → $MENU_DEST"
+    else
+      dim "Menu bar build skipped (swiftc failed)"
+    fi
+  else
+    dim "Menu bar skipped (no release zip / no swiftc)"
+  fi
 fi
 
 green "✓ macctl installed"
 echo "  run:     macctl"
-echo "  menubar: macctl menubar"
+echo "  menubar: open -a \"$MENU_DEST\""
+echo "  update:  macctl update"
 echo "  path:    $BIN_DIR/macctl"
 if ! command -v macctl >/dev/null 2>&1; then
   dim "Open a new terminal, or: export PATH=\"$BIN_DIR:\$PATH\""

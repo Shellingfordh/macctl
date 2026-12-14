@@ -11,6 +11,7 @@ import { runUninstall } from './commands/uninstall.js';
 import { runHistory } from './commands/history.js';
 import { runAgentPlan } from './commands/agent.js';
 import { runMenubar } from './commands/menubar.js';
+import { runUpdate } from './commands/update.js';
 import { t } from './lib/i18n.js';
 
 const program = new Command();
@@ -18,7 +19,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.1.6');
+  .version('0.1.7');
 
 program
   .command('clean', { isDefault: true })
@@ -114,6 +115,11 @@ program
   .description(t('cmd.menubar'))
   .option('--build', t('opt.menubarBuild'))
   .action(async (opts) => { await runMenubar(opts); });
+
+program
+  .command('update')
+  .description(t('cmd.update'))
+  .action(() => { runUpdate(); });
 
 program
   .command('doctor')
