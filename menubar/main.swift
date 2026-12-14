@@ -36,41 +36,82 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   private func build() {
-    let rect = NSRect(x: 0, y: 0, width: 520, height: 420)
+    let width: CGFloat = 540
+    let height: CGFloat = 460
+    let rect = NSRect(x: 0, y: 0, width: width, height: height)
     window = NSWindow(
       contentRect: rect,
-      styleMask: [.titled, .closable],
+      styleMask: [.titled, .closable, .fullSizeContentView],
       backing: .buffered,
       defer: false
     )
     window.title = L("selectTitle")
+    window.titlebarAppearsTransparent = true
+    window.isMovableByWindowBackground = true
     window.isReleasedWhenClosed = false
+    window.backgroundColor = .clear
+    window.isOpaque = false
     window.center()
 
-    let content = NSView(frame: rect)
-    window.contentView = content
+    let root = NSView(frame: rect)
+    root.wantsLayer = true
+    window.contentView = root
+
+    let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    content.autoresizingMask = [.width, .height]
+
+    if #available(macOS 26.0, *) {
+      let glass = NSGlassEffectView(frame: root.bounds)
+      glass.autoresizingMask = [.width, .height]
+      glass.cornerRadius = 0
+      glass.style = .regular
+      glass.tintColor = NSColor.systemTeal.withAlphaComponent(0.12)
+      if #available(macOS 27.0, *) {
+        glass.effectIsInteractive = true
+      }
+      glass.contentView = content
+      root.addSubview(glass)
+    } else {
+      let fx = NSVisualEffectView(frame: root.bounds)
+      fx.autoresizingMask = [.width, .height]
+      fx.material = .hudWindow
+      fx.blendingMode = .behindWindow
+      fx.state = .active
+      root.addSubview(fx)
+      content.frame = fx.bounds
+      fx.addSubview(content)
+    }
 
     let subtitle = NSTextField(labelWithString: L("selectSubtitle"))
-    subtitle.font = .systemFont(ofSize: 11)
+    subtitle.font = .systemFont(ofSize: 12, weight: .regular)
     subtitle.textColor = .secondaryLabelColor
-    subtitle.frame = NSRect(x: 16, y: 380, width: 488, height: 24)
+    subtitle.frame = NSRect(x: 22, y: height - 78, width: width - 44, height: 22)
     content.addSubview(subtitle)
 
-    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: 488, height: 320))
+    let scroll = NSScrollView(frame: NSRect(x: 18, y: 64, width: width - 36, height: height - 160))
     scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
+    scroll.borderType = .noBorder
+    scroll.drawsBackground = false
+    scroll.wantsLayer = true
+    scroll.layer?.cornerRadius = 12
     table = NSTableView(frame: scroll.bounds)
     table.headerView = nil
-    table.rowHeight = 28
+    table.rowHeight = 32
+    table.backgroundColor = .clear
+    table.usesAlternatingRowBackgroundColors = false
+    table.selectionHighlightStyle = .none
     table.allowsMultipleSelection = false
     table.dataSource = self
     table.delegate = self
+    if #available(macOS 11.0, *) {
+      table.style = .inset
+    }
 
     let colCheck = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("check"))
-    colCheck.width = 28
+    colCheck.width = 32
     table.addTableColumn(colCheck)
     let colName = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
-    colName.width = 300
+    colName.width = 320
     table.addTableColumn(colName)
     let colSize = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
     colSize.width = 140
@@ -79,26 +120,33 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     scroll.documentView = table
     content.addSubview(scroll)
 
-    let allBtn = NSButton(title: L("selectAll"), target: self, action: #selector(selectSafe))
-    allBtn.bezelStyle = .rounded
-    allBtn.frame = NSRect(x: 16, y: 16, width: 120, height: 28)
+    let allBtn = glassButton(L("selectAll"), #selector(selectSafe))
+    allBtn.frame = NSRect(x: 18, y: 18, width: 128, height: 32)
     content.addSubview(allBtn)
 
-    let noneBtn = NSButton(title: L("selectNone"), target: self, action: #selector(selectNone))
-    noneBtn.bezelStyle = .rounded
-    noneBtn.frame = NSRect(x: 144, y: 16, width: 100, height: 28)
+    let noneBtn = glassButton(L("selectNone"), #selector(selectNone))
+    noneBtn.frame = NSRect(x: 154, y: 18, width: 110, height: 32)
     content.addSubview(noneBtn)
 
-    let cancel = NSButton(title: L("cancel"), target: self, action: #selector(cancelTap))
-    cancel.bezelStyle = .rounded
-    cancel.frame = NSRect(x: 300, y: 16, width: 90, height: 28)
+    let cancel = glassButton(L("cancel"), #selector(cancelTap))
+    cancel.frame = NSRect(x: width - 220, y: 18, width: 90, height: 32)
     content.addSubview(cancel)
 
-    let ok = NSButton(title: L("delete"), target: self, action: #selector(okTap))
-    ok.bezelStyle = .rounded
+    let ok = glassButton(L("delete"), #selector(okTap))
     ok.keyEquivalent = "\r"
-    ok.frame = NSRect(x: 400, y: 16, width: 100, height: 28)
+    ok.frame = NSRect(x: width - 118, y: 18, width: 100, height: 32)
     content.addSubview(ok)
+  }
+
+  private func glassButton(_ title: String, _ sel: Selector) -> NSButton {
+    let b = NSButton(title: title, target: self, action: sel)
+    if #available(macOS 26.0, *) {
+      b.bezelStyle = .glass
+    } else {
+      b.bezelStyle = .rounded
+    }
+    b.font = .systemFont(ofSize: 13, weight: .medium)
+    return b
   }
 
   @objc private func selectSafe() {
@@ -140,8 +188,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     field.isBordered = false
     field.backgroundColor = .clear
     if id == "name" {
-      let riskMark = r.risk == "risky" ? "●" : (r.risk == "moderate" ? "●" : "●")
-      field.stringValue = "\(riskMark) \(r.name)  ·  \(String(format: L("items"), r.count))"
+      field.stringValue = "\(r.name)  ·  \(String(format: L("items"), r.count))"
+      field.font = .systemFont(ofSize: 13, weight: .medium)
       field.textColor = r.risk == "risky" ? .systemRed : .labelColor
     } else {
       field.stringValue = AppDelegate.formatBytes(r.size)
@@ -170,12 +218,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     NSApp.setActivationPolicy(.accessory)
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = statusItem.button {
-      if let img = NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "macctl") {
+      let conf = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+      if let img = NSImage(systemSymbolName: "internaldrive.fill", accessibilityDescription: "macctl")?
+        .withSymbolConfiguration(conf) {
         img.isTemplate = true
         button.image = img
-      } else {
-        button.title = "macctl"
+        button.imagePosition = .imageLeading
       }
+      button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
       button.toolTip = "macctl"
     }
     rebuildMenu()
@@ -235,17 +285,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(.separator())
 
     // Clean = pick sensitive categories; Quick clean = safe defaults, no confirm
-    menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy))
-    menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy))
+    menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "trash"))
+    menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(.separator())
-    menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy))
-    menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy))
+    menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
+    menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
     menu.addItem(.separator())
-    startAtLoginItem = item(L("startAtLogin"), #selector(toggleStartAtLogin), enabled: true)
+    startAtLoginItem = item(L("startAtLogin"), #selector(toggleStartAtLogin), enabled: true, symbol: "power.circle")
     applyStartAtLoginCheckmark()
     menu.addItem(startAtLoginItem)
     menu.addItem(.separator())
-    menu.addItem(item(L("quit"), #selector(quit), enabled: true))
+    menu.addItem(item(L("quit"), #selector(quit), enabled: true, symbol: "xmark.circle"))
     statusItem.menu = menu
     applyMetricsToMenu()
   }
@@ -311,10 +361,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  private func item(_ title: String, _ sel: Selector, enabled: Bool) -> NSMenuItem {
+  private func item(_ title: String, _ sel: Selector, enabled: Bool, symbol: String? = nil) -> NSMenuItem {
     let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")
     i.target = self
     i.isEnabled = enabled
+    if let symbol,
+       let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+      let conf = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
+      i.image = img.withSymbolConfiguration(conf) ?? img
+      i.image?.isTemplate = true
+    }
     return i
   }
 

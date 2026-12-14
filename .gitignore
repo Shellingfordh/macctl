@@ -8,3 +8,4 @@ coverage/
 .vitest/
 *.tsbuildinfo
 .maccleanerrc.bak
+menubar/AppIcon.iconset/
