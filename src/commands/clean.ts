@@ -145,7 +145,7 @@ export async function runClean(opts: {
     }
     const ok = await confirm({
       message: t('clean.confirm', { count: selected.length, size: formatSize(totalBytes) }),
-      default: false,
+      default: true,
     });
     if (!ok) {
       console.log(chalk.yellow(t('clean.cancelled')));

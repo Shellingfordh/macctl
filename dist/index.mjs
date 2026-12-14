@@ -1626,7 +1626,7 @@ async function runClean(opts) {
 				count: selected.length,
 				size: formatSize(totalBytes)
 			}),
-			default: false
+			default: true
 		})) {
 			console.log(chalk.yellow(t("clean.cancelled")));
 			return;
