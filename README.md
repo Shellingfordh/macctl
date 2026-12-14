@@ -51,11 +51,11 @@ macctl
 curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/uninstall.sh | bash
 ```
 
-菜单栏（安装时若有 Swift 会自动编译；也可稍后）：
+菜单栏 App（原生 `.app`，非 Electron）：
 
-```bash
-macctl menubar
-```
+- Release 下载（Apple Silicon）：https://github.com/Shellingfordh/macctl/releases/tag/v0.1.0  
+  解压 `MacctlMenu-macos-arm64.zip` → 先装 CLI → 双击 `MacctlMenu.app`
+- 或本机编译/启动：`macctl menubar`（需 Swift CLT；Intel 用这条）
 
 开发者若已有 Node ≥ 20，也可：`npm i -g https://github.com/Shellingfordh/macctl/tarball/main`
 
