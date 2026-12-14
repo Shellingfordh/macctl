@@ -35,7 +35,7 @@ macctl clean -y     # 跳过确认
 一行搞定（需 Node.js ≥ 20.12）：
 
 ```bash
-npm install -g github:Shellingfordh/macctl
+npm i -g https://github.com/Shellingfordh/macctl/tarball/main
 ```
 
 装完直接用：
@@ -44,7 +44,7 @@ npm install -g github:Shellingfordh/macctl
 macctl
 ```
 
-更新同一行再跑一次即可。卸载：`npm uninstall -g macctl`。
+更新同一行再跑一次。卸载：`npm uninstall -g macctl`。
 
 ---
 
