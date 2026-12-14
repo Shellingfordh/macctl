@@ -1,12 +1,19 @@
 import AppKit
 import Foundation
 
-private let zh: Bool = Locale.preferredLanguages.first?.hasPrefix("zh") == true
+/// UI language follows macOS preferred languages (not Terminal LANG).
+private let zh: Bool = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") == true
 private func L(_ en: String, _ chinese: String) -> String { zh ? chinese : en }
+
+private let launchAgentLabel = "com.shellingfordh.macctl.menubar"
+private let launchAgentPath: String = {
+  NSHomeDirectory() + "/Library/LaunchAgents/\(launchAgentLabel).plist"
+}()
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
   private var busy = false
+  private var startAtLoginItem: NSMenuItem!
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
@@ -28,11 +35,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     menu.autoenablesItems = false
 
     menu.addItem(item(L("Scan", "扫描"), #selector(runScan), enabled: !busy))
-    menu.addItem(item(L("Clean (select in Terminal)…", "清理（终端勾选）…"), #selector(openInteractive), enabled: !busy))
+    // Same safe flow as CLI: scan → checkbox select → confirm (in Terminal)
+    menu.addItem(item(L("Clean…", "清理…"), #selector(openInteractiveClean), enabled: !busy))
+    menu.addItem(item(L("Quick clean…", "快速清理…"), #selector(openInteractiveClean), enabled: !busy))
     menu.addItem(.separator())
-    menu.addItem(item(L("Quick clean safe items…", "一键清理安全项…"), #selector(quickCleanSafe), enabled: !busy))
     menu.addItem(item(L("Status", "系统状态"), #selector(runStatus), enabled: !busy))
     menu.addItem(item(L("Doctor", "架构检查"), #selector(runDoctor), enabled: !busy))
+    menu.addItem(.separator())
+
+    startAtLoginItem = item(L("Start at Login", "登录时启动"), #selector(toggleStartAtLogin), enabled: true)
+    startAtLoginItem.state = isStartAtLoginEnabled() ? .on : .off
+    menu.addItem(startAtLoginItem)
+
     menu.addItem(.separator())
     menu.addItem(item(L("Quit macctl", "退出"), #selector(quit), enabled: true))
     statusItem.menu = menu
@@ -47,6 +61,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
+  // MARK: - Scan / Clean (safe: never sudo, never wipe /System)
+
   @objc private func runScan() {
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
@@ -55,15 +71,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.setBusy(false)
         if r.ok, let data = r.stdout.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-          let totalNum = json["totalBytes"] as? NSNumber
-          let total = totalNum?.int64Value ?? 0
+          let total = (json["totalBytes"] as? NSNumber)?.int64Value ?? 0
           let items = (json["totalItems"] as? NSNumber)?.intValue ?? 0
           let size = Self.formatBytes(total)
           self.alert(
             L("Scan complete", "扫描完成"),
             L(
-              "About \(size) reclaimable · \(items) items\n\nUse “Clean (select in Terminal)” to pick categories.",
-              "约 \(size) 可清理 · \(items) 项\n\n可用「清理（终端勾选）」选择分类。"
+              "About \(size) reclaimable · \(items) items\n\nChoose “Clean…” to select categories (same as CLI).",
+              "约 \(size) 可清理 · \(items) 项\n\n点「清理…」勾选分类（与命令行相同，不会动系统目录）。"
             )
           )
         } else {
@@ -73,9 +88,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func openInteractive() {
+  /// Interactive clean — identical to CLI `macctl`: scan → select → confirm.
+  /// No `-y`, no system paths, no silent wipe.
+  @objc private func openInteractiveClean() {
     guard let bin = Self.resolveMacctl() else {
-      alert(L("macctl not found", "未找到 macctl"), L("Run install.sh first.", "请先运行 install.sh。"))
+      alert(L("macctl not found", "未找到 macctl"), L("Install the CLI first (install.sh).", "请先安装 CLI（install.sh）。"))
       return
     }
     let escaped = bin
@@ -94,51 +111,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
   }
 
-  @objc private func quickCleanSafe() {
-    let ok = confirm(
-      L("Quick clean", "一键清理"),
-      L(
-        "Delete Trash, Finder junk, browser caches, and temp files?\nNo further prompts.",
-        "将清理废纸篓、Finder 垃圾、浏览器缓存和临时文件？\n不再二次确认。"
-      )
-    )
-    guard ok else { return }
-    setBusy(true)
-    DispatchQueue.global(qos: .userInitiated).async {
-      let r = Self.runMacctl([
-        "clean", "-y", "-a",
-        "--categories", "trash,finder,browser,temp",
-      ])
-      DispatchQueue.main.async {
-        self.setBusy(false)
-        if r.ok {
-          let body = r.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-          self.alert(
-            L("Done", "完成"),
-            body.isEmpty ? L("Safe items cleaned.", "安全项已清理。") : String(body.suffix(500))
-          )
-        } else {
-          self.alert(L("Clean failed", "清理失败"), r.stderr.isEmpty ? r.stdout : r.stderr)
-        }
-      }
-    }
-  }
-
   @objc private func runStatus() {
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
       let r = Self.runMacctl(["status"])
       DispatchQueue.main.async {
         self.setBusy(false)
-        self.alert("Status", r.ok ? String(r.stdout.prefix(1200)) : r.stderr)
+        self.alert(L("Status", "系统状态"), r.ok ? String(r.stdout.prefix(1200)) : r.stderr)
       }
     }
   }
 
   @objc private func runDoctor() {
     let r = Self.runMacctl(["doctor"])
-    alert("Doctor", r.ok ? r.stdout : r.stderr)
+    alert(L("Doctor", "架构检查"), r.ok ? r.stdout : r.stderr)
   }
+
+  // MARK: - Start at Login
+
+  @objc private func toggleStartAtLogin() {
+    if isStartAtLoginEnabled() {
+      disableStartAtLogin()
+    } else {
+      enableStartAtLogin()
+    }
+    rebuildMenu()
+  }
+
+  private func isStartAtLoginEnabled() -> Bool {
+    FileManager.default.fileExists(atPath: launchAgentPath)
+  }
+
+  private func enableStartAtLogin() {
+    let appPath = Bundle.main.bundlePath
+    guard !appPath.isEmpty, appPath.hasSuffix(".app") else {
+      alert(L("Error", "错误"), L("Cannot resolve app path. Open MacctlMenu.app (not a raw binary).", "无法解析 App 路径，请打开 MacctlMenu.app。"))
+      return
+    }
+    // LaunchAgent works even when the app is not in /Applications
+    writeLaunchAgent(appPath: appPath)
+    _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
+    let r = Self.run("/bin/launchctl", ["load", "-w", launchAgentPath])
+    if !r.ok {
+      alert(L("Start at Login", "登录时启动"), r.stderr.isEmpty ? r.stdout : r.stderr)
+    }
+  }
+
+  private func disableStartAtLogin() {
+    _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
+    try? FileManager.default.removeItem(atPath: launchAgentPath)
+  }
+
+  private func writeLaunchAgent(appPath: String) {
+    let plist: [String: Any] = [
+      "Label": launchAgentLabel,
+      "ProgramArguments": ["/usr/bin/open", "-a", appPath],
+      "RunAtLoad": true,
+      "LimitLoadToSessionType": "Aqua",
+    ]
+    let url = URL(fileURLWithPath: launchAgentPath)
+    try? FileManager.default.createDirectory(
+      at: url.deletingLastPathComponent(),
+      withIntermediateDirectories: true
+    )
+    let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+    try? data?.write(to: url)
+  }
+
+  // MARK: - UI
 
   private func setBusy(_ on: Bool) {
     busy = on
@@ -156,16 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     a.runModal()
   }
 
-  private func confirm(_ title: String, _ message: String) -> Bool {
-    let a = NSAlert()
-    a.messageText = title
-    a.informativeText = message
-    a.alertStyle = .warning
-    a.addButton(withTitle: L("Clean", "清理"))
-    a.addButton(withTitle: L("Cancel", "取消"))
-    NSApp.activate(ignoringOtherApps: true)
-    return a.runModal() == .alertFirstButtonReturn
-  }
+  // MARK: - Process helpers
 
   private struct ProcResult {
     var ok: Bool

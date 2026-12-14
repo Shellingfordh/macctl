@@ -53,9 +53,10 @@ curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/uninstall
 
 菜单栏 App（原生 `.app`，非 Electron）：
 
-- Release 下载（Apple Silicon）：https://github.com/Shellingfordh/macctl/releases/tag/v0.1.0  
-  解压 `MacctlMenu-macos-arm64.zip` → 先装 CLI → 双击 `MacctlMenu.app`
-- 或本机编译/启动：`macctl menubar`（需 Swift CLT；Intel 用这条）
+- Release 下载（universal arm64+Intel）：https://github.com/Shellingfordh/macctl/releases  
+  解压 `MacctlMenu-macos-universal.zip` → 先装 CLI → 双击 `MacctlMenu.app`  
+  菜单含「登录时启动」；清理与 CLI 勾选流程相同（不删系统目录）
+- 或本机：`macctl menubar` / `macctl menubar --build`
 
 开发者若已有 Node ≥ 20，也可：`npm i -g https://github.com/Shellingfordh/macctl/tarball/main`
 

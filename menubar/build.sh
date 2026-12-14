@@ -1,28 +1,44 @@
 #!/usr/bin/env bash
-# Build MacctlMenu.app (menu bar) — needs Swift + macOS SDK (Xcode CLT ok).
+# Build MacctlMenu.app — universal (arm64 + x86_64) when possible.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 OUT="${1:-$ROOT/dist/MacctlMenu.app}"
-BIN="$OUT/Contents/MacOS/MacctlMenu"
+MACOS_MIN="${MACCTL_MACOS_MIN:-12.0}"
 SDK="$(xcrun --show-sdk-path 2>/dev/null || true)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 
-echo "→ Building MacctlMenu.app"
+echo "→ Building MacctlMenu.app (universal)"
 rm -rf "$OUT"
-mkdir -p "$(dirname "$BIN")"
+mkdir -p "$OUT/Contents/MacOS"
 
-ARGS=(
-  "$ROOT/main.swift"
-  -O
-  -o "$BIN"
-  -framework AppKit
-  -framework Foundation
-)
-if [[ -n "$SDK" ]]; then
-  ARGS+=(-sdk "$SDK")
-fi
+compile() {
+  local arch="$1"
+  local dest="$2"
+  local args=(
+    "$ROOT/main.swift"
+    -O
+    -target "${arch}-apple-macosx${MACOS_MIN}"
+    -o "$dest"
+    -framework AppKit
+    -framework Foundation
+  )
+  if [[ -n "$SDK" ]]; then
+    args+=(-sdk "$SDK")
+  fi
+  echo "  · $arch"
+  swiftc "${args[@]}"
+}
 
-swiftc "${ARGS[@]}"
+compile arm64 "$TMP/MacctlMenu-arm64"
+compile x86_64 "$TMP/MacctlMenu-x86_64"
+lipo -create -output "$OUT/Contents/MacOS/MacctlMenu" \
+  "$TMP/MacctlMenu-arm64" "$TMP/MacctlMenu-x86_64"
+file "$OUT/Contents/MacOS/MacctlMenu"
+
 cp "$ROOT/Info.plist" "$OUT/Contents/Info.plist"
-chmod +x "$BIN"
+# bump short version if present
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.1" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.1" "$OUT/Contents/Info.plist" 2>/dev/null || true
+chmod +x "$OUT/Contents/MacOS/MacctlMenu"
 echo "✓ $OUT"
-echo "  open -a \"$OUT\"   or:  macctl menubar"
