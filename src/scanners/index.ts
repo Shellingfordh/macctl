@@ -1,10 +1,10 @@
 import { readdir, readFile, stat } from 'fs/promises';
-import { basename, extname, join } from 'path';
+import { extname, join } from 'path';
 import { execFileSync } from 'child_process';
 import type { CategoryId, CleanableItem } from '../types.js';
 import { CATEGORIES } from '../types.js';
 import { named } from '../lib/collect.js';
-import { exists, getSize, listChildren } from '../lib/fs.js';
+import { exists, getSize, mapPool } from '../lib/fs.js';
 import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
 
 export type ScanOptions = {
@@ -12,6 +12,7 @@ export type ScanOptions = {
   includeRisky?: boolean;
   minLargeBytes?: number;
   installerDays?: number;
+  onProgress?: (label: string) => void;
 };
 
 const DEFAULT_SAFE: CategoryId[] = [
@@ -28,11 +29,11 @@ export function defaultCategories(includeRisky = false): CategoryId[] {
 
 export async function scanAll(options: ScanOptions = {}): Promise<CleanableItem[]> {
   const ids = options.categories?.length ? options.categories : defaultCategories(options.includeRisky);
-  const items: CleanableItem[] = [];
-  for (const id of ids) {
-    items.push(...await scanCategory(id, options));
-  }
-  return items.sort((a, b) => b.size - a.size);
+  const batches = await mapPool(ids, 4, async (id) => {
+    options.onProgress?.(CATEGORIES[id]?.name ?? id);
+    return scanCategory(id, options);
+  });
+  return batches.flat().sort((a, b) => b.size - a.size);
 }
 
 export async function scanCategory(id: CategoryId, options: ScanOptions = {}): Promise<CleanableItem[]> {
@@ -124,45 +125,27 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
 }
 
 async function scanTemp(): Promise<CleanableItem[]> {
-  const items = await named([{ name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true }]);
-  // user temp under /var/folders/*/T — shallow peek only
-  try {
-    const folders = await readdir('/var/folders');
-    for (const a of folders.slice(0, 8)) {
-      const mid = join('/var/folders', a);
-      const children = await listChildren(mid);
-      for (const c of children.slice(0, 8)) {
-        const t = join(c, 'T');
-        if (await exists(t)) {
-          const size = await getSize(t);
-          if (size > 1024 * 1024) {
-            items.push({ path: t, size, name: `User temp ${basename(c)}`, isDirectory: true, risk: 'safe', category: 'temp', rebuildable: true });
-          }
-        }
-      }
-    }
-  } catch {
-    // ignore permission
-  }
-  return items;
+  // 只扫 /tmp；/var/folders 权限杂、体积走查很慢，默认跳过
+  return named([{ name: '/tmp', path: P.tmp, category: 'temp', risk: 'safe', rebuildable: true }]);
 }
 
 async function scanUserCache(): Promise<CleanableItem[]> {
   if (!(await exists(P.caches))) return [];
-  const out: CleanableItem[] = [];
-  for (const name of await readdir(P.caches)) {
-    if (RESERVED_CACHE_NAMES.has(name) || name.startsWith('.')) continue;
+  const names = (await readdir(P.caches)).filter((n) => !RESERVED_CACHE_NAMES.has(n) && !n.startsWith('.'));
+  const rows = await mapPool(names, 8, async (name) => {
     const path = join(P.caches, name);
     try {
-      const size = await getSize(path);
-      if (size < 1024 * 1024) continue;
-      const s = await stat(path);
-      out.push({ path, size, name: `Cache · ${name}`, isDirectory: s.isDirectory(), risk: 'moderate', category: 'user-cache', rebuildable: true });
+      const [size, s] = await Promise.all([getSize(path), stat(path)]);
+      if (size < 1024 * 1024) return null;
+      return {
+        path, size, name: `Cache · ${name}`, isDirectory: s.isDirectory(),
+        risk: 'moderate' as const, category: 'user-cache' as const, rebuildable: true,
+      };
     } catch {
-      // skip
+      return null;
     }
-  }
-  return out;
+  });
+  return rows.filter((x): x is NonNullable<typeof x> => x !== null);
 }
 
 async function scanFinder(): Promise<CleanableItem[]> {

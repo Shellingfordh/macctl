@@ -1,4 +1,5 @@
 import chalk from 'chalk';
+import ora from 'ora';
 import type { CategoryId } from '../types.js';
 import { CATEGORIES } from '../types.js';
 import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
@@ -24,8 +25,27 @@ export async function runScan(opts: {
     }
   }
 
-  const items = await scanAll({ categories, includeRisky: opts.risky });
   const platform = getPlatformInfo();
+  const interactive = !opts.json && !!process.stdout.isTTY;
+  const spinner = interactive
+    ? ora({ text: '扫描中…', discardStdin: false }).start()
+    : null;
+  if (!opts.json && !interactive) {
+    console.error(chalk.dim('扫描中…'));
+  }
+
+  let items;
+  try {
+    items = await scanAll({
+      categories,
+      includeRisky: opts.risky,
+      onProgress: (label) => {
+        if (spinner) spinner.text = `扫描中 · ${label}`;
+      },
+    });
+  } finally {
+    spinner?.stop();
+  }
 
   if (opts.json) {
     console.log(JSON.stringify({

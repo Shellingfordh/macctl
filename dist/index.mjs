@@ -2,10 +2,12 @@
 import { Command } from "commander";
 import chalk from "chalk";
 import { arch, cpus, freemem, homedir, platform, release, totalmem } from "os";
-import { execFileSync, spawn } from "child_process";
+import { execFile, execFileSync, spawn } from "child_process";
+import ora from "ora";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
-import { basename, extname, join, resolve } from "path";
+import { extname, join, resolve } from "path";
 import { constants, existsSync } from "fs";
+import { promisify } from "util";
 import confirm from "@inquirer/confirm";
 import checkbox from "@inquirer/checkbox";
 // \0rolldown/runtime.js
@@ -46,7 +48,7 @@ function detectChip() {
 		name: brand || a
 	};
 }
-function getPlatformInfo() {
+function getPlatformInfo$1() {
 	const chip = detectChip();
 	const product = safe("/usr/bin/sw_vers", ["-productVersion"]);
 	const build = safe("/usr/bin/sw_vers", ["-buildVersion"]);
@@ -66,7 +68,7 @@ function getPlatformInfo() {
 	};
 }
 /** Paths and commands that differ by arch — keep logic branching here only. */
-function archNotes(info = getPlatformInfo()) {
+function archNotes(info = getPlatformInfo$1()) {
 	const notes = [];
 	if (info.chip === "apple-silicon") {
 		notes.push("Apple Silicon: Homebrew 默认前缀 /opt/homebrew");
@@ -198,6 +200,7 @@ const CATEGORIES = {
 	}
 };
 // src/lib/fs.ts
+const execFileAsync = promisify(execFile);
 const HOME$1 = homedir();
 const PROTECTED = [
 	"/System",
@@ -223,13 +226,23 @@ function isProtected(path) {
 	if (r === "/" || r === HOME$1) return true;
 	return PROTECTED.some((p) => r === p || r.startsWith(p + "/"));
 }
+/** Fast directory size via `du -sk` (APFS-friendly); file uses lstat. */
 async function getSize(path) {
 	try {
 		const s = await lstat(path);
 		if (s.isSymbolicLink()) return 0;
 		if (s.isFile()) return s.size;
 		if (!s.isDirectory()) return 0;
-		return getDirectorySize(path, 0, 4);
+		try {
+			const { stdout } = await execFileAsync("/usr/bin/du", ["-sk", path], {
+				timeout: 6e3,
+				maxBuffer: 262144
+			});
+			const kb = parseInt(String(stdout).trim().split(/\s+/)[0] ?? "", 10);
+			return Number.isFinite(kb) ? kb * 1024 : 0;
+		} catch {
+			return getDirectorySize(path, 0, 2);
+		}
 	} catch {
 		return 0;
 	}
@@ -243,16 +256,15 @@ async function getDirectorySize(dir, depth, maxDepth) {
 	} catch {
 		return 0;
 	}
+	const tasks = [];
 	for (const e of entries) {
 		const full = join(dir, e.name);
-		try {
-			if (e.isSymbolicLink()) continue;
-			if (e.isFile()) {
-				const s = await stat(full);
-				total += s.size;
-			} else if (e.isDirectory()) total += await getDirectorySize(full, depth + 1, maxDepth);
-		} catch {}
+		if (e.isSymbolicLink()) continue;
+		if (e.isFile()) tasks.push(stat(full).then((s) => s.size).catch(() => 0));
+		else if (e.isDirectory()) tasks.push(getDirectorySize(full, depth + 1, maxDepth));
 	}
+	const parts = await Promise.all(tasks);
+	for (const n of parts) total += n;
 	return total;
 }
 async function removePath(path) {
@@ -267,23 +279,27 @@ async function removePath(path) {
 		return e instanceof Error ? e.message : String(e);
 	}
 }
-async function listChildren(dir) {
-	try {
-		return (await readdir(dir)).map((n) => join(dir, n));
-	} catch {
-		return [];
-	}
+/** Run async tasks with a concurrency cap. */
+async function mapPool(items, concurrency, fn) {
+	const results = new Array(items.length);
+	let next = 0;
+	const workers = Array.from({ length: Math.min(concurrency, Math.max(items.length, 1)) }, async () => {
+		while (next < items.length) {
+			const i = next++;
+			results[i] = await fn(items[i], i);
+		}
+	});
+	await Promise.all(workers);
+	return results;
 }
 // src/lib/collect.ts
 async function named(entries) {
-	const out = [];
-	for (const e of entries) {
-		if (!await exists(e.path)) continue;
+	return (await mapPool(entries, 8, async (e) => {
+		if (!await exists(e.path)) return null;
 		try {
-			const size = await getSize(e.path);
-			if (size <= 0) continue;
-			const s = await stat(e.path);
-			out.push({
+			const [size, s] = await Promise.all([getSize(e.path), stat(e.path)]);
+			if (size <= 0) return null;
+			return {
 				path: e.path,
 				size,
 				name: e.name,
@@ -293,10 +309,11 @@ async function named(entries) {
 				rebuildable: e.rebuildable,
 				note: e.note,
 				modifiedAt: s.mtime
-			});
-		} catch {}
-	}
-	return out;
+			};
+		} catch {
+			return null;
+		}
+	})).filter((x) => x !== null);
 }
 // src/lib/paths.ts
 const HOME = homedir();
@@ -419,10 +436,10 @@ function defaultCategories(includeRisky = false) {
 	return includeRisky ? [...DEFAULT_SAFE, ...RISKY] : [...DEFAULT_SAFE];
 }
 async function scanAll(options = {}) {
-	const ids = options.categories?.length ? options.categories : defaultCategories(options.includeRisky);
-	const items = [];
-	for (const id of ids) items.push(...await scanCategory(id, options));
-	return items.sort((a, b) => b.size - a.size);
+	return (await mapPool(options.categories?.length ? options.categories : defaultCategories(options.includeRisky), 4, async (id) => {
+		options.onProgress?.(CATEGORIES[id]?.name ?? id);
+		return scanCategory(id, options);
+	})).flat().sort((a, b) => b.size - a.size);
 }
 async function scanCategory(id, options = {}) {
 	switch (id) {
@@ -780,47 +797,22 @@ async function scanCategory(id, options = {}) {
 	}
 }
 async function scanTemp() {
-	const items = await named([{
+	return named([{
 		name: "/tmp",
 		path: P.tmp,
 		category: "temp",
 		risk: "safe",
 		rebuildable: true
 	}]);
-	try {
-		const folders = await readdir("/var/folders");
-		for (const a of folders.slice(0, 8)) {
-			const children = await listChildren(join("/var/folders", a));
-			for (const c of children.slice(0, 8)) {
-				const t = join(c, "T");
-				if (await exists(t)) {
-					const size = await getSize(t);
-					if (size > 1048576) items.push({
-						path: t,
-						size,
-						name: `User temp ${basename(c)}`,
-						isDirectory: true,
-						risk: "safe",
-						category: "temp",
-						rebuildable: true
-					});
-				}
-			}
-		}
-	} catch {}
-	return items;
 }
 async function scanUserCache() {
 	if (!await exists(P.caches)) return [];
-	const out = [];
-	for (const name of await readdir(P.caches)) {
-		if (RESERVED_CACHE_NAMES.has(name) || name.startsWith(".")) continue;
+	return (await mapPool((await readdir(P.caches)).filter((n) => !RESERVED_CACHE_NAMES.has(n) && !n.startsWith(".")), 8, async (name) => {
 		const path = join(P.caches, name);
 		try {
-			const size = await getSize(path);
-			if (size < 1048576) continue;
-			const s = await stat(path);
-			out.push({
+			const [size, s] = await Promise.all([getSize(path), stat(path)]);
+			if (size < 1048576) return null;
+			return {
 				path,
 				size,
 				name: `Cache · ${name}`,
@@ -828,10 +820,11 @@ async function scanUserCache() {
 				risk: "moderate",
 				category: "user-cache",
 				rebuildable: true
-			});
-		} catch {}
-	}
-	return out;
+			};
+		} catch {
+			return null;
+		}
+	})).filter((x) => x !== null);
 }
 async function scanFinder() {
 	const items = await named([{
@@ -1200,11 +1193,25 @@ async function runScan(opts) {
 		process.exitCode = 1;
 		return;
 	}
-	const items = await scanAll({
-		categories,
-		includeRisky: opts.risky
-	});
-	const platform = getPlatformInfo();
+	const platform = getPlatformInfo$1();
+	const interactive = !opts.json && !!process.stdout.isTTY;
+	const spinner = interactive ? ora({
+		text: "扫描中…",
+		discardStdin: false
+	}).start() : null;
+	if (!opts.json && !interactive) console.error(chalk.dim("扫描中…"));
+	let items;
+	try {
+		items = await scanAll({
+			categories,
+			includeRisky: opts.risky,
+			onProgress: (label) => {
+				if (spinner) spinner.text = `扫描中 · ${label}`;
+			}
+		});
+	} finally {
+		spinner?.stop();
+	}
 	if (opts.json) {
 		console.log(JSON.stringify({
 			platform: {
@@ -1273,10 +1280,26 @@ function historyPath() {
 // src/commands/clean.ts
 async function runClean(opts) {
 	const dryRun = !!opts.dryRun;
-	const actionable = (await scanAll({
-		categories: opts.categories?.length ? opts.categories : opts.category ? [opts.category] : defaultCategories(!!opts.risky),
-		includeRisky: opts.risky
-	})).filter((i) => {
+	const scanIds = opts.categories?.length ? opts.categories : opts.category ? [opts.category] : defaultCategories(!!opts.risky);
+	const interactive = !opts.json && !!process.stdout.isTTY;
+	const spinner = interactive ? ora({
+		text: "扫描中…",
+		discardStdin: false
+	}).start() : null;
+	if (!opts.json && !interactive) console.error(chalk.dim("扫描中…"));
+	let items;
+	try {
+		items = await scanAll({
+			categories: scanIds,
+			includeRisky: opts.risky,
+			onProgress: (label) => {
+				if (spinner) spinner.text = `扫描中 · ${label}`;
+			}
+		});
+	} finally {
+		spinner?.stop();
+	}
+	const actionable = items.filter((i) => {
 		if (i.risk === "risky" && !opts.risky && !opts.category && !opts.categories?.length) return false;
 		if (i.path === "(docker system)") return false;
 		return true;
@@ -1423,7 +1446,7 @@ const HOTSPOTS = [
 	}
 ];
 async function runAnalyze(opts = {}) {
-	const platform = getPlatformInfo();
+	const platform = getPlatformInfo$1();
 	let df = "";
 	try {
 		df = await run$1("/bin/df", ["-h", "/"]);
@@ -1576,13 +1599,13 @@ async function runSystem(opts) {
 		action: "system",
 		dryRun: !!opts.dryRun,
 		note: tasks.map((t) => t.name).join(", "),
-		arch: getPlatformInfo().arch,
-		chip: getPlatformInfo().chip
+		arch: getPlatformInfo$1().arch,
+		chip: getPlatformInfo$1().chip
 	});
 }
 // src/commands/monitor.ts
 function runMonitor(opts = {}) {
-	const p = getPlatformInfo();
+	const p = getPlatformInfo$1();
 	let load = "";
 	let topCpu = "";
 	try {
@@ -1764,8 +1787,8 @@ async function runUninstall(opts = {}) {
 		freedBytes: freed,
 		items: targets.length,
 		note: targets.map((t) => t.name).join(", "),
-		arch: getPlatformInfo().arch,
-		chip: getPlatformInfo().chip
+		arch: getPlatformInfo$1().arch,
+		chip: getPlatformInfo$1().chip
 	});
 }
 // src/commands/history.ts
@@ -1803,7 +1826,7 @@ async function runHistory(opts = {}) {
 * Cursor / Codex / Claude 应先拿 JSON 计划，再经用户审批后调用 clean --yes。
 */
 async function runAgentPlan(opts = {}) {
-	const platform = getPlatformInfo();
+	const platform = getPlatformInfo$1();
 	const items = await scanAll({
 		includeRisky: !!opts.risky,
 		categories: defaultCategories(!!opts.risky)
@@ -1884,7 +1907,7 @@ program.command("agent").description("Agent 计划 JSON（只读）").option("-r
 	await runAgentPlan(opts);
 });
 program.command("doctor").description("架构检查").action(() => {
-	const p = getPlatformInfo();
+	const p = getPlatformInfo$1();
 	console.log();
 	console.log(chalk.bold("macctl doctor"));
 	console.log(chalk.dim("─".repeat(48)));

@@ -1,11 +1,11 @@
 import chalk from 'chalk';
 import confirm from '@inquirer/confirm';
+import ora from 'ora';
 import type { CategoryId } from '../types.js';
 import { defaultCategories, scanAll } from '../scanners/index.js';
 import { removePath } from '../lib/fs.js';
 import { formatSize } from '../lib/size.js';
 import { appendHistory } from '../lib/history.js';
-import { getPlatformInfo } from '../platform.js';
 import { printScanTable, shortPath } from './shared.js';
 
 export async function runClean(opts: {
@@ -25,7 +25,27 @@ export async function runClean(opts: {
       ? [opts.category as CategoryId]
       : defaultCategories(!!opts.risky);
 
-  const items = await scanAll({ categories: scanIds, includeRisky: opts.risky });
+  const interactive = !opts.json && !!process.stdout.isTTY;
+  const spinner = interactive
+    ? ora({ text: '扫描中…', discardStdin: false }).start()
+    : null;
+  if (!opts.json && !interactive) {
+    console.error(chalk.dim('扫描中…'));
+  }
+
+  let items;
+  try {
+    items = await scanAll({
+      categories: scanIds,
+      includeRisky: opts.risky,
+      onProgress: (label) => {
+        if (spinner) spinner.text = `扫描中 · ${label}`;
+      },
+    });
+  } finally {
+    spinner?.stop();
+  }
+
   const actionable = items.filter((i) => {
     if (i.risk === 'risky' && !opts.risky && !opts.category && !opts.categories?.length) return false;
     if (i.path === '(docker system)') return false;

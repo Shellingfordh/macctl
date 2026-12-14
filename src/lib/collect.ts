@@ -1,18 +1,16 @@
 import { stat } from 'fs/promises';
 import type { CategoryId, CleanableItem, Risk } from '../types.js';
-import { exists, getSize } from './fs.js';
+import { exists, getSize, mapPool } from './fs.js';
 
 export async function named(
   entries: Array<{ name: string; path: string; category: CategoryId; risk: Risk; rebuildable?: boolean; note?: string }>,
 ): Promise<CleanableItem[]> {
-  const out: CleanableItem[] = [];
-  for (const e of entries) {
-    if (!(await exists(e.path))) continue;
+  const rows = await mapPool(entries, 8, async (e) => {
+    if (!(await exists(e.path))) return null;
     try {
-      const size = await getSize(e.path);
-      if (size <= 0) continue;
-      const s = await stat(e.path);
-      out.push({
+      const [size, s] = await Promise.all([getSize(e.path), stat(e.path)]);
+      if (size <= 0) return null;
+      return {
         path: e.path,
         size,
         name: e.name,
@@ -22,10 +20,10 @@ export async function named(
         rebuildable: e.rebuildable,
         note: e.note,
         modifiedAt: s.mtime,
-      });
+      } satisfies CleanableItem;
     } catch {
-      // skip
+      return null;
     }
-  }
-  return out;
+  });
+  return rows.filter((x): x is CleanableItem => x !== null);
 }
