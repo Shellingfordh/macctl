@@ -150,9 +150,22 @@ if [[ "$path_ok" -eq 0 ]]; then
   fi
 fi
 
+# --- Optional menu bar app (Swift / AppKit; skip if no swiftc) ---
+if command -v swiftc >/dev/null 2>&1 && [[ -f "$APP_DIR/menubar/build.sh" ]]; then
+  echo "→ Building menu bar app…"
+  if bash "$APP_DIR/menubar/build.sh" "$APP_DIR/menubar/dist/MacctlMenu.app"; then
+    dim "Menu bar: macctl menubar"
+  else
+    dim "Menu bar build skipped (swiftc failed)"
+  fi
+else
+  dim "Menu bar skipped (no swiftc). Later: macctl menubar --build"
+fi
+
 green "✓ macctl installed"
-echo "  run:  macctl"
-echo "  path: $BIN_DIR/macctl"
+echo "  run:     macctl"
+echo "  menubar: macctl menubar"
+echo "  path:    $BIN_DIR/macctl"
 if ! command -v macctl >/dev/null 2>&1; then
   dim "Open a new terminal, or: export PATH=\"$BIN_DIR:\$PATH\""
 fi

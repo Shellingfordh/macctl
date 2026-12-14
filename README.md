@@ -10,6 +10,7 @@
 macctl              # 扫描 → 勾选分类 → 确认清理
 macctl scan         # 只扫描
 macctl clean -a -y  # 全选并跳过确认（脚本用）
+macctl menubar      # 菜单栏：点图标下拉扫描 / 清理
 ```
 
 ---
@@ -50,6 +51,12 @@ macctl
 curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/uninstall.sh | bash
 ```
 
+菜单栏（安装时若有 Swift 会自动编译；也可稍后）：
+
+```bash
+macctl menubar
+```
+
 开发者若已有 Node ≥ 20，也可：`npm i -g https://github.com/Shellingfordh/macctl/tarball/main`
 
 ---
@@ -85,6 +92,7 @@ macctl
 ├── history       本地操作审计
 ├── categories    分类列表
 ├── agent         Agent 计划 JSON（永不删除）
+├── menubar|gui   菜单栏下拉（扫描 / 终端清理 / 一键安全清理）
 └── doctor        Intel / Apple Silicon 兼容检查
 ```
 
@@ -216,7 +224,8 @@ macctl categories
 | 状态监控 | ✅ 快照级 |
 | Dry-run / 风险分级 / 历史审计 | ✅ |
 | Agent JSON 计划 | ✅ |
-| APFS 可视化地图 / 菜单栏常驻 | ❌ 刻意不做 GUI |
+| 菜单栏下拉清理 | ✅ `macctl menubar`（原生 AppKit，非 Electron） |
+| APFS 可视化地图 | ❌ 刻意不做 |
 | Ollama 模型管理 | ❌ 避免误删用户数据 |
 
 ---

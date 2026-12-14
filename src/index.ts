@@ -10,6 +10,7 @@ import { runMonitor } from './commands/monitor.js';
 import { runUninstall } from './commands/uninstall.js';
 import { runHistory } from './commands/history.js';
 import { runAgentPlan } from './commands/agent.js';
+import { runMenubar } from './commands/menubar.js';
 import { t } from './lib/i18n.js';
 
 const program = new Command();
@@ -105,6 +106,13 @@ program
   .description(t('cmd.agent'))
   .option('-r, --risky', t('opt.risky'))
   .action(async (opts) => { await runAgentPlan(opts); });
+
+program
+  .command('menubar')
+  .alias('gui')
+  .description(t('cmd.menubar'))
+  .option('--build', t('opt.menubarBuild'))
+  .action(async (opts) => { await runMenubar(opts); });
 
 program
   .command('doctor')

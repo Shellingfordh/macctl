@@ -2,14 +2,15 @@
 import { Command } from "commander";
 import chalk from "chalk";
 import { arch, cpus, freemem, homedir, platform, release, totalmem } from "os";
-import { execFile, execFileSync, spawn } from "child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import ora from "ora";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
-import { extname, join, resolve } from "path";
+import { dirname, extname, join, resolve } from "path";
 import { constants, existsSync } from "fs";
 import { promisify } from "util";
 import checkbox from "@inquirer/checkbox";
 import confirm from "@inquirer/confirm";
+import { fileURLToPath } from "url";
 // \0rolldown/runtime.js
 var __defProp = Object.defineProperty;
 var __exportAll = (all, no_symbols) => {
@@ -455,6 +456,8 @@ const catalogs = {
 		"cmd.categories": "List categories",
 		"cmd.agent": "Agent plan JSON (read-only)",
 		"cmd.doctor": "Architecture check",
+		"cmd.menubar": "Menu bar app (scan / clean dropdown)",
+		"opt.menubarBuild": "Rebuild MacctlMenu.app",
 		"opt.category": "Limit to one category",
 		"opt.categories": "Comma-separated categories",
 		"opt.all": "Select all scanned categories (no checkbox)",
@@ -547,6 +550,8 @@ const catalogs = {
 		"cmd.categories": "分类列表",
 		"cmd.agent": "Agent 计划 JSON（只读）",
 		"cmd.doctor": "架构检查",
+		"cmd.menubar": "菜单栏（下拉扫描 / 清理）",
+		"opt.menubarBuild": "重新编译 MacctlMenu.app",
 		"opt.category": "只处理一个分类",
 		"opt.categories": "逗号分隔多个分类",
 		"opt.all": "全选已扫到的分类（跳过勾选）",
@@ -2423,6 +2428,51 @@ async function runAgentPlan(opts = {}) {
 	console.log(JSON.stringify(plan, null, 2));
 	console.error(chalk.dim(t("agent.stderr")));
 }
+// src/commands/menubar.ts
+function candidates() {
+	const here = dirname(fileURLToPath(import.meta.url));
+	return [
+		join(here, ".."),
+		join(homedir(), ".macctl", "app"),
+		process.cwd()
+	].map((r) => join(r, "menubar", "dist", "MacctlMenu.app"));
+}
+function findApp() {
+	for (const p of candidates()) if (existsSync(join(p, "Contents", "MacOS", "MacctlMenu"))) return p;
+	return null;
+}
+function buildApp() {
+	const here = dirname(fileURLToPath(import.meta.url));
+	const roots = [join(here, ".."), join(homedir(), ".macctl", "app")];
+	for (const root of roots) {
+		const script = join(root, "menubar", "build.sh");
+		if (!existsSync(script)) continue;
+		if (spawnSync("/bin/bash", [script], { stdio: "inherit" }).status === 0) {
+			const app = join(root, "menubar", "dist", "MacctlMenu.app");
+			if (existsSync(app)) return app;
+		}
+	}
+	return null;
+}
+async function runMenubar(opts = {}) {
+	const zh = detectLocale() === "zh";
+	let app = findApp();
+	if (!app || opts.build) {
+		console.log(chalk.dim(zh ? "编译菜单栏 App…" : "Building menu bar app…"));
+		app = buildApp() ?? findApp();
+	}
+	if (!app) {
+		console.error(chalk.red(zh ? "未找到 MacctlMenu.app。请安装 Swift 命令行工具后执行: macctl menubar --build" : "MacctlMenu.app not found. Install Swift CLT, then: macctl menubar --build"));
+		process.exitCode = 1;
+		return;
+	}
+	spawn("/usr/bin/open", ["-a", app], {
+		detached: true,
+		stdio: "ignore"
+	}).unref();
+	console.log(chalk.green(zh ? `已启动菜单栏：${app}` : `Menu bar started: ${app}`));
+	console.log(chalk.dim(zh ? "看屏幕右上角磁盘图标；点开可扫描 / 清理。" : "Look for the drive icon in the menu bar."));
+}
 // src/index.ts
 const program = new Command();
 program.name("macctl").description(t("cli.description")).version("0.1.0");
@@ -2461,6 +2511,9 @@ program.command("categories").description(t("cmd.categories")).action(() => {
 });
 program.command("agent").description(t("cmd.agent")).option("-r, --risky", t("opt.risky")).action(async (opts) => {
 	await runAgentPlan(opts);
+});
+program.command("menubar").alias("gui").description(t("cmd.menubar")).option("--build", t("opt.menubarBuild")).action(async (opts) => {
+	await runMenubar(opts);
 });
 program.command("doctor").description(t("cmd.doctor")).action(() => {
 	const p = getPlatformInfo();
