@@ -32,10 +32,10 @@ macctl clean -a -y  # 全选并跳过确认（脚本用）
 
 ## 安装
 
-一行搞定（需 Node.js ≥ 20.12）：
+一行搞定，**不需要**本机已装 Node / 开发环境（没有会自动拉便携 Node）：
 
 ```bash
-npm i -g https://github.com/Shellingfordh/macctl/tarball/main
+curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/install.sh | bash
 ```
 
 装完直接用：
@@ -44,7 +44,13 @@ npm i -g https://github.com/Shellingfordh/macctl/tarball/main
 macctl
 ```
 
-更新同一行再跑一次。卸载：`npm uninstall -g macctl`。
+更新再跑同一行。卸载：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Shellingfordh/macctl/main/uninstall.sh | bash
+```
+
+开发者若已有 Node ≥ 20，也可：`npm i -g https://github.com/Shellingfordh/macctl/tarball/main`
 
 ---
 
@@ -54,7 +60,7 @@ macctl
 |--|--|
 | 系统 | macOS 12+（在 macOS 15/26/27 开发测试） |
 | 芯片 | **Apple Silicon（arm64）** 与 **Intel（x64）** |
-| 运行时 | Node.js ≥ 20.12 |
+| 运行时 | 安装脚本自带便携 Node；或系统 Node ≥ 20.12 |
 | Homebrew | `/opt/homebrew`（Apple Silicon）与 `/usr/local`（Intel）均可 |
 
 ```bash
