@@ -161,8 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var busy = false
   private var startAtLoginItem: NSMenuItem!
   private var cleanPanel: CleanPanelController?
-  private var cachedMetrics: [String: Any]?
   private var metricItems: [NSMenuItem] = []
+  private var barTimer: Timer?
+  private var metricsBusy = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.accessory)
@@ -177,12 +178,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       button.toolTip = "macctl"
     }
     rebuildMenu()
-    refreshMetricsAsync()
+    // Warm CPU delta + light bar sample (no Node, no ioreg)
+    refreshMetricsAsync(heavy: false, force: true)
+    startBarTimer()
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self,
+      selector: #selector(onWake),
+      name: NSWorkspace.didWakeNotification,
+      object: nil
+    )
   }
 
   func menuWillOpen(_ menu: NSMenu) {
     applyMetricsToMenu()
-    refreshMetricsAsync()
+    // Menu open: allow heavy GPU/battery once; TTL still avoids spam
+    refreshMetricsAsync(heavy: true, force: false)
+  }
+
+  @objc private func onWake() {
+    refreshMetricsAsync(heavy: false, force: true)
+  }
+
+  /// Slow background refresh for menubar title only — ~2 min, utility QoS.
+  private func startBarTimer() {
+    barTimer?.invalidate()
+    let t = Timer(timeInterval: MetricsSampler.barInterval, repeats: true) { [weak self] _ in
+      self?.refreshMetricsAsync(heavy: false, force: false)
+    }
+    t.tolerance = MetricsSampler.barInterval * 0.25
+    RunLoop.main.add(t, forMode: .common)
+    barTimer = t
   }
 
   private func rebuildMenu() {
@@ -219,53 +244,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     applyMetricsToMenu()
   }
 
-  private func fmt1(_ n: NSNumber?) -> String {
-    guard let n else { return "?" }
-    return String(format: "%.1f", n.doubleValue)
+  private func fmt1(_ n: Double) -> String {
+    String(format: "%.1f", n)
   }
 
   private func metricsMenuLines() -> [String] {
-    guard let json = cachedMetrics else { return ["…"] }
+    guard let m = MetricsSampler.current else { return ["…"] }
     var lines: [String] = []
-
-    if let vol = json["volume"] as? [String: Any] {
-      let free = vol["free"] as? String ?? "?"
-      let usedPct = fmt1(vol["usedPercent"] as? NSNumber)
-      lines.append(String(format: L("monDisk"), free, usedPct))
+    lines.append(String(format: L("monDisk"), MetricsSampler.formatBytes(m.diskFree), fmt1(m.diskUsedPercent)))
+    lines.append(String(format: L("monCpu"), fmt1(m.cpuPercent)))
+    if let g = m.gpuPercent {
+      lines.append(String(format: L("monGpu"), "\(fmt1(g))%"))
+    } else {
+      lines.append(String(format: L("monGpu"), "n/a"))
     }
-    if let cpu = json["cpu"] as? [String: Any] {
-      lines.append(String(format: L("monCpu"), fmt1(cpu["usedPercent"] as? NSNumber)))
-    }
-    if let gpu = json["gpu"] as? [String: Any] {
-      if let p = gpu["usedPercent"] as? NSNumber {
-        lines.append(String(format: L("monGpu"), "\(fmt1(p))%"))
-      } else {
-        lines.append(String(format: L("monGpu"), "n/a"))
-      }
-    }
-    if let mem = json["memory"] as? [String: Any] {
-      let pct = fmt1(mem["usedPercent"] as? NSNumber)
-      let used = mem["used"] as? String ?? ""
-      let total = mem["total"] as? String ?? ""
-      lines.append(String(format: L("monRam"), pct, "\(used) / \(total)"))
-      let pr = mem["pressure"] as? String ?? "unknown"
-      lines.append(String(format: L("monPressure"), L("pressure.\(pr)")))
-      let swapU = mem["swapUsed"] as? String ?? "?"
-      let swapT = mem["swapTotal"] as? String ?? "?"
-      lines.append(String(format: L("monSwap"), "\(swapU) / \(swapT)"))
-    }
-    if let load = json["loadAvg"] as? [Any] {
-      let s = load.map { v -> String in
-        if let n = v as? NSNumber { return String(format: "%.1f", n.doubleValue) }
-        return "\(v)"
-      }.joined(separator: "  ")
-      lines.append(String(format: L("monLoad"), s))
-    }
-    if let thermal = json["thermal"] as? [String: Any],
-       let summary = thermal["summary"] as? String {
-      lines.append(String(format: L("monThermal"), summary))
-    }
-    return lines.isEmpty ? ["…"] : lines
+    lines.append(String(
+      format: L("monRam"),
+      fmt1(m.ramPercent),
+      "\(MetricsSampler.formatBytes(m.ramUsed)) / \(MetricsSampler.formatBytes(m.ramTotal))"
+    ))
+    lines.append(String(format: L("monPressure"), L("pressure.\(m.pressure)")))
+    lines.append(String(
+      format: L("monSwap"),
+      "\(MetricsSampler.formatBytes(m.swapUsed)) / \(MetricsSampler.formatBytes(m.swapTotal))"
+    ))
+    lines.append(String(format: L("monLoad"), "\(fmt1(m.load1))  \(fmt1(m.load5))  \(fmt1(m.load15))"))
+    lines.append(String(format: L("monThermal"), m.thermalSummary))
+    return lines
   }
 
   private func applyMetricsToMenu() {
@@ -274,29 +279,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       mi.title = i < lines.count ? lines[i] : " "
       mi.isHidden = i >= max(lines.count, 1)
     }
-    // Compact bar: RAM% · disk free
-    var bar = ""
-    if let mem = cachedMetrics?["memory"] as? [String: Any],
-       let pct = mem["usedPercent"] as? NSNumber {
-      bar = String(format: " %.0f%%", pct.doubleValue)
-    }
-    if let vol = cachedMetrics?["volume"] as? [String: Any],
-       let free = vol["free"] as? String {
-      bar += bar.isEmpty ? " \(free)" : " · \(free)"
-    }
-    if !bar.isEmpty {
-      statusItem.button?.title = bar
-      statusItem.button?.imagePosition = .imageLeading
-    }
+    // Compact bar: RAM% · disk free (integers — less visual noise, cheaper redraw)
+    guard let m = MetricsSampler.current else { return }
+    let bar = String(format: " %.0f%% · %@", m.ramPercent, MetricsSampler.formatBytes(m.diskFree))
+    statusItem.button?.title = bar
+    statusItem.button?.imagePosition = .imageLeading
   }
 
-  private func refreshMetricsAsync() {
+  /// Native sample only — never spawns Node for monitoring.
+  private func refreshMetricsAsync(heavy: Bool, force: Bool) {
+    if metricsBusy { return }
+    metricsBusy = true
     DispatchQueue.global(qos: .utility).async {
-      let r = Self.runMacctl(["status", "--json"])
-      guard r.ok, let data = r.stdout.data(using: .utf8),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+      let first = MetricsSampler.current == nil
+      _ = MetricsSampler.sample(force: force, heavy: heavy)
+      // One short second tick only on cold start so CPU% has a real delta
+      if first {
+        Thread.sleep(forTimeInterval: 0.12)
+        _ = MetricsSampler.sample(force: true, heavy: false)
+      }
       DispatchQueue.main.async {
-        self.cachedMetrics = json
+        self.metricsBusy = false
         self.applyMetricsToMenu()
       }
     }
@@ -329,7 +332,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
           self.alert(L("cleanFail"), r.stderr.isEmpty ? r.stdout : r.stderr)
         }
-        self.refreshMetricsAsync()
+        self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
   }
