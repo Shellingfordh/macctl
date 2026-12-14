@@ -106,6 +106,8 @@ fi
 echo "→ Installing dependencies…"
 (
   cd "$APP_DIR"
+  # npm's shebang is `env node` — keep the chosen Node first on PATH
+  export PATH="$(dirname "$NODE_BIN"):$PATH"
   "$NPM_BIN" install --omit=dev --no-fund --no-audit --silent
 )
 
