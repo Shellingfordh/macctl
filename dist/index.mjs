@@ -1,0 +1,2482 @@
+#!/usr/bin/env node
+import { Command } from "commander";
+import chalk from "chalk";
+import { arch, cpus, freemem, homedir, platform, release, totalmem } from "os";
+import { execFile, execFileSync, spawn } from "child_process";
+import ora from "ora";
+import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
+import { extname, join, resolve } from "path";
+import { constants, existsSync } from "fs";
+import { promisify } from "util";
+import checkbox from "@inquirer/checkbox";
+import confirm from "@inquirer/confirm";
+// \0rolldown/runtime.js
+var __defProp = Object.defineProperty;
+var __exportAll = (all, no_symbols) => {
+	let target = {};
+	for (var name in all) __defProp(target, name, {
+		get: all[name],
+		enumerable: true
+	});
+	if (!no_symbols) __defProp(target, Symbol.toStringTag, { value: "Module" });
+	return target;
+};
+// src/platform.ts
+function safe(cmd, args) {
+	try {
+		return execFileSync(cmd, args, {
+			encoding: "utf8",
+			timeout: 5e3
+		}).trim();
+	} catch {
+		return "";
+	}
+}
+function detectChip() {
+	const brand = safe("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"]);
+	const a = arch();
+	if (a === "arm64" || /Apple/i.test(brand)) return {
+		family: "apple-silicon",
+		name: brand || "Apple Silicon"
+	};
+	if (a === "x64" || /Intel/i.test(brand)) return {
+		family: "intel",
+		name: brand || "Intel"
+	};
+	return {
+		family: "unknown",
+		name: brand || a
+	};
+}
+function getPlatformInfo() {
+	const chip = detectChip();
+	const product = safe("/usr/bin/sw_vers", ["-productVersion"]);
+	const build = safe("/usr/bin/sw_vers", ["-buildVersion"]);
+	return {
+		os: platform(),
+		version: product || release(),
+		build,
+		arch: arch(),
+		chip: chip.family,
+		chipName: chip.name,
+		cores: cpus().length,
+		memoryTotalGb: Math.round(totalmem() / 1024 ** 3 * 10) / 10,
+		memoryFreeGb: Math.round(freemem() / 1024 ** 3 * 10) / 10,
+		home: homedir(),
+		node: process.version,
+		supported: platform() === "darwin" && (arch() === "arm64" || arch() === "x64")
+	};
+}
+/** Paths and commands that differ by arch — keep logic branching here only. */
+function archNotes(info = getPlatformInfo()) {
+	const notes = [];
+	if (info.chip === "apple-silicon") {
+		notes.push("Apple Silicon: Homebrew 默认前缀 /opt/homebrew");
+		notes.push("Rosetta 路径 /usr/local 也可能存在（Intel 转译软件）");
+	} else if (info.chip === "intel") notes.push("Intel: Homebrew 默认前缀 /usr/local");
+	notes.push("清理规则本身与芯片无关；Docker / Xcode / 浏览器路径在两边通用");
+	return notes;
+}
+// src/types.ts
+/** Canonical category registry (display strings come from i18n). */
+const CATEGORIES = {
+	trash: {
+		id: "trash",
+		group: "System junk",
+		risk: "safe"
+	},
+	temp: {
+		id: "temp",
+		group: "System junk",
+		risk: "safe"
+	},
+	"user-cache": {
+		id: "user-cache",
+		group: "System junk",
+		risk: "moderate"
+	},
+	"user-logs": {
+		id: "user-logs",
+		group: "System junk",
+		risk: "moderate"
+	},
+	browser: {
+		id: "browser",
+		group: "Browser",
+		risk: "safe"
+	},
+	dev: {
+		id: "dev",
+		group: "Development",
+		risk: "moderate"
+	},
+	apps: {
+		id: "apps",
+		group: "Apps",
+		risk: "moderate"
+	},
+	finder: {
+		id: "finder",
+		group: "System junk",
+		risk: "safe"
+	},
+	installer: {
+		id: "installer",
+		group: "Storage",
+		risk: "risky"
+	},
+	leftovers: {
+		id: "leftovers",
+		group: "Apps",
+		risk: "risky"
+	},
+	homebrew: {
+		id: "homebrew",
+		group: "Development",
+		risk: "moderate"
+	},
+	docker: {
+		id: "docker",
+		group: "Development",
+		risk: "risky"
+	},
+	"large-files": {
+		id: "large-files",
+		group: "Storage",
+		risk: "risky"
+	},
+	"ios-backups": {
+		id: "ios-backups",
+		group: "Backups",
+		risk: "risky"
+	},
+	"mail-attachments": {
+		id: "mail-attachments",
+		group: "Storage",
+		risk: "risky"
+	},
+	duplicates: {
+		id: "duplicates",
+		group: "Storage",
+		risk: "risky"
+	},
+	"launch-orphans": {
+		id: "launch-orphans",
+		group: "Maintenance",
+		risk: "moderate"
+	}
+};
+// src/lib/fs.ts
+const execFileAsync = promisify(execFile);
+const HOME$1 = homedir();
+const PROTECTED = [
+	"/System",
+	"/usr",
+	"/bin",
+	"/sbin",
+	"/etc",
+	"/var",
+	"/private/var/db",
+	"/Library/Apple",
+	"/Applications/Utilities"
+];
+async function exists(path) {
+	try {
+		await access(path, constants.F_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+function isProtected(path) {
+	const r = resolve(path);
+	if (r === "/" || r === HOME$1) return true;
+	return PROTECTED.some((p) => r === p || r.startsWith(p + "/"));
+}
+/** Fast directory size via `du -sk` (APFS-friendly); file uses lstat. */
+async function getSize(path) {
+	try {
+		const s = await lstat(path);
+		if (s.isSymbolicLink()) return 0;
+		if (s.isFile()) return s.size;
+		if (!s.isDirectory()) return 0;
+		try {
+			const { stdout } = await execFileAsync("/usr/bin/du", ["-sk", path], {
+				timeout: 6e3,
+				maxBuffer: 262144
+			});
+			const kb = parseInt(String(stdout).trim().split(/\s+/)[0] ?? "", 10);
+			return Number.isFinite(kb) ? kb * 1024 : 0;
+		} catch {
+			return getDirectorySize(path, 0, 2);
+		}
+	} catch {
+		return 0;
+	}
+}
+async function getDirectorySize(dir, depth, maxDepth) {
+	if (depth > maxDepth) return 0;
+	let total = 0;
+	let entries;
+	try {
+		entries = await readdir(dir, { withFileTypes: true });
+	} catch {
+		return 0;
+	}
+	const tasks = [];
+	for (const e of entries) {
+		const full = join(dir, e.name);
+		if (e.isSymbolicLink()) continue;
+		if (e.isFile()) tasks.push(stat(full).then((s) => s.size).catch(() => 0));
+		else if (e.isDirectory()) tasks.push(getDirectorySize(full, depth + 1, maxDepth));
+	}
+	const parts = await Promise.all(tasks);
+	for (const n of parts) total += n;
+	return total;
+}
+/** Well-known dirs that must stay; only wipe their contents. */
+function shouldEmptyOnly(path) {
+	const r = resolve(path);
+	return (/* @__PURE__ */ new Set([
+		resolve(join(HOME$1, "Library", "Logs")),
+		resolve(join(HOME$1, "Library", "Caches")),
+		resolve(join(HOME$1, ".Trash")),
+		"/tmp",
+		"/private/tmp"
+	])).has(r);
+}
+/** Delete children inside dir; leave the directory itself. */
+async function emptyDirectory(dir) {
+	let entries;
+	try {
+		entries = await readdir(dir);
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+	let removed = 0;
+	let lastErr = null;
+	for (const name of entries) {
+		const full = join(dir, name);
+		try {
+			await rm(full, {
+				recursive: true,
+				force: true
+			});
+			removed += 1;
+		} catch (e) {
+			lastErr = e instanceof Error ? e.message : String(e);
+		}
+	}
+	if (removed > 0 || entries.length === 0) return null;
+	return lastErr ?? "EMPTY_FAILED";
+}
+async function removePath(path, opts) {
+	if (isProtected(path)) return "PROTECTED_PATH";
+	if (opts?.emptyOnly || shouldEmptyOnly(path)) try {
+		const s = await lstat(path);
+		if (s.isDirectory() && !s.isSymbolicLink()) return emptyDirectory(path);
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+	try {
+		await rm(path, {
+			recursive: true,
+			force: true
+		});
+		return null;
+	} catch (e) {
+		const msg = e instanceof Error ? e.message : String(e);
+		if (/EACCES|EPERM|ENOTEMPTY|EBUSY/i.test(msg)) try {
+			if ((await lstat(path)).isDirectory()) return emptyDirectory(path);
+		} catch {}
+		return msg;
+	}
+}
+/** Run async tasks with a concurrency cap. */
+async function mapPool(items, concurrency, fn) {
+	const results = new Array(items.length);
+	let next = 0;
+	const workers = Array.from({ length: Math.min(concurrency, Math.max(items.length, 1)) }, async () => {
+		while (next < items.length) {
+			const i = next++;
+			results[i] = await fn(items[i], i);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+// src/lib/collect.ts
+async function named(entries) {
+	return (await mapPool(entries, 8, async (e) => {
+		if (!await exists(e.path)) return null;
+		try {
+			const [size, s] = await Promise.all([getSize(e.path), stat(e.path)]);
+			if (size <= 0) return null;
+			return {
+				path: e.path,
+				size,
+				name: e.name,
+				isDirectory: s.isDirectory(),
+				risk: e.risk,
+				category: e.category,
+				rebuildable: e.rebuildable,
+				emptyOnly: e.emptyOnly,
+				note: e.note,
+				modifiedAt: s.mtime
+			};
+		} catch {
+			return null;
+		}
+	})).filter((x) => x !== null);
+}
+// src/lib/paths.ts
+const HOME = homedir();
+/** Resolve Homebrew prefixes on both Apple Silicon and Intel. */
+function homebrewPrefixes() {
+	return ["/opt/homebrew", "/usr/local"].filter((p) => existsSync(join(p, "bin", "brew")) || existsSync(p));
+}
+const P = {
+	caches: join(HOME, "Library", "Caches"),
+	logs: join(HOME, "Library", "Logs"),
+	trash: join(HOME, ".Trash"),
+	downloads: join(HOME, "Downloads"),
+	desktop: join(HOME, "Desktop"),
+	documents: join(HOME, "Documents"),
+	tmp: "/tmp",
+	applications: "/Applications",
+	userApplications: join(HOME, "Applications"),
+	preferences: join(HOME, "Library", "Preferences"),
+	appSupport: join(HOME, "Library", "Application Support"),
+	containers: join(HOME, "Library", "Containers"),
+	groupContainers: join(HOME, "Library", "Group Containers"),
+	launchAgents: join(HOME, "Library", "LaunchAgents"),
+	savedState: join(HOME, "Library", "Saved Application State"),
+	iosBackups: join(HOME, "Library", "Application Support", "MobileSync", "Backup"),
+	mailDownloads: join(HOME, "Library", "Containers", "com.apple.mail", "Data", "Library", "Mail Downloads"),
+	chrome: join(HOME, "Library", "Caches", "Google", "Chrome"),
+	safari: join(HOME, "Library", "Caches", "com.apple.Safari"),
+	firefox: join(HOME, "Library", "Caches", "Firefox", "Profiles"),
+	arc: join(HOME, "Library", "Caches", "company.thebrowser.Browser"),
+	edge: join(HOME, "Library", "Caches", "com.microsoft.edgemac"),
+	edgeAlt: join(HOME, "Library", "Caches", "Microsoft Edge"),
+	brave: join(HOME, "Library", "Caches", "BraveSoftware", "Brave-Browser"),
+	chromium: join(HOME, "Library", "Caches", "Chromium"),
+	opera: join(HOME, "Library", "Caches", "com.operasoftware.Opera"),
+	vivaldi: join(HOME, "Library", "Caches", "Vivaldi"),
+	/** from autocleanmac */
+	tor: join(HOME, "Library", "Caches", "TorBrowser-Data"),
+	npm: join(HOME, ".npm", "_cacache"),
+	yarn: join(HOME, "Library", "Caches", "Yarn"),
+	pnpm: join(HOME, "Library", "pnpm", "store"),
+	bun: join(HOME, ".bun", "install", "cache"),
+	pip: join(HOME, ".cache", "pip"),
+	poetry: join(HOME, "Library", "Caches", "pypoetry"),
+	pipenv: join(HOME, ".cache", "pipenv"),
+	virtualenvs: join(HOME, ".local", "share", "virtualenvs"),
+	cargo: join(HOME, ".cargo", "registry"),
+	cargoGit: join(HOME, ".cargo", "git"),
+	goBuild: join(HOME, "Library", "Caches", "go-build"),
+	goMod: join(HOME, "go", "pkg", "mod"),
+	gradle: join(HOME, ".gradle", "caches"),
+	cocoapods: join(HOME, "Library", "Caches", "CocoaPods"),
+	xcodeDerived: join(HOME, "Library", "Developer", "Xcode", "DerivedData"),
+	xcodeArchives: join(HOME, "Library", "Developer", "Xcode", "Archives"),
+	xcodeSimCache: join(HOME, "Library", "Developer", "CoreSimulator", "Caches"),
+	xcodeDevice: join(HOME, "Library", "Developer", "Xcode", "iOS DeviceSupport"),
+	androidCache: join(HOME, ".android", "cache"),
+	androidSdkDl: join(HOME, "Library", "Android", "sdk", ".downloadIntermediates"),
+	jetbrainsCaches: join(HOME, "Library", "Caches", "JetBrains"),
+	jetbrainsLogs: join(HOME, "Library", "Logs", "JetBrains"),
+	nuget: join(HOME, ".nuget", "packages"),
+	composer: join(HOME, ".composer", "cache"),
+	adobeMedia: join(HOME, "Library", "Application Support", "Adobe", "Common", "Media Cache Files"),
+	adobeCache: join(HOME, "Library", "Caches", "Adobe"),
+	adobePhotoshop: join(HOME, "Library", "Caches", "Adobe", "Photoshop"),
+	adobePremiere: join(HOME, "Library", "Caches", "Adobe", "Premiere Pro"),
+	adobeAfterEffects: join(HOME, "Library", "Caches", "Adobe", "After Effects"),
+	steam: join(HOME, "Library", "Application Support", "Steam", "appcache"),
+	discord: join(HOME, "Library", "Application Support", "discord", "Cache"),
+	spotify: join(HOME, "Library", "Caches", "com.spotify.client"),
+	slack: join(HOME, "Library", "Containers", "com.tinyspeck.slackmacgap", "Data", "Library", "Caches"),
+	zoom: join(HOME, "Library", "Caches", "us.zoom.xos"),
+	teams: join(HOME, "Library", "Containers", "com.microsoft.teams2", "Data", "Library", "Caches"),
+	telegram: join(HOME, "Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"),
+	whatsapp: join(HOME, "Library", "Containers", "net.whatsapp.WhatsApp", "Data", "Library", "Caches"),
+	obsidian: join(HOME, "Library", "Application Support", "obsidian", "Cache"),
+	dropbox: join(HOME, "Library", "Caches", "Dropbox"),
+	gdrive: join(HOME, "Library", "Caches", "com.google.drivefs"),
+	/** CN apps from autocleanmac — cache/logs only, never chat media */
+	wechatCache: join(HOME, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Library", "Caches"),
+	wechatLogs: join(HOME, "Library", "Containers", "com.tencent.xinWeChat", "Data", "Library", "Logs"),
+	qqCache: join(HOME, "Library", "Containers", "com.tencent.qq", "Data", "Library", "Caches"),
+	wpsCache: join(HOME, "Library", "Containers", "com.kingsoft.wpsoffice.mac", "Data", "Library", "Caches"),
+	officeFileCache: join(HOME, "Library", "Group Containers", "UBF8T346G9.Office", "OfficeFileCache"),
+	crashReporter: join(HOME, "Library", "Application Support", "CrashReporter"),
+	quicklook: join(HOME, "Library", "Caches", "com.apple.QuickLook.thumbnailcache"),
+	fonts: join(HOME, "Library", "Caches", "com.apple.ATS"),
+	loginItems: join(HOME, "Library", "Preferences", "com.apple.loginitems.plist")
+};
+/** Caches that belong to dedicated scanners — skip in generic user-cache sweep. */
+const RESERVED_CACHE_NAMES = /* @__PURE__ */ new Set([
+	"Google",
+	"com.apple.Safari",
+	"Firefox",
+	"company.thebrowser.Browser",
+	"com.microsoft.edgemac",
+	"Microsoft Edge",
+	"BraveSoftware",
+	"Chromium",
+	"com.operasoftware.Opera",
+	"Vivaldi",
+	"TorBrowser-Data",
+	"Yarn",
+	"CocoaPods",
+	"JetBrains",
+	"Homebrew",
+	"Adobe",
+	"Dropbox",
+	"com.google.drivefs",
+	"com.spotify.client",
+	"us.zoom.xos",
+	"com.apple.QuickLook.thumbnailcache",
+	"com.apple.ATS"
+]);
+// src/lib/i18n.ts
+const catalogs = {
+	en: {
+		"cli.description": "macOS cleaner (Intel / Apple Silicon) — scan, select, then clean",
+		"cmd.scan": "Scan only (read-only)",
+		"cmd.clean": "Scan, select categories, then clean",
+		"cmd.analyze": "Disk analysis",
+		"cmd.status": "System status",
+		"cmd.uninstall": "Uninstall apps / find leftovers",
+		"cmd.system": "System maintenance",
+		"cmd.history": "Operation history",
+		"cmd.categories": "List categories",
+		"cmd.agent": "Agent plan JSON (read-only)",
+		"cmd.doctor": "Architecture check",
+		"opt.category": "Limit to one category",
+		"opt.categories": "Comma-separated categories",
+		"opt.all": "Select all scanned categories (no checkbox)",
+		"opt.risky": "Include risky categories",
+		"opt.verbose": "List largest items",
+		"opt.json": "JSON output",
+		"opt.yes": "Skip confirmation",
+		"opt.dryRun": "Preview only, do not delete",
+		"scan.scanning": "Scanning…",
+		"scan.scanningCat": "Scanning · {name}",
+		"scan.platform": "Platform: {chip} · {arch} · macOS {version}",
+		"scan.results": "Scan results",
+		"scan.itemsGroup": "{count} items · {group}",
+		"scan.estimate": "Estimated reclaimable (logical size)",
+		"scan.largest": "Largest items",
+		"scan.tipRisky": "Tip: add --risky to include installers, leftovers, iOS backups, large files, etc.",
+		"scan.apfsNote": "Total estimate {size} (APFS reclaimable space may be less)",
+		"scan.empty": "Nothing to clean.\n",
+		"clean.selectTitle": "Select categories to clean (space toggle, enter confirm):",
+		"clean.selectMessage": "Categories",
+		"clean.itemMeta": "({count} items)",
+		"clean.noneSelected": "No categories selected. Nothing cleaned.\n",
+		"clean.confirm": "Delete {count} items (~{size})?",
+		"clean.cancelled": "Cancelled.\n",
+		"clean.dryRun": "Dry-run only. Drop --dry-run to delete after selection.\n",
+		"clean.deleting": "Deleting…",
+		"clean.deletingPath": "Deleting · {path}",
+		"clean.done": "Deleted {count} items, freed ~{size}",
+		"clean.failed": "Failed {count} items",
+		"clean.nothing": "Nothing to clean.\n",
+		"risk.safe": "safe",
+		"risk.moderate": "moderate",
+		"risk.risky": "risky",
+		"categories.title": "macctl categories",
+		"categories.legend": "Risk: ● safe  ● moderate  ● risky (needs --risky)",
+		"doctor.title": "macctl doctor",
+		"doctor.supported": "Supported:",
+		"agent.stderr": "(stderr) Agents must not delete; show the plan and wait for approval before clean -y",
+		"group.systemJunk": "System junk",
+		"group.browser": "Browser",
+		"group.dev": "Development",
+		"group.apps": "Apps",
+		"group.storage": "Storage",
+		"group.backup": "Backups",
+		"group.maintain": "Maintenance",
+		"cat.trash": "Trash",
+		"cat.temp": "Temp files",
+		"cat.user-cache": "User caches",
+		"cat.user-logs": "User logs",
+		"cat.browser": "Browser caches",
+		"cat.dev": "Dev caches",
+		"cat.apps": "App caches",
+		"cat.finder": "Finder junk",
+		"cat.installer": "Old installers",
+		"cat.leftovers": "Uninstall leftovers",
+		"cat.homebrew": "Homebrew",
+		"cat.docker": "Docker reclaimable",
+		"cat.large-files": "Large files",
+		"cat.ios-backups": "iOS backups",
+		"cat.mail-attachments": "Mail attachments",
+		"cat.duplicates": "Duplicates",
+		"cat.launch-orphans": "Orphan launch agents",
+		"desc.trash": "~/.Trash",
+		"desc.temp": "/tmp and user temp",
+		"desc.user-cache": "~/Library/Caches (excluding browser/dev)",
+		"desc.user-logs": "~/Library/Logs",
+		"desc.browser": "Safari/Chrome/Firefox/Edge/Brave/Arc/Tor caches (no cookies/passwords)",
+		"desc.dev": "npm/yarn/pnpm/bun, pip/pipenv/poetry, Cargo, Go, Xcode, Android, JetBrains…",
+		"desc.apps": "WeChat/QQ/WPS/Office/Adobe/Steam/Teams/Discord/Spotify…",
+		"desc.finder": "QuickLook, font caches, .DS_Store",
+		"desc.installer": "Older DMG/PKG/ZIP in Downloads",
+		"desc.leftovers": "Prefs/Caches/Containers/LaunchAgents left after uninstall",
+		"desc.homebrew": "brew download cache (Intel + Apple Silicon prefixes)",
+		"desc.docker": "Preview only; never touch Volumes",
+		"desc.large-files": "Large files under user folders",
+		"desc.ios-backups": "MobileSync local backups (user data)",
+		"desc.mail-attachments": "Mail Downloads",
+		"desc.duplicates": "Same name+size candidates in Downloads",
+		"desc.launch-orphans": "LaunchAgents pointing at missing apps"
+	},
+	zh: {
+		"cli.description": "macOS 清理工具（Intel / Apple Silicon）— 先扫描，勾选后再清理",
+		"cmd.scan": "仅扫描（只读）",
+		"cmd.clean": "扫描 → 勾选分类 → 确认清理",
+		"cmd.analyze": "磁盘分析",
+		"cmd.status": "系统状态",
+		"cmd.uninstall": "卸载应用 / 查残留",
+		"cmd.system": "系统维护",
+		"cmd.history": "操作历史",
+		"cmd.categories": "分类列表",
+		"cmd.agent": "Agent 计划 JSON（只读）",
+		"cmd.doctor": "架构检查",
+		"opt.category": "只处理一个分类",
+		"opt.categories": "逗号分隔多个分类",
+		"opt.all": "全选已扫到的分类（跳过勾选）",
+		"opt.risky": "包含高风险分类",
+		"opt.verbose": "列出最大条目",
+		"opt.json": "JSON 输出",
+		"opt.yes": "跳过确认",
+		"opt.dryRun": "只预览不删除",
+		"scan.scanning": "扫描中…",
+		"scan.scanningCat": "扫描中 · {name}",
+		"scan.platform": "平台: {chip} · {arch} · macOS {version}",
+		"scan.results": "扫描结果",
+		"scan.itemsGroup": "{count} 项 · {group}",
+		"scan.estimate": "可清理估算（逻辑大小）",
+		"scan.largest": "最大条目",
+		"scan.tipRisky": "提示: 加 --risky 可包含安装包、卸载残留、iOS 备份、大文件等",
+		"scan.apfsNote": "合计估算 {size}（APFS 实际可释放空间可能更少）",
+		"scan.empty": "没有可清理项。\n",
+		"clean.selectTitle": "勾选要清理的分类（空格切换，回车确认）：",
+		"clean.selectMessage": "分类",
+		"clean.itemMeta": "（{count} 项）",
+		"clean.noneSelected": "未选择分类，未清理。\n",
+		"clean.confirm": "删除 {count} 项（约 {size}）？",
+		"clean.cancelled": "已取消。\n",
+		"clean.dryRun": "仅预览。去掉 --dry-run 并勾选后才会删除。\n",
+		"clean.deleting": "正在删除…",
+		"clean.deletingPath": "正在删除 · {path}",
+		"clean.done": "已删除 {count} 项，估算释放 {size}",
+		"clean.failed": "失败 {count} 项",
+		"clean.nothing": "没有可清理项。\n",
+		"risk.safe": "安全",
+		"risk.moderate": "中等",
+		"risk.risky": "高风险",
+		"categories.title": "macctl 分类",
+		"categories.legend": "风险: ● 安全  ● 中等  ● 高风险（需 --risky）",
+		"doctor.title": "macctl doctor",
+		"doctor.supported": "受支持:",
+		"agent.stderr": "（stderr）Agent 请勿直接删除；将计划展示给用户确认后再执行 clean -y",
+		"group.systemJunk": "系统垃圾",
+		"group.browser": "浏览器",
+		"group.dev": "开发环境",
+		"group.apps": "应用",
+		"group.storage": "存储",
+		"group.backup": "备份",
+		"group.maintain": "系统维护",
+		"cat.trash": "废纸篓",
+		"cat.temp": "临时文件",
+		"cat.user-cache": "用户缓存",
+		"cat.user-logs": "用户日志",
+		"cat.browser": "浏览器缓存",
+		"cat.dev": "开发缓存",
+		"cat.apps": "应用缓存",
+		"cat.finder": "Finder 垃圾",
+		"cat.installer": "安装包残留",
+		"cat.leftovers": "卸载残留",
+		"cat.homebrew": "Homebrew",
+		"cat.docker": "Docker 可回收项",
+		"cat.large-files": "大文件",
+		"cat.ios-backups": "iOS 备份",
+		"cat.mail-attachments": "邮件附件",
+		"cat.duplicates": "重复文件",
+		"cat.launch-orphans": "孤儿启动项",
+		"desc.trash": "~/.Trash",
+		"desc.temp": "/tmp 与用户临时目录",
+		"desc.user-cache": "~/Library/Caches（排除浏览器与开发缓存）",
+		"desc.user-logs": "~/Library/Logs",
+		"desc.browser": "Safari/Chrome/Firefox/Edge/Brave/Arc/Tor 等缓存（不含 Cookie/密码）",
+		"desc.dev": "npm/yarn/pnpm/bun、pip/pipenv/poetry、Cargo、Go、Xcode、Android、JetBrains…",
+		"desc.apps": "微信/QQ/WPS/Office/Adobe/Steam/Teams/Discord/Spotify…",
+		"desc.finder": "QuickLook、字体缓存、.DS_Store",
+		"desc.installer": "Downloads 中较旧的 DMG/PKG/ZIP",
+		"desc.leftovers": "已卸载应用留下的 Preferences/Caches/Containers/LaunchAgents",
+		"desc.homebrew": "brew 下载缓存（Intel 与 Apple Silicon 双前缀）",
+		"desc.docker": "仅预览，不触碰 Volume",
+		"desc.large-files": "用户目录下超过阈值的大文件预览",
+		"desc.ios-backups": "MobileSync 本地备份（用户数据）",
+		"desc.mail-attachments": "Mail Downloads",
+		"desc.duplicates": "Downloads 同名同大小候选（需人工确认）",
+		"desc.launch-orphans": "指向不存在 App 的 LaunchAgents"
+	}
+};
+const GROUP_KEY = {
+	"系统垃圾": "group.systemJunk",
+	"浏览器": "group.browser",
+	"开发环境": "group.dev",
+	"应用": "group.apps",
+	"存储": "group.storage",
+	"备份": "group.backup",
+	"系统维护": "group.maintain",
+	"System junk": "group.systemJunk",
+	Browser: "group.browser",
+	Development: "group.dev",
+	Apps: "group.apps",
+	Storage: "group.storage",
+	Backups: "group.backup",
+	Maintenance: "group.maintain"
+};
+let cached = null;
+function safeDefaults(domain, key) {
+	try {
+		return execFileSync("/usr/bin/defaults", [
+			"read",
+			"-g",
+			key
+		], {
+			encoding: "utf8",
+			timeout: 2e3
+		}).trim();
+	} catch {
+		return "";
+	}
+}
+function normalizeLocale(raw) {
+	const s = raw.toLowerCase().replace(/_/g, "-");
+	if (!s || s === "c" || s.startsWith("c.")) return null;
+	if (s.startsWith("zh")) return "zh";
+	if (/^[a-z]{2}/.test(s)) return "en";
+	return null;
+}
+/** Prefer macOS UI language, then LANG; override with MACCTL_LANG=zh|en. */
+function detectLocale() {
+	if (cached) return cached;
+	const override = (process.env.MACCTL_LANG || process.env.macctl_lang || "").trim().toLowerCase();
+	if (override.startsWith("zh")) return cached = "zh";
+	if (override.startsWith("en")) return cached = "en";
+	const m = safeDefaults("NSGlobalDomain", "AppleLanguages").match(/"([a-z]{2}(?:-[A-Za-z0-9]+)?)"/i);
+	if (m?.[1]) {
+		const hit = normalizeLocale(m[1]);
+		if (hit) return cached = hit;
+	}
+	const appleLocale = safeDefaults("NSGlobalDomain", "AppleLocale");
+	{
+		const hit = normalizeLocale(appleLocale);
+		if (hit) return cached = hit;
+	}
+	for (const key of [
+		"LC_ALL",
+		"LC_MESSAGES",
+		"LANG"
+	]) {
+		const hit = normalizeLocale(process.env[key] || "");
+		if (hit) return cached = hit;
+	}
+	return cached = "en";
+}
+function t(key, vars) {
+	const locale = detectLocale();
+	let s = catalogs[locale][key] ?? catalogs.en[key] ?? key;
+	if (vars) for (const [k, v] of Object.entries(vars)) s = s.replaceAll(`{${k}}`, String(v));
+	return s;
+}
+function categoryName(id) {
+	return t(`cat.${id}`);
+}
+function categoryDesc(id) {
+	return t(`desc.${id}`);
+}
+function groupName(group) {
+	const key = GROUP_KEY[group];
+	return key ? t(key) : group;
+}
+// src/scanners/index.ts
+var scanners_exports = /* @__PURE__ */ __exportAll({ scanCategory: () => scanCategory });
+const DEFAULT_SAFE = [
+	"trash",
+	"temp",
+	"finder",
+	"browser",
+	"user-cache",
+	"user-logs",
+	"dev",
+	"apps",
+	"homebrew",
+	"launch-orphans"
+];
+const RISKY = [
+	"installer",
+	"leftovers",
+	"docker",
+	"large-files",
+	"ios-backups",
+	"mail-attachments",
+	"duplicates"
+];
+function defaultCategories(includeRisky = false) {
+	return includeRisky ? [...DEFAULT_SAFE, ...RISKY] : [...DEFAULT_SAFE];
+}
+async function scanAll(options = {}) {
+	return (await mapPool(options.categories?.length ? options.categories : defaultCategories(options.includeRisky), 4, async (id) => {
+		options.onProgress?.(categoryName(id));
+		return scanCategory(id, options);
+	})).flat().sort((a, b) => b.size - a.size);
+}
+async function scanCategory(id, options = {}) {
+	switch (id) {
+		case "trash": return named([{
+			name: "Trash",
+			path: P.trash,
+			category: id,
+			risk: "safe",
+			rebuildable: true,
+			emptyOnly: true
+		}]);
+		case "temp": return scanTemp();
+		case "user-cache": return scanUserCache();
+		case "user-logs": return named([{
+			name: "User Logs",
+			path: P.logs,
+			category: id,
+			risk: "moderate",
+			rebuildable: true,
+			emptyOnly: true
+		}]);
+		case "browser": return named([
+			{
+				name: "Chrome Cache",
+				path: P.chrome,
+				category: id,
+				risk: "safe",
+				rebuildable: true,
+				note: "no cookies/passwords"
+			},
+			{
+				name: "Safari Cache",
+				path: P.safari,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Firefox Cache",
+				path: P.firefox,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Arc Cache",
+				path: P.arc,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Edge Cache",
+				path: P.edge,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Edge Cache (alt)",
+				path: P.edgeAlt,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Brave Cache",
+				path: P.brave,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Chromium Cache",
+				path: P.chromium,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Opera Cache",
+				path: P.opera,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Vivaldi Cache",
+				path: P.vivaldi,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			},
+			{
+				name: "Tor Browser Cache",
+				path: P.tor,
+				category: id,
+				risk: "safe",
+				rebuildable: true
+			}
+		]);
+		case "dev": return named([
+			{
+				name: "npm cache",
+				path: P.npm,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Yarn cache",
+				path: P.yarn,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "pnpm store",
+				path: P.pnpm,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Bun cache",
+				path: P.bun,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "pip cache",
+				path: P.pip,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Poetry cache",
+				path: P.poetry,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "pipenv cache",
+				path: P.pipenv,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "virtualenvs",
+				path: P.virtualenvs,
+				category: id,
+				risk: "moderate",
+				rebuildable: true,
+				note: "pipenv virtualenvs"
+			},
+			{
+				name: "Cargo registry",
+				path: P.cargo,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Cargo git",
+				path: P.cargoGit,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Go build cache",
+				path: P.goBuild,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Go modules",
+				path: P.goMod,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Gradle caches",
+				path: P.gradle,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "CocoaPods",
+				path: P.cocoapods,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "NuGet packages",
+				path: P.nuget,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Composer cache",
+				path: P.composer,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Xcode DerivedData",
+				path: P.xcodeDerived,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Xcode Archives",
+				path: P.xcodeArchives,
+				category: id,
+				risk: "moderate",
+				rebuildable: false,
+				note: "may need keep"
+			},
+			{
+				name: "Xcode Simulator Caches",
+				path: P.xcodeSimCache,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Xcode DeviceSupport",
+				path: P.xcodeDevice,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Android cache",
+				path: P.androidCache,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "Android SDK downloads",
+				path: P.androidSdkDl,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "JetBrains caches",
+				path: P.jetbrainsCaches,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			},
+			{
+				name: "JetBrains logs",
+				path: P.jetbrainsLogs,
+				category: id,
+				risk: "moderate",
+				rebuildable: true
+			}
+		]);
+		case "apps": {
+			const known = await named([
+				{
+					name: "Adobe Media Cache",
+					path: P.adobeMedia,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Adobe Cache",
+					path: P.adobeCache,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Adobe Photoshop Cache",
+					path: P.adobePhotoshop,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Adobe Premiere Cache",
+					path: P.adobePremiere,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Adobe After Effects Cache",
+					path: P.adobeAfterEffects,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "WeChat Cache",
+					path: P.wechatCache,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true,
+					note: "cache only; chat media kept"
+				},
+				{
+					name: "WeChat Logs",
+					path: P.wechatLogs,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
+					name: "QQ Cache",
+					path: P.qqCache,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
+					name: "WPS Cache",
+					path: P.wpsCache,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
+					name: "Office File Cache",
+					path: P.officeFileCache,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "CrashReporter",
+					path: P.crashReporter,
+					category: id,
+					risk: "safe",
+					rebuildable: true
+				},
+				{
+					name: "Steam appcache",
+					path: P.steam,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Discord Cache",
+					path: P.discord,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Spotify Cache",
+					path: P.spotify,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Slack Cache",
+					path: P.slack,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Zoom Cache",
+					path: P.zoom,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Teams Cache",
+					path: P.teams,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "WhatsApp Cache",
+					path: P.whatsapp,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Obsidian Cache",
+					path: P.obsidian,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Dropbox Cache",
+					path: P.dropbox,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Google Drive Cache",
+					path: P.gdrive,
+					category: id,
+					risk: "moderate",
+					rebuildable: true
+				},
+				{
+					name: "Telegram data",
+					path: P.telegram,
+					category: id,
+					risk: "moderate",
+					rebuildable: false,
+					note: "may include media cache"
+				}
+			]);
+			const support = await scanAppSupportCaches();
+			const seen = new Set(known.map((i) => i.path));
+			return [...known, ...support.filter((i) => !seen.has(i.path))];
+		}
+		case "finder": return scanFinder();
+		case "installer": return scanInstallers(options.installerDays ?? 30);
+		case "leftovers": return scanLeftovers();
+		case "homebrew": return scanHomebrew();
+		case "docker": return scanDockerHint();
+		case "large-files": return scanLargeFiles(options.minLargeBytes ?? 524288e3);
+		case "ios-backups": return scanIosBackups();
+		case "mail-attachments": return named([{
+			name: "Mail Downloads",
+			path: P.mailDownloads,
+			category: id,
+			risk: "risky",
+			rebuildable: false,
+			note: "用户附件，勿当垃圾"
+		}]);
+		case "duplicates": return scanDuplicates();
+		case "launch-orphans": return scanLaunchOrphans();
+		default: return [];
+	}
+}
+async function scanTemp() {
+	const items = await named([{
+		name: "/tmp",
+		path: P.tmp,
+		category: "temp",
+		risk: "safe",
+		rebuildable: true,
+		emptyOnly: true
+	}]);
+	try {
+		const vols = await readdir("/Volumes");
+		for (const vol of vols) {
+			if (vol.startsWith(".")) continue;
+			const trash = join("/Volumes", vol, ".Trashes");
+			if (!await exists(trash)) continue;
+			const size = await getSize(trash);
+			if (size < 1048576) continue;
+			items.push({
+				path: trash,
+				size,
+				name: `Volume Trash · ${vol}`,
+				isDirectory: true,
+				risk: "safe",
+				category: "temp",
+				rebuildable: true,
+				emptyOnly: true
+			});
+		}
+	} catch {}
+	return items;
+}
+/** App Support child Cache dirs from autocleanmac; shallow only. */
+async function scanAppSupportCaches() {
+	if (!await exists(P.appSupport)) return [];
+	const out = [];
+	try {
+		for (const name of await readdir(P.appSupport)) {
+			if (name.startsWith(".") || name === "MobileSync" || name === "CrashReporter") continue;
+			const cache = join(P.appSupport, name, "Cache");
+			if (!await exists(cache)) continue;
+			const size = await getSize(cache);
+			if (size < 1048576) continue;
+			out.push({
+				path: cache,
+				size,
+				name: `App Support Cache · ${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "apps",
+				rebuildable: true,
+				emptyOnly: true
+			});
+		}
+	} catch {}
+	return out.sort((a, b) => b.size - a.size).slice(0, 25);
+}
+async function scanUserCache() {
+	if (!await exists(P.caches)) return [];
+	return (await mapPool((await readdir(P.caches)).filter((n) => !RESERVED_CACHE_NAMES.has(n) && !n.startsWith(".")), 8, async (name) => {
+		const path = join(P.caches, name);
+		try {
+			const [size, s] = await Promise.all([getSize(path), stat(path)]);
+			if (size < 1048576) return null;
+			return {
+				path,
+				size,
+				name: `Cache · ${name}`,
+				isDirectory: s.isDirectory(),
+				risk: "moderate",
+				category: "user-cache",
+				rebuildable: true
+			};
+		} catch {
+			return null;
+		}
+	})).filter((x) => x !== null);
+}
+async function scanFinder() {
+	const items = await named([{
+		name: "QuickLook thumbnails",
+		path: P.quicklook,
+		category: "finder",
+		risk: "safe",
+		rebuildable: true
+	}, {
+		name: "Font caches",
+		path: P.fonts,
+		category: "finder",
+		risk: "safe",
+		rebuildable: true
+	}]);
+	for (const root of [
+		HOME,
+		P.downloads,
+		P.desktop,
+		P.documents,
+		join(HOME, "Projects")
+	]) {
+		if (!await exists(root)) continue;
+		try {
+			const entries = await readdir(root, { withFileTypes: true });
+			for (const e of entries) if (e.isFile() && e.name === ".DS_Store") {
+				const path = join(root, e.name);
+				const size = await getSize(path);
+				if (size > 0) items.push({
+					path,
+					size,
+					name: `.DS_Store · ${root.replace(HOME, "~")}`,
+					isDirectory: false,
+					risk: "safe",
+					category: "finder",
+					rebuildable: true
+				});
+			}
+		} catch {}
+	}
+	return items;
+}
+async function scanInstallers(days) {
+	if (!await exists(P.downloads)) return [];
+	const cutoff = Date.now() - days * 864e5;
+	const exts = /* @__PURE__ */ new Set([
+		".dmg",
+		".pkg",
+		".zip",
+		".iso"
+	]);
+	const out = [];
+	try {
+		for (const name of await readdir(P.downloads)) {
+			const path = join(P.downloads, name);
+			const ext = extname(name).toLowerCase();
+			if (!exts.has(ext)) continue;
+			try {
+				const s = await stat(path);
+				if (!s.isFile() || s.mtimeMs > cutoff) continue;
+				out.push({
+					path,
+					size: s.size,
+					name,
+					isDirectory: false,
+					risk: "risky",
+					category: "installer",
+					rebuildable: false,
+					note: `超过 ${days} 天的安装包`,
+					modifiedAt: s.mtime
+				});
+			} catch {}
+		}
+	} catch {}
+	return out;
+}
+/** TidyLeft-inspired leftover detection via Bundle ID heuristics. */
+async function scanLeftovers() {
+	const installed = await installedBundleIds();
+	const out = [];
+	if (await exists(P.preferences)) for (const name of await readdir(P.preferences)) {
+		if (!name.endsWith(".plist")) continue;
+		if (name.startsWith("com.apple.") || name.startsWith(".Global")) continue;
+		const id = name.replace(/\.plist$/, "");
+		if (!id.includes(".")) continue;
+		if (installed.has(id)) continue;
+		const path = join(P.preferences, name);
+		try {
+			const s = await stat(path);
+			if (s.size < 64) continue;
+			out.push({
+				path,
+				size: s.size,
+				name: `Orphan preference · ${id}`,
+				isDirectory: false,
+				risk: "risky",
+				category: "leftovers",
+				rebuildable: false,
+				note: "未找到对应已安装 App，请确认后再删"
+			});
+		} catch {}
+	}
+	if (await exists(P.savedState)) for (const name of await readdir(P.savedState)) {
+		const id = name.replace(/\.savedState$/, "");
+		if (installed.has(id) || id.startsWith("com.apple.")) continue;
+		const path = join(P.savedState, name);
+		const size = await getSize(path);
+		if (size <= 0) continue;
+		out.push({
+			path,
+			size,
+			name: `Saved state · ${id}`,
+			isDirectory: true,
+			risk: "risky",
+			category: "leftovers",
+			rebuildable: false
+		});
+	}
+	return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+async function installedBundleIds() {
+	const ids = /* @__PURE__ */ new Set();
+	for (const root of [P.applications, P.userApplications]) {
+		if (!await exists(root)) continue;
+		try {
+			for (const name of await readdir(root)) {
+				if (!name.endsWith(".app")) continue;
+				const plist = join(root, name, "Contents", "Info.plist");
+				if (!await exists(plist)) continue;
+				try {
+					const m = (await readFile(plist, "utf8")).match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/);
+					if (m?.[1]) ids.add(m[1]);
+				} catch {}
+			}
+		} catch {}
+	}
+	return ids;
+}
+async function scanHomebrew() {
+	const out = [];
+	for (const prefix of homebrewPrefixes()) join(prefix, "var", "homebrew", "cache");
+	const userBrew = join(P.caches, "Homebrew");
+	if (await exists(userBrew)) {
+		const size = await getSize(userBrew);
+		if (size > 0) out.push({
+			path: userBrew,
+			size,
+			name: `Homebrew cache (${homebrewPrefixes().join(" + ") || "detected"})`,
+			isDirectory: true,
+			risk: "moderate",
+			category: "homebrew",
+			rebuildable: true,
+			note: "正式清理建议配合 brew cleanup；Intel=/usr/local，Apple Silicon=/opt/homebrew"
+		});
+	}
+	return out;
+}
+async function scanDockerHint() {
+	const out = [];
+	try {
+		const text = execFileSync("docker", [
+			"system",
+			"df",
+			"--format",
+			"{{.Type}}	{{.Size}}	{{.Reclaimable}}"
+		], {
+			encoding: "utf8",
+			timeout: 8e3
+		});
+		out.push({
+			path: "(docker system)",
+			size: 0,
+			name: "Docker reclaimable (preview only)",
+			isDirectory: false,
+			risk: "risky",
+			category: "docker",
+			rebuildable: false,
+			note: text.trim().slice(0, 500) + " — Volume 永不自动删除"
+		});
+	} catch {}
+	return out;
+}
+async function scanLargeFiles(minBytes) {
+	const out = [];
+	for (const root of [
+		P.downloads,
+		P.desktop,
+		P.documents,
+		join(HOME, "Movies")
+	]) {
+		if (!await exists(root)) continue;
+		try {
+			for (const name of await readdir(root)) {
+				const path = join(root, name);
+				try {
+					const s = await stat(path);
+					if (!s.isFile() || s.size < minBytes) continue;
+					out.push({
+						path,
+						size: s.size,
+						name,
+						isDirectory: false,
+						risk: "risky",
+						category: "large-files",
+						rebuildable: false,
+						modifiedAt: s.mtime
+					});
+				} catch {}
+			}
+		} catch {}
+	}
+	return out.sort((a, b) => b.size - a.size).slice(0, 30);
+}
+async function scanIosBackups() {
+	if (!await exists(P.iosBackups)) return [];
+	const out = [];
+	for (const name of await readdir(P.iosBackups)) {
+		const path = join(P.iosBackups, name);
+		const size = await getSize(path);
+		if (size <= 0) continue;
+		out.push({
+			path,
+			size,
+			name: `iOS Backup · ${name.slice(0, 12)}…`,
+			isDirectory: true,
+			risk: "risky",
+			category: "ios-backups",
+			rebuildable: false,
+			note: "用户数据，必须人工确认"
+		});
+	}
+	return out;
+}
+async function scanDuplicates() {
+	if (!await exists(P.downloads)) return [];
+	const map = /* @__PURE__ */ new Map();
+	try {
+		for (const name of await readdir(P.downloads)) {
+			const path = join(P.downloads, name);
+			try {
+				const s = await stat(path);
+				if (!s.isFile() || s.size < 1048576) continue;
+				const key = `${name.toLowerCase()}::${s.size}`;
+				const arr = map.get(key) ?? [];
+				arr.push({
+					path,
+					size: s.size,
+					name
+				});
+				map.set(key, arr);
+			} catch {}
+		}
+	} catch {
+		return [];
+	}
+	const out = [];
+	for (const group of map.values()) {
+		if (group.length < 2) continue;
+		for (const dup of group.slice(1)) out.push({
+			path: dup.path,
+			size: dup.size,
+			name: `可能重复 · ${dup.name}`,
+			isDirectory: false,
+			risk: "risky",
+			category: "duplicates",
+			rebuildable: false,
+			note: "仅按文件名+大小，未做内容哈希"
+		});
+	}
+	return out.slice(0, 40);
+}
+async function scanLaunchOrphans() {
+	if (!await exists(P.launchAgents)) return [];
+	const out = [];
+	for (const name of await readdir(P.launchAgents)) {
+		if (!name.endsWith(".plist")) continue;
+		const path = join(P.launchAgents, name);
+		try {
+			const xml = await readFile(path, "utf8");
+			const target = (xml.match(/<key>ProgramArguments<\/key>[\s\S]*?<string>([^<]+)<\/string>/) || xml.match(/<key>Program<\/key>\s*<string>([^<]+)<\/string>/))?.[1];
+			if (!target) continue;
+			if (await exists(target)) continue;
+			const s = await stat(path);
+			out.push({
+				path,
+				size: s.size,
+				name: `Orphan LaunchAgent · ${name}`,
+				isDirectory: false,
+				risk: "moderate",
+				category: "launch-orphans",
+				rebuildable: false,
+				note: `指向不存在的程序: ${target}`
+			});
+		} catch {}
+	}
+	return out;
+}
+function summarize(items) {
+	const byCat = /* @__PURE__ */ new Map();
+	for (const item of items) {
+		const cur = byCat.get(item.category) ?? {
+			count: 0,
+			size: 0
+		};
+		cur.count += 1;
+		cur.size += item.size;
+		byCat.set(item.category, cur);
+	}
+	return [...byCat.entries()].map(([id, v]) => ({
+		id,
+		name: categoryName(id),
+		group: groupName(CATEGORIES[id].group),
+		risk: CATEGORIES[id].risk,
+		...v
+	})).sort((a, b) => b.size - a.size);
+}
+// src/lib/size.ts
+function formatSize(bytes) {
+	if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
+	const units = [
+		"B",
+		"KB",
+		"MB",
+		"GB",
+		"TB"
+	];
+	let n = bytes;
+	let i = 0;
+	while (n >= 1024 && i < units.length - 1) {
+		n /= 1024;
+		i++;
+	}
+	return `${n < 10 && i > 0 ? n.toFixed(1) : Math.round(n)} ${units[i]}`;
+}
+// src/commands/shared.ts
+function shortPath(p) {
+	return p.startsWith(HOME) ? p.replace(HOME, "~") : p;
+}
+function printScanTable(items, verbose = false) {
+	const rows = summarize(items);
+	console.log();
+	console.log(chalk.bold(t("scan.results")));
+	console.log(chalk.dim("─".repeat(64)));
+	let total = 0;
+	for (const row of rows) {
+		total += row.size;
+		const icon = row.risk === "safe" ? chalk.green("●") : row.risk === "moderate" ? chalk.yellow("●") : chalk.red("●");
+		console.log(`  ${icon} ${row.name.padEnd(16)} ${formatSize(row.size).padStart(10)}  ${chalk.dim(t("scan.itemsGroup", {
+			count: row.count,
+			group: row.group
+		}))}`);
+	}
+	console.log(chalk.dim("─".repeat(64)));
+	console.log(`  ${chalk.bold(formatSize(total).padStart(10))}  ${t("scan.estimate")}`);
+	if (verbose) {
+		console.log(chalk.cyan(`\n${t("scan.largest")}`));
+		for (const item of items.slice(0, 15)) {
+			console.log(`  ${formatSize(item.size).padStart(10)}  ${item.name}`);
+			console.log(chalk.dim(`             ${shortPath(item.path)}`));
+		}
+	}
+	console.log();
+}
+// src/commands/scan.ts
+async function runScan(opts) {
+	const categories = opts.category ? [opts.category] : defaultCategories(!!opts.risky);
+	for (const id of categories) if (!(id in CATEGORIES)) {
+		console.error(chalk.red(`Unknown category: ${id}`));
+		process.exitCode = 1;
+		return;
+	}
+	const platform = getPlatformInfo();
+	const interactive = !opts.json && !!process.stdout.isTTY;
+	const spinner = interactive ? ora({
+		text: t("scan.scanning"),
+		discardStdin: false
+	}).start() : null;
+	if (!opts.json && !interactive) console.error(chalk.dim(t("scan.scanning")));
+	let items;
+	try {
+		items = await scanAll({
+			categories,
+			includeRisky: opts.risky,
+			onProgress: (label) => {
+				if (spinner) spinner.text = t("scan.scanningCat", { name: label });
+			}
+		});
+	} finally {
+		spinner?.stop();
+	}
+	if (opts.json) {
+		console.log(JSON.stringify({
+			platform: {
+				arch: platform.arch,
+				chip: platform.chip,
+				version: platform.version
+			},
+			totalBytes: items.reduce((s, i) => s + i.size, 0),
+			totalItems: items.length,
+			categories: summarize(items),
+			items: items.map((i) => ({
+				...i,
+				modifiedAt: i.modifiedAt?.toISOString()
+			}))
+		}, null, 2));
+		return;
+	}
+	console.log(chalk.dim(t("scan.platform", {
+		chip: platform.chipName,
+		arch: platform.arch,
+		version: platform.version
+	})));
+	printScanTable(items, opts.verbose);
+	if (!opts.risky) console.log(chalk.dim(t("scan.tipRisky")));
+	console.log(chalk.dim(t("scan.apfsNote", { size: formatSize(items.reduce((s, i) => s + i.size, 0)) }) + "\n"));
+}
+function listCategories() {
+	console.log();
+	console.log(chalk.bold(t("categories.title")));
+	console.log(chalk.dim("─".repeat(64)));
+	const groups = /* @__PURE__ */ new Map();
+	for (const c of Object.values(CATEGORIES)) {
+		const g = groupName(c.group);
+		const arr = groups.get(g) ?? [];
+		arr.push(c.id);
+		groups.set(g, arr);
+	}
+	for (const [group, ids] of groups) {
+		console.log(chalk.cyan(`\n${group}`));
+		for (const id of ids) {
+			const c = CATEGORIES[id];
+			const icon = c.risk === "safe" ? chalk.green("●") : c.risk === "moderate" ? chalk.yellow("●") : chalk.red("●");
+			console.log(`  ${icon} ${id.padEnd(18)} ${chalk.dim(categoryDesc(id))}`);
+		}
+	}
+	console.log(chalk.dim(`\n${t("categories.legend")}\n`));
+}
+// src/lib/history.ts
+const DIR = join(HOME, ".macctl");
+const FILE = join(DIR, "history.jsonl");
+async function appendHistory(entry) {
+	await mkdir(DIR, { recursive: true });
+	await appendFile(FILE, JSON.stringify(entry) + "\n", "utf8");
+}
+async function readHistory(limit = 50) {
+	if (!await exists(FILE)) return [];
+	return (await readFile(FILE, "utf8")).split("\n").filter(Boolean).map((line) => {
+		try {
+			return JSON.parse(line);
+		} catch {
+			return null;
+		}
+	}).filter((x) => !!x).slice(-limit).reverse();
+}
+async function clearHistory() {
+	await mkdir(DIR, { recursive: true });
+	await writeFile(FILE, "", "utf8");
+}
+function historyPath() {
+	return FILE;
+}
+// src/commands/clean.ts
+async function runClean(opts) {
+	const dryRun = !!opts.dryRun;
+	const scanIds = opts.categories?.length ? opts.categories : opts.category ? [opts.category] : defaultCategories(!!opts.risky);
+	const interactive = !opts.json && !!process.stdout.isTTY;
+	const spinner = interactive ? ora({
+		text: t("scan.scanning"),
+		discardStdin: false
+	}).start() : null;
+	if (!opts.json && !interactive) console.error(chalk.dim(t("scan.scanning")));
+	let items;
+	try {
+		items = await scanAll({
+			categories: scanIds,
+			includeRisky: opts.risky,
+			onProgress: (label) => {
+				if (spinner) spinner.text = t("scan.scanningCat", { name: label });
+			}
+		});
+	} finally {
+		spinner?.stop();
+	}
+	const actionable = items.filter((i) => {
+		if (i.risk === "risky" && !opts.risky && !opts.category && !opts.categories?.length) return false;
+		if (i.path === "(docker system)") return false;
+		return true;
+	});
+	if (opts.json) {
+		console.log(JSON.stringify({
+			dryRun,
+			totalBytes: actionable.reduce((s, i) => s + i.size, 0),
+			items: actionable,
+			categories: summarize(actionable)
+		}, null, 2));
+		return;
+	}
+	const platform = getPlatformInfo();
+	console.log(chalk.dim(t("scan.platform", {
+		chip: platform.chipName,
+		arch: platform.arch,
+		version: platform.version
+	})));
+	printScanTable(actionable, true);
+	if (actionable.length === 0) {
+		console.log(chalk.green(t("clean.nothing")));
+		return;
+	}
+	const byCat = /* @__PURE__ */ new Map();
+	for (const item of actionable) {
+		const arr = byCat.get(item.category) ?? [];
+		arr.push(item);
+		byCat.set(item.category, arr);
+	}
+	let selectedIds;
+	if (opts.all || !!opts.category || !!opts.categories?.length) selectedIds = [...byCat.keys()];
+	else if (!interactive) {
+		console.log(chalk.yellow(t("clean.noneSelected")));
+		console.log(chalk.dim("Use -a -y for non-interactive clean.\n"));
+		return;
+	} else {
+		console.log(chalk.bold(t("clean.selectTitle")));
+		const rows = [...byCat.entries()].map(([id, catItems]) => {
+			const size = catItems.reduce((s, i) => s + i.size, 0);
+			const risk = catItems[0]?.risk ?? "moderate";
+			return {
+				name: `${risk === "safe" ? chalk.green("●") : risk === "moderate" ? chalk.yellow("●") : chalk.red("●")} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t("clean.itemMeta", { count: catItems.length }))}`,
+				value: id,
+				checked: risk !== "risky"
+			};
+		});
+		selectedIds = await checkbox({
+			message: t("clean.selectMessage"),
+			choices: rows,
+			pageSize: Math.min(16, rows.length + 2)
+		});
+	}
+	if (selectedIds.length === 0) {
+		console.log(chalk.yellow(t("clean.noneSelected")));
+		return;
+	}
+	const selected = actionable.filter((i) => selectedIds.includes(i.category));
+	const totalBytes = selected.reduce((s, i) => s + i.size, 0);
+	if (dryRun) {
+		console.log(chalk.yellow(t("clean.dryRun")));
+		await appendHistory({
+			at: (/* @__PURE__ */ new Date()).toISOString(),
+			action: "clean",
+			dryRun: true,
+			categories: selectedIds,
+			freedBytes: totalBytes,
+			items: selected.length,
+			arch: platform.arch,
+			chip: platform.chip
+		});
+		return;
+	}
+	if (!opts.yes) {
+		if (!interactive) {
+			console.log(chalk.yellow(t("clean.cancelled")));
+			return;
+		}
+		if (!await confirm({
+			message: t("clean.confirm", {
+				count: selected.length,
+				size: formatSize(totalBytes)
+			}),
+			default: true
+		})) {
+			console.log(chalk.yellow(t("clean.cancelled")));
+			return;
+		}
+	}
+	const delSpinner = interactive ? ora({
+		text: t("clean.deleting"),
+		discardStdin: false
+	}).start() : null;
+	let freed = 0;
+	let okCount = 0;
+	const errors = [];
+	for (const item of selected) {
+		if (delSpinner) delSpinner.text = t("clean.deletingPath", { path: shortPath(item.path) });
+		const err = await removePath(item.path, { emptyOnly: item.emptyOnly });
+		if (err) errors.push(`${shortPath(item.path)}: ${err}`);
+		else {
+			freed += item.size;
+			okCount += 1;
+		}
+	}
+	delSpinner?.stop();
+	console.log(chalk.green(`\n${t("clean.done", {
+		count: okCount,
+		size: formatSize(freed)
+	})}`));
+	if (errors.length) {
+		console.log(chalk.red(t("clean.failed", { count: errors.length })));
+		for (const e of errors.slice(0, 10)) console.log(chalk.dim(`  ${e}`));
+	}
+	console.log();
+	await appendHistory({
+		at: (/* @__PURE__ */ new Date()).toISOString(),
+		action: "clean",
+		dryRun: false,
+		categories: selectedIds,
+		freedBytes: freed,
+		items: okCount,
+		arch: platform.arch,
+		chip: platform.chip
+	});
+}
+// src/commands/analyze.ts
+function run$1(cmd, args) {
+	return new Promise((resolve, reject) => {
+		const p = spawn(cmd, args, {
+			timeout: 2e4,
+			stdio: [
+				"ignore",
+				"pipe",
+				"pipe"
+			]
+		});
+		let out = "";
+		let err = "";
+		p.stdout.on("data", (d) => {
+			out += d;
+		});
+		p.stderr.on("data", (d) => {
+			err += d;
+		});
+		p.on("close", (code) => code === 0 ? resolve(out.trim()) : reject(new Error(err || `exit ${code}`)));
+		p.on("error", reject);
+	});
+}
+const HOTSPOTS = [
+	{
+		name: "User Caches",
+		path: P.caches
+	},
+	{
+		name: "User Logs",
+		path: P.logs
+	},
+	{
+		name: "Trash",
+		path: P.trash
+	},
+	{
+		name: "Downloads",
+		path: P.downloads
+	},
+	{
+		name: "Application Support",
+		path: P.appSupport
+	},
+	{
+		name: "Xcode DerivedData",
+		path: P.xcodeDerived
+	},
+	{
+		name: "Xcode Archives",
+		path: P.xcodeArchives
+	},
+	{
+		name: "CoreSimulator",
+		path: join(HOME, "Library", "Developer", "CoreSimulator")
+	},
+	{
+		name: "iOS Backups",
+		path: P.iosBackups
+	},
+	{
+		name: "npm cache",
+		path: P.npm
+	},
+	{
+		name: "pnpm store",
+		path: P.pnpm
+	},
+	{
+		name: "Homebrew cache",
+		path: join(P.caches, "Homebrew")
+	},
+	{
+		name: "JetBrains caches",
+		path: P.jetbrainsCaches
+	}
+];
+async function runAnalyze(opts = {}) {
+	const platform = getPlatformInfo();
+	let df = "";
+	try {
+		df = await run$1("/bin/df", ["-h", "/"]);
+	} catch (e) {
+		df = String(e);
+	}
+	const rows = [];
+	for (const spot of HOTSPOTS) {
+		if (!await exists(spot.path)) continue;
+		const size = await getSize(spot.path);
+		if (size > 0) rows.push({
+			...spot,
+			size
+		});
+	}
+	rows.sort((a, b) => b.size - a.size);
+	const payload = {
+		platform: {
+			chip: platform.chip,
+			chipName: platform.chipName,
+			arch: platform.arch,
+			version: platform.version,
+			build: platform.build,
+			memoryTotalGb: platform.memoryTotalGb,
+			memoryFreeGb: platform.memoryFreeGb,
+			homebrewPrefixes: homebrewPrefixes(),
+			notes: archNotes(platform)
+		},
+		volume: df,
+		hotspots: rows.map((r) => ({
+			...r,
+			sizeHuman: formatSize(r.size)
+		})),
+		totalHotspotBytes: rows.reduce((s, r) => s + r.size, 0)
+	};
+	if (opts.json) {
+		console.log(JSON.stringify(payload, null, 2));
+		return;
+	}
+	console.log();
+	console.log(chalk.bold("macctl analyze"));
+	console.log(chalk.dim("─".repeat(64)));
+	console.log(chalk.cyan("平台"));
+	console.log(`  芯片: ${platform.chipName}`);
+	console.log(`  架构: ${platform.arch} (${platform.chip})`);
+	console.log(`  系统: macOS ${platform.version} (${platform.build})`);
+	console.log(`  内存: ${platform.memoryFreeGb} / ${platform.memoryTotalGb} GB 可用`);
+	console.log(`  Homebrew: ${homebrewPrefixes().join(", ") || "未检测到"}`);
+	for (const n of archNotes(platform)) console.log(chalk.dim(`  · ${n}`));
+	console.log(chalk.cyan("\n磁盘"));
+	console.log(df);
+	console.log(chalk.cyan("\n热点目录"));
+	for (const r of rows.slice(0, 15)) {
+		console.log(`  ${formatSize(r.size).padStart(10)}  ${r.name}`);
+		console.log(chalk.dim(`             ${r.path.replace(HOME, "~")}`));
+	}
+	console.log(chalk.dim("─".repeat(64)));
+	console.log(`  ${chalk.bold(formatSize(payload.totalHotspotBytes).padStart(10))}  已跟踪热点合计`);
+	console.log(chalk.dim("\n说明: 以上为逻辑大小估算；APFS 克隆/稀疏文件会导致“可释放”小于显示值。\n"));
+}
+// src/commands/system.ts
+function run(cmd, args, sudo = false) {
+	return new Promise((resolve) => {
+		const bin = sudo ? "/usr/bin/sudo" : cmd;
+		const argv = sudo ? [cmd, ...args] : args;
+		const p = spawn(bin, argv, {
+			timeout: 6e4,
+			stdio: [
+				"ignore",
+				"pipe",
+				"pipe"
+			]
+		});
+		let out = "";
+		p.stdout.on("data", (d) => {
+			out += d;
+		});
+		p.stderr.on("data", (d) => {
+			out += d;
+		});
+		p.on("close", (code) => resolve({
+			ok: code === 0,
+			out: out.trim()
+		}));
+		p.on("error", (e) => resolve({
+			ok: false,
+			out: e.message
+		}));
+	});
+}
+async function runSystem(opts) {
+	const tasks = [];
+	if (opts.dns) tasks.push({
+		name: "Flush DNS",
+		run: async () => {
+			const a = await run("/usr/bin/dscacheutil", ["-flushcache"], true);
+			const b = await run("/usr/bin/killall", ["-HUP", "mDNSResponder"], true);
+			return {
+				ok: a.ok || b.ok,
+				out: [a.out, b.out].filter(Boolean).join("\n") || "DNS cache flush requested"
+			};
+		}
+	});
+	if (opts.purgeable) tasks.push({
+		name: "Free purgeable space",
+		run: async () => run("/usr/bin/tmutil", [
+			"thinlocalsnapshots",
+			"/",
+			"10000000000",
+			"4"
+		], true)
+	});
+	if (opts.memory) tasks.push({
+		name: "Purge inactive memory",
+		run: async () => run("/usr/sbin/purge", [], true)
+	});
+	if (opts.quicklook) tasks.push({
+		name: "Reset Quick Look",
+		run: async () => run("/usr/bin/qlmanage", ["-r", "cache"])
+	});
+	if (opts.spotlight) tasks.push({
+		name: "Rebuild Spotlight index",
+		run: async () => {
+			await run("/usr/bin/mdutil", ["-E", "/"], true);
+			return {
+				ok: true,
+				out: "Spotlight reindex requested for /"
+			};
+		}
+	});
+	if (opts.loginCache) tasks.push({
+		name: "Clear login items cache",
+		run: async () => {
+			const home = process.env.HOME || "";
+			const targets = [`${home}/Library/Preferences/com.apple.loginitems.plist`];
+			const { rm } = await import("fs/promises");
+			const { readdir } = await import("fs/promises");
+			const { join } = await import("path");
+			let n = 0;
+			for (const p of targets) try {
+				await rm(p, { force: true });
+				n += 1;
+			} catch {}
+			try {
+				const byHost = join(home, "Library", "Preferences", "ByHost");
+				for (const name of await readdir(byHost)) {
+					if (!name.startsWith("com.apple.loginitems.")) continue;
+					try {
+						await rm(join(byHost, name), { force: true });
+						n += 1;
+					} catch {}
+				}
+			} catch {}
+			return {
+				ok: true,
+				out: `removed ${n} login-items cache file(s)`
+			};
+		}
+	});
+	if (!tasks.length) {
+		console.log(chalk.yellow("\nNo tasks. Use: --dns --purgeable --memory --quicklook --spotlight --login-cache\n"));
+		return;
+	}
+	console.log();
+	console.log(chalk.bold("系统维护"));
+	console.log(chalk.dim("─".repeat(48)));
+	for (const t of tasks) {
+		if (opts.dryRun) {
+			console.log(chalk.yellow(`○ ${t.name} (dry-run)`));
+			continue;
+		}
+		const r = await t.run();
+		console.log(r.ok ? chalk.green(`✓ ${t.name}`) : chalk.red(`✗ ${t.name}`));
+		if (r.out) console.log(chalk.dim(`  ${r.out.split("\n")[0]}`));
+	}
+	console.log();
+	await appendHistory({
+		at: (/* @__PURE__ */ new Date()).toISOString(),
+		action: "system",
+		dryRun: !!opts.dryRun,
+		note: tasks.map((t) => t.name).join(", "),
+		arch: getPlatformInfo().arch,
+		chip: getPlatformInfo().chip
+	});
+}
+// src/commands/monitor.ts
+function topBy(sortKey, n = 10) {
+	try {
+		return execFileSync("/bin/ps", [`${sortKey === "%mem" ? "-m" : "-r"}cwwwxo`, "pid,%cpu,rss,comm"], { encoding: "utf8" }).trim().split("\n").slice(0, n + 1).join("\n");
+	} catch {
+		return "";
+	}
+}
+function runMonitor(opts = {}) {
+	const p = getPlatformInfo();
+	let load = "";
+	try {
+		load = execFileSync("/usr/bin/uptime", { encoding: "utf8" }).trim();
+	} catch {}
+	const topCpu = topBy("%cpu");
+	const topMem = topBy("%mem");
+	let df = "";
+	try {
+		df = execFileSync("/bin/df", ["-h", "/"], { encoding: "utf8" }).trim();
+	} catch {}
+	const payload = {
+		platform: p,
+		load,
+		disk: df,
+		topCpu,
+		topMem,
+		memory: {
+			total: formatSize(p.memoryTotalGb * 1024 ** 3),
+			freeApprox: formatSize(p.memoryFreeGb * 1024 ** 3)
+		}
+	};
+	if (opts.json) {
+		console.log(JSON.stringify(payload, null, 2));
+		return;
+	}
+	const zh = detectLocale() === "zh";
+	console.log();
+	console.log(chalk.bold("macctl status"));
+	console.log(chalk.dim("─".repeat(48)));
+	console.log(`${p.chipName} · ${p.arch} · macOS ${p.version}`);
+	console.log(zh ? `内存约 ${p.memoryFreeGb}GB 可用 / ${p.memoryTotalGb}GB` : `Memory ~${p.memoryFreeGb}GB free / ${p.memoryTotalGb}GB`);
+	if (load) console.log(load);
+	console.log(chalk.cyan(zh ? "\n磁盘" : "\nDisk"));
+	console.log(df);
+	console.log(chalk.cyan(zh ? "\nCPU 占用较高" : "\nTop CPU"));
+	console.log(topCpu || chalk.dim("n/a"));
+	console.log(chalk.cyan(zh ? "\n内存占用较高" : "\nTop memory"));
+	console.log(topMem || chalk.dim("n/a"));
+	console.log();
+}
+// src/commands/uninstall.ts
+async function readBundleId(appPath) {
+	try {
+		return (await readFile(join(appPath, "Contents", "Info.plist"), "utf8")).match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/)?.[1];
+	} catch {
+		return;
+	}
+}
+async function findRelated(bundleId, appName) {
+	const related = [];
+	if (!bundleId) return related;
+	const candidates = [
+		{
+			path: join(P.preferences, `${bundleId}.plist`),
+			kind: "Preferences"
+		},
+		{
+			path: join(P.caches, bundleId),
+			kind: "Caches"
+		},
+		{
+			path: join(P.logs, bundleId),
+			kind: "Logs"
+		},
+		{
+			path: join(P.appSupport, bundleId),
+			kind: "Application Support"
+		},
+		{
+			path: join(P.containers, bundleId),
+			kind: "Containers"
+		},
+		{
+			path: join(P.savedState, `${bundleId}.savedState`),
+			kind: "Saved State"
+		},
+		{
+			path: join(P.launchAgents, `${bundleId}.plist`),
+			kind: "LaunchAgent"
+		}
+	];
+	const short = appName.replace(/\.app$/i, "");
+	candidates.push({
+		path: join(P.appSupport, short),
+		kind: "Application Support"
+	}, {
+		path: join(P.caches, short),
+		kind: "Caches"
+	});
+	for (const c of candidates) {
+		if (!await exists(c.path)) continue;
+		const size = await getSize(c.path);
+		if (size <= 0 && !await exists(c.path)) continue;
+		related.push({
+			path: c.path,
+			size,
+			kind: c.kind
+		});
+	}
+	return related;
+}
+async function runUninstall(opts = {}) {
+	const dryRun = opts.dryRun ?? !opts.yes;
+	const apps = [];
+	for (const root of [P.applications, P.userApplications]) {
+		if (!await exists(root)) continue;
+		for (const name of await readdir(root)) {
+			if (!name.endsWith(".app")) continue;
+			const appPath = join(root, name);
+			try {
+				if (!(await stat(appPath)).isDirectory()) continue;
+			} catch {
+				continue;
+			}
+			const bundleId = await readBundleId(appPath);
+			const related = await findRelated(bundleId, name);
+			apps.push({
+				appPath,
+				name,
+				bundleId,
+				related
+			});
+		}
+	}
+	if (opts.leftoversOnly) {
+		const { scanCategory } = await Promise.resolve().then(() => scanners_exports);
+		const items = await scanCategory("leftovers");
+		console.log(chalk.bold("\n疑似卸载残留"));
+		console.log(chalk.dim("─".repeat(64)));
+		for (const i of items.slice(0, 30)) {
+			console.log(`  ${formatSize(i.size).padStart(10)}  ${i.name}`);
+			console.log(chalk.dim(`             ${shortPath(i.path)}`));
+		}
+		console.log(chalk.dim(`\n共 ${items.length} 项。删除请用: macctl clean -c leftovers --risky --dry-run\n`));
+		return;
+	}
+	if (!apps.length) {
+		console.log(chalk.yellow("未找到可列出的应用。\n"));
+		return;
+	}
+	const selected = await checkbox({
+		message: "选择要卸载的应用（空格选择，回车确认）",
+		choices: apps.sort((a, b) => a.name.localeCompare(b.name)).map((a) => ({
+			name: `${a.name}  ${chalk.dim(a.bundleId ?? "")}  关联 ${a.related.length} 项 / ${formatSize(a.related.reduce((s, r) => s + r.size, 0))}`,
+			value: a.appPath
+		})),
+		pageSize: 15
+	});
+	if (!selected.length) {
+		console.log(chalk.yellow("未选择应用。\n"));
+		return;
+	}
+	const targets = apps.filter((a) => selected.includes(a.appPath));
+	for (const app of targets) {
+		console.log(chalk.cyan(`\n${app.name}`));
+		console.log(`  App: ${shortPath(app.appPath)}`);
+		for (const r of app.related) console.log(`  ${r.kind.padEnd(20)} ${formatSize(r.size).padStart(8)}  ${shortPath(r.path)}`);
+	}
+	if (dryRun) {
+		console.log(chalk.yellow("\nDry-run：未删除。加 --yes 执行。\n"));
+		return;
+	}
+	if (!opts.yes) {
+		if (!await confirm({
+			message: `确认卸载 ${targets.length} 个应用及其关联文件？`,
+			default: false
+		})) return;
+	}
+	let freed = 0;
+	for (const app of targets) for (const path of [app.appPath, ...app.related.map((r) => r.path)]) {
+		const size = await getSize(path);
+		const err = await removePath(path);
+		if (!err) freed += size;
+		else console.log(chalk.red(`  ✗ ${shortPath(path)}: ${err}`));
+	}
+	console.log(chalk.green(`\n卸载完成，估算释放 ${formatSize(freed)}\n`));
+	await appendHistory({
+		at: (/* @__PURE__ */ new Date()).toISOString(),
+		action: "uninstall",
+		dryRun: false,
+		freedBytes: freed,
+		items: targets.length,
+		note: targets.map((t) => t.name).join(", "),
+		arch: getPlatformInfo().arch,
+		chip: getPlatformInfo().chip
+	});
+}
+// src/commands/history.ts
+async function runHistory(opts = {}) {
+	if (opts.clear) {
+		await clearHistory();
+		console.log(chalk.green("历史已清空。\n"));
+		return;
+	}
+	const rows = await readHistory(40);
+	if (opts.json) {
+		console.log(JSON.stringify({
+			path: historyPath(),
+			entries: rows
+		}, null, 2));
+		return;
+	}
+	console.log();
+	console.log(chalk.bold("操作历史"));
+	console.log(chalk.dim(historyPath()));
+	console.log(chalk.dim("─".repeat(64)));
+	if (!rows.length) {
+		console.log(chalk.dim("暂无记录。\n"));
+		return;
+	}
+	for (const r of rows) {
+		const freed = r.freedBytes != null ? formatSize(r.freedBytes) : "-";
+		console.log(`  ${r.at}  ${r.action.padEnd(10)}  dryRun=${r.dryRun}  freed=${freed}  ${r.note ?? ""}`);
+	}
+	console.log();
+}
+// src/commands/agent.ts
+/**
+* Agent-facing plan: scan only, never delete.
+*/
+async function runAgentPlan(opts = {}) {
+	const platform = getPlatformInfo();
+	const items = await scanAll({
+		includeRisky: !!opts.risky,
+		categories: defaultCategories(!!opts.risky)
+	});
+	const plan = {
+		tool: "macctl",
+		mode: "plan",
+		policy: {
+			defaultAction: "scan-select-confirm",
+			requireApprovalFor: [
+				"risky",
+				"leftovers",
+				"ios-backups",
+				"docker",
+				"uninstall"
+			],
+			neverAutoDelete: [
+				"Docker volumes",
+				"Ollama models",
+				"iOS backups",
+				"Mail attachments"
+			]
+		},
+		platform: {
+			arch: platform.arch,
+			chip: platform.chip,
+			chipName: platform.chipName,
+			version: platform.version,
+			supported: platform.supported
+		},
+		summary: summarize(items),
+		totalBytes: items.reduce((s, i) => s + i.size, 0),
+		totalItems: items.length,
+		suggestedCommands: [
+			"macctl scan --json",
+			"macctl clean -a -y",
+			opts.risky ? "macctl clean -r -a -y" : "macctl scan -r --json"
+		]
+	};
+	console.log(JSON.stringify(plan, null, 2));
+	console.error(chalk.dim(t("agent.stderr")));
+}
+// src/index.ts
+const program = new Command();
+program.name("macctl").description(t("cli.description")).version("0.1.0");
+program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
+	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
+		await runScan({
+			category: opts.category,
+			risky: opts.risky,
+			verbose: opts.verbose,
+			json: true
+		});
+		return;
+	}
+	await runClean(opts);
+});
+program.command("scan").description(t("cmd.scan")).option("-c, --category <id>", t("opt.category")).option("-r, --risky", t("opt.risky")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
+	await runScan(opts);
+});
+program.command("analyze").alias("disk").description(t("cmd.analyze")).option("--json", t("opt.json")).action(async (opts) => {
+	await runAnalyze(opts);
+});
+program.command("status").alias("monitor").description(t("cmd.status")).option("--json", t("opt.json")).action((opts) => {
+	runMonitor(opts);
+});
+program.command("uninstall").description(t("cmd.uninstall")).option("--leftovers-only", "leftovers only").option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).action(async (opts) => {
+	await runUninstall(opts);
+});
+program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
+	await runSystem(opts);
+});
+program.command("history").description(t("cmd.history")).option("--clear", "clear").option("--json", t("opt.json")).action(async (opts) => {
+	await runHistory(opts);
+});
+program.command("categories").description(t("cmd.categories")).action(() => {
+	listCategories();
+});
+program.command("agent").description(t("cmd.agent")).option("-r, --risky", t("opt.risky")).action(async (opts) => {
+	await runAgentPlan(opts);
+});
+program.command("doctor").description(t("cmd.doctor")).action(() => {
+	const p = getPlatformInfo();
+	console.log();
+	console.log(chalk.bold(t("doctor.title")));
+	console.log(chalk.dim("─".repeat(48)));
+	console.log(`OS:       darwin ${p.version} (${p.build})`);
+	console.log(`Arch:     ${p.arch}`);
+	console.log(`Chip:     ${p.chipName} (${p.chip})`);
+	console.log(`Node:     ${p.node}`);
+	console.log(`${t("doctor.supported")}${p.supported ? chalk.green(" yes") : chalk.red(" no")}`);
+	console.log();
+	if (!p.supported) process.exitCode = 1;
+});
+program.parseAsync(process.argv).catch((err) => {
+	console.error(chalk.red(err instanceof Error ? err.message : String(err)));
+	process.exit(1);
+});
+export {};

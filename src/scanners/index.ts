@@ -166,7 +166,7 @@ async function scanTemp(): Promise<CleanableItem[]> {
   return items;
 }
 
-/** App Support/*/Cache — from autocleanmac, shallow only. */
+/** App Support child Cache dirs from autocleanmac; shallow only. */
 async function scanAppSupportCaches(): Promise<CleanableItem[]> {
   if (!(await exists(P.appSupport))) return [];
   const out: CleanableItem[] = [];
