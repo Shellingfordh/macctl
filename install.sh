@@ -156,8 +156,31 @@ if [[ "$path_ok" -eq 0 ]]; then
   fi
 fi
 
-# --- Menu bar: prefer GitHub Release zip → ~/Applications (auto-update target) ---
-MENU_DEST="${MACCTL_MENU_DEST:-$HOME/Applications/MacctlMenu.app}"
+# --- Menu bar: GitHub Release zip → /Applications (system Apps, not ~/Applications) ---
+MENU_DEST="${MACCTL_MENU_DEST:-/Applications/MacctlMenu.app}"
+install_app_to_applications() {
+  local src="$1"
+  local dest="$2"
+  rm -rf "$HOME/Applications/MacctlMenu.app" 2>/dev/null || true
+  if [[ -w "$(dirname "$dest")" ]] || [[ -w /Applications ]]; then
+    rm -rf "$dest"
+    if command -v ditto >/dev/null 2>&1; then
+      ditto "$src" "$dest"
+    else
+      cp -R "$src" "$dest"
+    fi
+    return 0
+  fi
+  # Need admin to write /Applications
+  echo "→ Installing menu bar to /Applications (admin password may be required)…"
+  local qsrc qdest
+  qsrc="$(printf '%q' "$src")"
+  qdest="$(printf '%q' "$dest")"
+  if osascript -e "do shell script \"rm -rf ${qdest} && ditto ${qsrc} ${qdest}\" with administrator privileges" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
 install_menubar_release() {
   need_cmd unzip
   local api json url
@@ -184,13 +207,9 @@ for a in j.get("assets") or []:
   if [[ -z "$app" || ! -d "$app" ]]; then
     return 1
   fi
-  mkdir -p "$(dirname "$MENU_DEST")"
-  rm -rf "$MENU_DEST"
-  # ditto preserves code attributes better than cp -R
-  if command -v ditto >/dev/null 2>&1; then
-    ditto "$app" "$MENU_DEST"
-  else
-    cp -R "$app" "$MENU_DEST"
+  if ! install_app_to_applications "$app" "$MENU_DEST"; then
+    red "Could not install to /Applications — drag MacctlMenu.app there manually."
+    return 1
   fi
   green "✓ Menu bar → $MENU_DEST"
   return 0
@@ -200,10 +219,11 @@ if ! install_menubar_release; then
   if command -v swiftc >/dev/null 2>&1 && [[ -f "$APP_DIR/menubar/build.sh" ]]; then
     echo "→ Building menu bar app locally…"
     if bash "$APP_DIR/menubar/build.sh" "$APP_DIR/menubar/dist/MacctlMenu.app"; then
-      mkdir -p "$(dirname "$MENU_DEST")"
-      rm -rf "$MENU_DEST"
-      ditto "$APP_DIR/menubar/dist/MacctlMenu.app" "$MENU_DEST"
-      dim "Menu bar built → $MENU_DEST"
+      if install_app_to_applications "$APP_DIR/menubar/dist/MacctlMenu.app" "$MENU_DEST"; then
+        dim "Menu bar built → $MENU_DEST"
+      else
+        dim "Menu bar built but not copied to /Applications (permission)"
+      fi
     else
       dim "Menu bar build skipped (swiftc failed)"
     fi

@@ -142,14 +142,15 @@ enum AutoUpdater {
     return nil
   }
 
-  /// Prefer replacing the running bundle if it lives under Applications; else ~/Applications.
+  /// Prefer replacing the running bundle if under /Applications; else system /Applications.
   private static func installDestination() -> URL {
     let running = Bundle.main.bundleURL
     let path = running.path
-    if path.contains("/Applications/") {
+    // System Applications only (not ~/Applications)
+    if path.hasPrefix("/Applications/") {
       return running
     }
-    return URL(fileURLWithPath: NSHomeDirectory() + "/Applications/MacctlMenu.app")
+    return URL(fileURLWithPath: "/Applications/MacctlMenu.app")
   }
 
   private static func relaunch(from app: URL) {

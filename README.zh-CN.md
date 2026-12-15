@@ -23,7 +23,7 @@ macctl clean -a -y
 
 1. 打开 https://github.com/Shellingfordh/macctl/releases  
 2. 下载 `MacctlMenu-macos-universal.zip`（Intel + Apple Silicon 通用）  
-3. 解压到 `~/Applications`，双击打开  
+3. 解压到 `/Applications`（系统「应用程序」），双击打开  
 
 Release 包保持轻量（只带清理引擎，**不**塞双架构 Node）。首次清理/扫描：有系统 Node 就用，否则只下载**当前芯片**的便携 Node 到 Application Support。**不必**再装终端 CLI。清理在 App 内完成，不弹 Terminal 授权。可选登录启动；可自更新。
 
@@ -97,7 +97,7 @@ macctl
 ├── categories    分类列表
 ├── agent         Agent 只读计划 JSON
 ├── menubar|gui   若已有 App 则打开
-├── update        更新 CLI（并可刷新 ~/Applications 菜单栏）
+├── update        更新 CLI（并可刷新 /Applications 菜单栏）
 └── doctor        架构检查
 ```
 

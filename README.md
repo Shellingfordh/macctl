@@ -23,7 +23,7 @@ macctl clean -a -y
 
 1. Open https://github.com/Shellingfordh/macctl/releases  
 2. Download `MacctlMenu-macos-universal.zip` (universal: Intel + Apple Silicon)  
-3. Unzip to `~/Applications` and open  
+3. Unzip to `/Applications` and open  
 
 The Release zip stays small (engine only — **not** dual-arch Node). On first clean/scan it uses system Node if present, otherwise downloads a portable Node for **your chip only** into Application Support. **You do not need the Terminal CLI.** Cleaning runs inside the app (no Terminal TCC loops). Optional Start at Login. UI follows system language; the app can self-update from Releases.
 
@@ -97,7 +97,7 @@ macctl
 ├── categories    category list
 ├── agent         read-only agent plan JSON
 ├── menubar|gui   open MacctlMenu.app if present
-├── update        refresh CLI (+ menu bar into ~/Applications)
+├── update        refresh CLI (+ menu bar into /Applications)
 └── doctor        arch / chip check
 ```
 

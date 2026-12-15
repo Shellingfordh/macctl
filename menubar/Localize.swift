@@ -107,8 +107,9 @@ enum L10n {
       "loginNeedsApproval": "Registered — turn on macctl in System Settings → General → Login Items (and Background Items if shown).\nNo password needed.",
       "loginNotFound": "System Login Item API unavailable for this build — using LaunchAgent fallback.",
       "loginFailed": "Could not register Login Item.",
-      "loginLegacy": "Start at Login enabled (LaunchAgent).\nWorks from /Applications or ~/Applications.\nMay appear under Background Items, not always under Login Items.\nNo password needed.",
-      "loginMoveToApps": "Move MacctlMenu.app into /Applications or ~/Applications, then open it from there and try again.",
+      "loginLegacy": "Start at Login enabled (LaunchAgent).",
+      "loginMoveToApps": "Move MacctlMenu.app into /Applications (the system Applications folder), open it from there, then try again.",
+      "loginOpenSettings": "Opening Login Items in System Settings — turn on MacctlMenu there.",
     ],
     "zh": [
       "scan": "扫描",
@@ -197,8 +198,9 @@ enum L10n {
       "loginNeedsApproval": "已登记，请在「系统设置 → 通用 → 登录项」里打开 macctl（如有「允许在后台」也打开）。\n不需要输入密码。",
       "loginNotFound": "系统登录项接口不可用（未公证 App 常见）— 已改用 LaunchAgent。",
       "loginFailed": "无法登记登录项。",
-      "loginLegacy": "已开启登录时启动（LaunchAgent）。\n/Applications 或 ~/Applications 均可。\n可能出现在「允许在后台」，不一定在「登录项」。\n不需要密码。",
-      "loginMoveToApps": "请把 MacctlMenu.app 放到 /Applications 或 ~/Applications，从那里打开后再试。",
+      "loginLegacy": "已开启登录时启动（LaunchAgent）。",
+      "loginMoveToApps": "请把 MacctlMenu.app 放到系统「应用程序」文件夹（/Applications），从那里打开后再试。",
+      "loginOpenSettings": "正在打开系统设置 → 登录项，请在那里打开 MacctlMenu。",
     ],
     "ja": [
       "scan": "スキャン",

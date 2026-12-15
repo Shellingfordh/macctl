@@ -532,7 +532,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
     menu.addItem(.separator())
-    startAtLoginItem = item(L("startAtLogin"), #selector(toggleStartAtLogin), enabled: true, symbol: "power.circle")
+    startAtLoginItem = item(L("startAtLogin"), #selector(openStartAtLoginSettings), enabled: true, symbol: "power.circle")
     applyStartAtLoginCheckmark()
     menu.addItem(startAtLoginItem)
     menu.addItem(.separator())
@@ -749,32 +749,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     alert(L("doctor"), r.ok ? r.stdout : r.stderr)
   }
 
-  // MARK: - Start at Login (SMAppService → System Settings Login Items)
+  // MARK: - Start at Login → System Settings Login Items (user toggles there)
 
-  @objc private func toggleStartAtLogin() {
-    if isStartAtLoginWanted() {
-      disableStartAtLogin()
+  /// Open System Settings → Login Items. Register first so MacctlMenu appears in the list.
+  @objc private func openStartAtLoginSettings() {
+    let appPath = Bundle.main.bundlePath
+    if !appPath.hasPrefix("/Applications/") {
+      alert(L("error"), L("loginMoveToApps") + "\n\n" + appPath)
+      openLoginItemsSettingsPane()
+      return
+    }
+
+    if #available(macOS 13.0, *) {
+      // Ensure the app shows up in Login Items, then open the pane for the user to toggle
+      let status = SMAppService.mainApp.status
+      if status == .notRegistered || status == .notFound {
+        do { try SMAppService.mainApp.register() } catch {}
+      }
+      SMAppService.openSystemSettingsLoginItems()
     } else {
-      enableStartAtLogin()
+      openLoginItemsSettingsPane()
     }
-    rebuildMenu()
+    // Refresh checkmark after a moment (user may toggle in Settings)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+      self?.rebuildMenu()
+    }
   }
 
-  /// Checked when SMAppService is on/pending, or LaunchAgent fallback is installed.
-  private func isStartAtLoginWanted() -> Bool {
-    if #available(macOS 13.0, *) {
-      let s = SMAppService.mainApp.status
-      if s == .enabled || s == .requiresApproval { return true }
+  private func openLoginItemsSettingsPane() {
+    let urls = [
+      "x-apple.systempreferences:com.apple.LoginItems-Settings.extension",
+      "x-apple.systempreferences:com.apple.preferences.users",
+    ]
+    for s in urls {
+      if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
     }
-    return FileManager.default.fileExists(atPath: launchAgentPath)
-  }
-
-  /// True when login launch is actually armed.
-  private func isStartAtLoginEnabled() -> Bool {
-    if #available(macOS 13.0, *) {
-      if SMAppService.mainApp.status == .enabled { return true }
-    }
-    return FileManager.default.fileExists(atPath: launchAgentPath)
   }
 
   private func applyStartAtLoginCheckmark() {
@@ -791,87 +800,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       }
     }
     startAtLoginItem.state = FileManager.default.fileExists(atPath: launchAgentPath) ? .on : .off
-  }
-
-  private func enableStartAtLogin() {
-    let appPath = Bundle.main.bundlePath
-    guard appPath.hasSuffix(".app") else {
-      alert(L("error"), L("appPath"))
-      return
-    }
-    // Warn if not under Applications (either /Applications or ~/Applications)
-    if !appPath.contains("/Applications/") {
-      alert(L("error"), L("loginMoveToApps") + "\n\n" + appPath)
-      return
-    }
-
-    // 1) Try official Login Item API (needs proper signing; often .notFound for ad-hoc builds)
-    if #available(macOS 13.0, *) {
-      do {
-        try SMAppService.mainApp.register()
-      } catch {
-        // fall through — may already be registered or unsupported for this binary
-      }
-      switch SMAppService.mainApp.status {
-      case .enabled:
-        removeLegacyLaunchAgent()
-        alert(L("loginOk"), L("loginEnabled"))
-        return
-      case .requiresApproval:
-        removeLegacyLaunchAgent()
-        SMAppService.openSystemSettingsLoginItems()
-        alert(L("loginOk"), L("loginNeedsApproval"))
-        return
-      case .notFound, .notRegistered:
-        // Ad-hoc / Intel unsigned builds hit this even from Applications — use LaunchAgent
-        break
-      @unknown default:
-        break
-      }
-    }
-
-    // 2) Reliable fallback for universal ad-hoc apps (Intel + Apple Silicon)
-    enableLaunchAgent(appPath: appPath)
-    alert(L("loginOk"), L("loginLegacy"))
-  }
-
-  private func disableStartAtLogin() {
-    if #available(macOS 13.0, *) {
-      do { try SMAppService.mainApp.unregister() } catch {}
-    }
-    removeLegacyLaunchAgent()
-  }
-
-  private func enableLaunchAgent(appPath: String) {
-    writeLaunchAgent(appPath: appPath)
-    let uid = getuid()
-    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(launchAgentLabel)"])
-    // modern load
-    let boot = Self.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", launchAgentPath])
-    if !boot.ok {
-      _ = Self.run("/bin/launchctl", ["load", "-w", launchAgentPath])
-    }
-  }
-
-  private func removeLegacyLaunchAgent() {
-    let uid = getuid()
-    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(launchAgentLabel)"])
-    _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
-    try? FileManager.default.removeItem(atPath: launchAgentPath)
-  }
-
-  private func writeLaunchAgent(appPath: String) {
-    // Use absolute .app path with `open -a` — works for /Applications and ~/Applications
-    let plist: [String: Any] = [
-      "Label": launchAgentLabel,
-      "ProgramArguments": ["/usr/bin/open", "-a", appPath],
-      "RunAtLoad": true,
-      "LimitLoadToSessionType": "Aqua",
-    ]
-    let url = URL(fileURLWithPath: launchAgentPath)
-    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-    let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-    try? data?.write(to: url)
   }
 
   // MARK: - UI helpers
