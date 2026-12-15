@@ -1,93 +1,10 @@
-import AppKit
+import Darwin
 import Foundation
 
 /**
- One-time folder grant for Clean’s risky scans (Downloads / Desktop / Documents / Movies).
- Security-scoped bookmark → later Cleans reuse it; no re-prompt every click.
- */
-enum FolderAccess {
-  private static let bookmarkKey = "macctl.cleanHomeBookmark"
-  private static let legacyDownloadsKey = "macctl.downloadsBookmark"
-  private static var activeURL: URL?
-
-  /// Call on main before Clean scan. Returns user-folder roots for risky walk (empty if cancelled).
-  static func ensureCleanFolders() -> [String] {
-    if let url = resolveBookmark() {
-      activeURL = url
-      _ = url.startAccessingSecurityScopedResource()
-      return riskyRoots(under: url)
-    }
-    let panel = NSOpenPanel()
-    panel.canChooseFiles = false
-    panel.canChooseDirectories = true
-    panel.allowsMultipleSelection = false
-    panel.canCreateDirectories = false
-    panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
-    panel.message = L("grantFolders")
-    panel.prompt = L("grantFoldersBtn")
-    NSApp.activate(ignoringOtherApps: true)
-    guard panel.runModal() == .OK, let url = panel.url else { return [] }
-    saveBookmark(url)
-    activeURL = url
-    _ = url.startAccessingSecurityScopedResource()
-    return riskyRoots(under: url)
-  }
-
-  static func stopAccessing() {
-    activeURL?.stopAccessingSecurityScopedResource()
-    activeURL = nil
-  }
-
-  private static func riskyRoots(under url: URL) -> [String] {
-    let base = url.path
-    let home = NSHomeDirectory()
-    // User may pick Home or Downloads; always derive the four folders under home when possible.
-    let rootHome = (base == home || base.hasPrefix(home + "/")) ? home : base
-    let names = ["Downloads", "Desktop", "Documents", "Movies"]
-    if rootHome == home || FileManager.default.fileExists(atPath: (rootHome as NSString).appendingPathComponent("Downloads")) {
-      return names.map { (rootHome as NSString).appendingPathComponent($0) }
-        .filter { FileManager.default.fileExists(atPath: $0) }
-    }
-    return [base]
-  }
-
-  private static func saveBookmark(_ url: URL) {
-    do {
-      let data = try url.bookmarkData(
-        options: [.withSecurityScope],
-        includingResourceValuesForKeys: nil,
-        relativeTo: nil
-      )
-      UserDefaults.standard.set(data, forKey: bookmarkKey)
-      UserDefaults.standard.removeObject(forKey: legacyDownloadsKey)
-    } catch {}
-  }
-
-  private static func resolveBookmark() -> URL? {
-    let data = UserDefaults.standard.data(forKey: bookmarkKey)
-      ?? UserDefaults.standard.data(forKey: legacyDownloadsKey)
-    guard let data else { return nil }
-    var stale = false
-    do {
-      let url = try URL(
-        resolvingBookmarkData: data,
-        options: [.withSecurityScope, .withoutUI],
-        relativeTo: nil,
-        bookmarkDataIsStale: &stale
-      )
-      if stale { saveBookmark(url) }
-      return url
-    } catch {
-      UserDefaults.standard.removeObject(forKey: bookmarkKey)
-      UserDefaults.standard.removeObject(forKey: legacyDownloadsKey)
-      return nil
-    }
-  }
-}
-
-/**
  Native scan + delete inside MacctlMenu.app (no Node).
- Quick Clean skips `du` (very slow on Intel) and deletes in parallel.
+ Quick Clean skips recursive `du` (slow on Intel); freed bytes use volume free delta.
+ Clean walks Downloads etc. — system Files & Folders TCC asks once on the .app (no custom panel).
  */
 enum AppCleaner {
   struct Item {
@@ -139,25 +56,45 @@ enum AppCleaner {
     }
   }
 
-  /// Fast path for menu Quick Clean: exist-check only, no `du`, parallel delete.
+  /// Fast path for menu Quick Clean: no recursive `du`; report freed via disk free delta.
   static func runQuickClean() -> Result {
+    let before = volumeFreeBytes()
     let items = collect(ids: quickCategories, measure: false)
-    return delete(items, parallel: true)
+    var r = delete(items, parallel: true)
+    let after = volumeFreeBytes()
+    if after > before {
+      r.freed = Int64(after - before)
+    } else if r.freed <= 0, r.ok > 0 {
+      // APFS sometimes delays free-space update — sample paths we cleared with a short cap
+      r.freed = estimateFreedFallback(items)
+    }
+    return r
   }
 
-  /// Clean… = safe categories + risky (large / dupes / installers / iOS backups).
-  /// Pass folder roots from `FolderAccess.ensureCleanFolders()` (empty → skip Downloads-based risky).
-  static func scanForCleanPanel(folderRoots: [String]) -> [CatRow] {
+  /// Clean… = safe + risky. System may ask Files & Folders once for Downloads/Desktop/Documents.
+  static func scanForCleanPanel() -> [CatRow] {
+    let roots = [
+      p("Downloads"), p("Desktop"), p("Documents"), p("Movies"),
+    ].filter { FileManager.default.fileExists(atPath: $0) }
+    let downloads = p("Downloads")
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
-    if !folderRoots.isEmpty {
-      let downloads = folderRoots.first { ($0 as NSString).lastPathComponent == "Downloads" } ?? folderRoots[0]
-      rows += scanLargeFileRows(in: folderRoots, minBytes: 500 * 1024 * 1024, limit: 40)
-      rows += scanDuplicateRows(in: downloads)
-      rows += scanInstallerRows(in: downloads, olderThanDays: 30)
-    }
+    rows += scanLargeFileRows(in: roots, minBytes: 500 * 1024 * 1024, limit: 40)
+    rows += scanDuplicateRows(in: downloads)
+    rows += scanInstallerRows(in: downloads, olderThanDays: 30)
     rows += scanIosBackupRows()
     return rows
+  }
+
+  private static func volumeFreeBytes() -> UInt64 {
+    var s = statfs()
+    guard statfs(NSHomeDirectory(), &s) == 0 else { return 0 }
+    return UInt64(s.f_bavail) * UInt64(s.f_bsize)
+  }
+
+  private static func estimateFreedFallback(_ items: [Item]) -> Int64 {
+    // Best-effort: leftover size metadata only (usually 0 when measure skipped)
+    items.reduce(Int64(0)) { $0 + max($1.size, 0) }
   }
 
   /// Picker scan — measure sizes in parallel with a short `du` timeout.
@@ -229,6 +166,7 @@ enum AppCleaner {
         errs[i] = "protected: \(path)"
         return
       }
+      let bytes = item.size > 0 ? item.size : quickSize(path)
       let err: String?
       if item.emptyOnly || shouldEmptyOnly(path) {
         err = emptyDirectory(path)
@@ -250,7 +188,7 @@ enum AppCleaner {
         errs[i] = "\(path): \(err)"
       } else {
         oks[i] = 1
-        freeds[i] = max(item.size, 0)
+        freeds[i] = max(bytes, 0)
       }
     }
 
@@ -279,6 +217,7 @@ enum AppCleaner {
         errors.append("protected: \(path)")
         continue
       }
+      let bytes = item.size > 0 ? item.size : quickSize(path)
       let err: String?
       if item.emptyOnly || shouldEmptyOnly(path) {
         err = emptyDirectory(path)
@@ -300,10 +239,20 @@ enum AppCleaner {
         if errors.count < 8 { errors.append("\(path): \(err)") }
       } else {
         ok += 1
-        freed += max(item.size, 0)
+        freed += max(bytes, 0)
       }
     }
     return Result(ok: ok, failed: failed, freed: freed, errors: errors)
+  }
+
+  /// Shallow / capped size — avoids multi-minute `du` on Intel caches.
+  private static func quickSize(_ path: String) -> Int64 {
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
+    if !isDir.boolValue {
+      return (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+    }
+    return directorySize(path, timeoutSeconds: 2)
   }
 
   static func summaryText(_ r: Result) -> String {
@@ -324,7 +273,7 @@ enum AppCleaner {
     return String(format: L("cleanSummaryPartial"), r.ok, freed, r.failed)
   }
 
-  // MARK: - Risky scans (opt-in only; Downloads via security-scoped bookmark)
+  // MARK: - Risky scans (Clean… — system TCC on first access)
 
   private static func scanLargeFileRows(in roots: [String], minBytes: Int64, limit: Int) -> [CatRow] {
     var found: [(path: String, name: String, size: Int64)] = []

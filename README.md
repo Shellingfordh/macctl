@@ -107,8 +107,8 @@ macctl
 
 - User folders only by default — never `/System`
 - Risky categories need `--risky` or explicit selection in the app
-- **Quick clean (safe)** — caches/trash/logs only, no confirm, fast (never touches Downloads)
-- **Clean…** — safe + risky (large files, duplicates, installers, iOS backups). First use asks for Home/Downloads once (bookmark remembered); later Cleans do not re-prompt
+- **Quick clean (safe)** — caches/trash/logs only, no confirm; result shows freed size
+- **Clean…** — safe + risky (large files, duplicates, installers, iOS backups). macOS may ask Files & Folders once for the app — not a custom picker
 
 ---
 

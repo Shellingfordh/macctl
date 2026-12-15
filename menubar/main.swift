@@ -424,28 +424,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
-  /// Clean… = safe + risky. First use: one folder grant (bookmarked); later opens reuse it.
+  /// Clean… = safe + risky. First system Files & Folders prompt sticks on MacctlMenu.app.
   @objc private func runCleanFlow() {
     setBusy(true)
     statusItem.button?.title = " " + L("scanning")
-    // Open panel / bookmark resolve must be on main
-    let roots = FolderAccess.ensureCleanFolders()
     DispatchQueue.global(qos: .userInitiated).async {
-      let rows = AppCleaner.scanForCleanPanel(folderRoots: roots)
+      let rows = AppCleaner.scanForCleanPanel()
       DispatchQueue.main.async {
         self.setBusy(false)
         guard !rows.isEmpty else {
           self.alert(L("scanDone"), L("nothing"))
-          FolderAccess.stopAccessing()
           return
         }
         self.cleanPanel = CleanPanelController(
           rows: rows,
           onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: rows) },
-          onCancel: { [weak self] in
-            FolderAccess.stopAccessing()
-            self?.cleanPanel = nil
-          }
+          onCancel: { [weak self] in self?.cleanPanel = nil }
         )
         self.cleanPanel?.show()
       }
@@ -454,7 +448,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   private func confirmAndClean(ids: [String], rows: [CatRow]) {
     cleanPanel = nil
-    FolderAccess.stopAccessing()
     guard !ids.isEmpty else { return }
     let selected = rows.filter { ids.contains($0.id) }
     let size = selected.reduce(Int64(0)) { $0 + $1.size }
