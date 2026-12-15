@@ -26,10 +26,19 @@ struct CatRow {
 
 final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   private var rows: [CatRow]
+  /// Risky groups start collapsed — click header to expand and pick files.
+  private var expanded: Set<String> = ["safe"]
   private var window: NSWindow!
   private var table: NSTableView!
   private let onConfirm: ([String]) -> Void
   private let onCancel: () -> Void
+
+  private enum Line {
+    case header(group: String, title: String, count: Int, size: Int64, risky: Bool)
+    case item(rowIndex: Int)
+  }
+
+  private static let riskyOrder = ["large-files", "duplicates", "installer", "ios-backups"]
 
   init(rows: [CatRow], onConfirm: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
     self.rows = rows
@@ -42,6 +51,29 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   func show() {
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
+  }
+
+  private func lines() -> [Line] {
+    var out: [Line] = []
+    let safeIdx = rows.indices.filter { rows[$0].risk != "risky" }
+    if !safeIdx.isEmpty {
+      let size = safeIdx.reduce(Int64(0)) { $0 + rows[$1].size }
+      out.append(.header(group: "safe", title: L("group.safe"), count: safeIdx.count, size: size, risky: false))
+      if expanded.contains("safe") {
+        for i in safeIdx { out.append(.item(rowIndex: i)) }
+      }
+    }
+    for group in Self.riskyOrder {
+      let idx = rows.indices.filter { rows[$0].group == group }
+      guard !idx.isEmpty else { continue }
+      let size = idx.reduce(Int64(0)) { $0 + rows[$1].size }
+      let title = AppCleaner.categoryTitle(group)
+      out.append(.header(group: group, title: title, count: idx.count, size: size, risky: true))
+      if expanded.contains(group) {
+        for i in idx { out.append(.item(rowIndex: i)) }
+      }
+    }
+    return out
   }
 
   private func build() {
@@ -109,21 +141,20 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     table = NSTableView(frame: NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: 0))
     table.headerView = nil
-    table.rowHeight = 48
+    table.rowHeight = 40
     table.backgroundColor = .clear
     table.usesAlternatingRowBackgroundColors = false
-    table.selectionHighlightStyle = .regular
+    table.selectionHighlightStyle = .none
     table.allowsMultipleSelection = false
     table.allowsEmptySelection = true
     table.dataSource = self
     table.delegate = self
     table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-    table.intercellSpacing = NSSize(width: 0, height: 2)
+    table.intercellSpacing = NSSize(width: 0, height: 1)
     if #available(macOS 11.0, *) {
       table.style = .plain
     }
 
-    // Single full-width column — no horizontal scroll / empty middle gap
     let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("row"))
     col.resizingMask = .autoresizingMask
     col.minWidth = 200
@@ -154,7 +185,6 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     ok.frame = NSRect(x: width - 108, y: 14, width: 92, height: 30)
     content.addSubview(ok)
 
-    // Fit column after layout
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
       let w = max(scroll.contentSize.width, 400)
@@ -181,6 +211,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   @objc private func selectAllItems() {
     for i in rows.indices { rows[i].selected = true }
+    // Expand risky groups so selection is visible
+    for g in Self.riskyOrder { expanded.insert(g) }
     table.reloadData()
   }
 
@@ -200,28 +232,97 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     onConfirm(ids)
   }
 
-  func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+  func numberOfRows(in tableView: NSTableView) -> Int { lines().count }
 
   func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-    rows[row].subtitle.isEmpty ? 36 : 48
+    switch lines()[row] {
+    case .header: return 36
+    case .item(let i): return rows[i].subtitle.isEmpty ? 36 : 46
+    }
   }
 
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-    let r = rows[row]
     let width = max(tableView.bounds.width, tableColumn?.width ?? 560)
+    let line = lines()[row]
+    switch line {
+    case .header(let group, let title, let count, let size, let risky):
+      return headerCell(group: group, title: title, count: count, size: size, risky: risky, width: width)
+    case .item(let idx):
+      return itemCell(rowIndex: idx, width: width)
+    }
+  }
 
-    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 48))
-    let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
+  private func headerCell(group: String, title: String, count: Int, size: Int64, risky: Bool, width: CGFloat) -> NSView {
+    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 36))
+    cell.wantsLayer = true
+    cell.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(risky ? 0.08 : 0.06).cgColor
+    cell.layer?.cornerRadius = 6
+
+    let open = expanded.contains(group)
+    let chevron = NSButton(frame: NSRect(x: 6, y: 7, width: 22, height: 22))
+    chevron.bezelStyle = .inline
+    chevron.isBordered = false
+    chevron.image = NSImage(
+      systemSymbolName: open ? "chevron.down" : "chevron.right",
+      accessibilityDescription: nil
+    )
+    chevron.tag = group.hashValue
+    chevron.target = self
+    chevron.action = #selector(toggleExpand(_:))
+    chevron.identifier = NSUserInterfaceItemIdentifier(group)
+    cell.addSubview(chevron)
+
+    let selectedInGroup = rows.indices.filter { rows[$0].group == group || (group == "safe" && rows[$0].risk != "risky") }
+    let allOn = !selectedInGroup.isEmpty && selectedInGroup.allSatisfy { rows[$0].selected }
+    let someOn = selectedInGroup.contains { rows[$0].selected }
+    let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleGroup(_:)))
+    check.allowsMixedState = true
+    if allOn { check.state = .on }
+    else if someOn { check.state = .mixed }
+    else { check.state = .off }
+    check.identifier = NSUserInterfaceItemIdentifier(group)
+    check.frame = NSRect(x: 30, y: 8, width: 20, height: 20)
+    cell.addSubview(check)
+
+    let label = NSTextField(labelWithString: "\(title)  ·  \(String(format: L("items"), count))")
+    label.font = .systemFont(ofSize: 13, weight: .semibold)
+    label.textColor = risky ? .systemOrange : .labelColor
+    label.frame = NSRect(x: 54, y: 9, width: width - 170, height: 18)
+    cell.addSubview(label)
+
+    let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(size))
+    sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    sizeField.alignment = .right
+    sizeField.frame = NSRect(x: width - 110, y: 9, width: 96, height: 18)
+    cell.addSubview(sizeField)
+
+    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: width - 170, height: 36))
+    hit.isBordered = false
+    hit.title = ""
+    hit.identifier = NSUserInterfaceItemIdentifier(group)
+    hit.target = self
+    hit.action = #selector(toggleExpand(_:))
+    cell.addSubview(hit)
+
+    return cell
+  }
+
+  private func itemCell(rowIndex: Int, width: CGFloat) -> NSView {
+    let r = rows[rowIndex]
+    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+    let indent: CGFloat = 28
+
+    let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleItem(_:)))
     check.state = r.selected ? .on : .off
-    check.tag = row
-    check.frame = NSRect(x: 6, y: 14, width: 22, height: 22)
+    check.tag = rowIndex
+    check.frame = NSRect(x: indent + 6, y: 12, width: 20, height: 20)
     cell.addSubview(check)
 
     let title = NSTextField(labelWithString: r.name)
     title.font = .systemFont(ofSize: 13, weight: .medium)
     title.textColor = r.risk == "risky" ? .systemOrange : .labelColor
     title.lineBreakMode = .byTruncatingMiddle
-    title.frame = NSRect(x: 32, y: r.subtitle.isEmpty ? 10 : 24, width: width - 200, height: 18)
+    title.frame = NSRect(x: indent + 30, y: r.subtitle.isEmpty ? 12 : 22, width: width - indent - 160, height: 18)
     cell.addSubview(title)
 
     if !r.subtitle.isEmpty {
@@ -229,14 +330,14 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       sub.font = .systemFont(ofSize: 11, weight: .regular)
       sub.textColor = .secondaryLabelColor
       sub.lineBreakMode = .byTruncatingMiddle
-      sub.frame = NSRect(x: 32, y: 6, width: width - 200, height: 14)
+      sub.frame = NSRect(x: indent + 30, y: 5, width: width - indent - 160, height: 14)
       cell.addSubview(sub)
     }
 
     let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(r.size))
     sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     sizeField.alignment = .right
-    sizeField.frame = NSRect(x: width - 158, y: r.subtitle.isEmpty ? 10 : 24, width: 90, height: 16)
+    sizeField.frame = NSRect(x: width - 110, y: r.subtitle.isEmpty ? 12 : 22, width: 96, height: 16)
     cell.addSubview(sizeField)
 
     if let mod = r.modified {
@@ -248,32 +349,42 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       dateField.font = .systemFont(ofSize: 11, weight: .regular)
       dateField.textColor = .secondaryLabelColor
       dateField.alignment = .right
-      dateField.frame = NSRect(x: width - 158, y: 6, width: 90, height: 14)
+      dateField.frame = NSRect(x: width - 110, y: 5, width: 96, height: 14)
       cell.addSubview(dateField)
-    } else if r.count > 1 {
-      let cnt = NSTextField(labelWithString: String(format: L("items"), r.count))
-      cnt.font = .systemFont(ofSize: 11, weight: .regular)
-      cnt.textColor = .secondaryLabelColor
-      cnt.alignment = .right
-      cnt.frame = NSRect(x: width - 158, y: 6, width: 90, height: 14)
-      cell.addSubview(cnt)
     }
 
     return cell
   }
 
-  func tableViewSelectionDidChange(_ notification: Notification) {
-    let row = table.selectedRow
-    guard rows.indices.contains(row) else { return }
-    rows[row].selected.toggle()
-    table.deselectAll(nil)
-    table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
+  @objc private func toggleExpand(_ sender: NSButton) {
+    let group = sender.identifier?.rawValue ?? ""
+    guard !group.isEmpty else { return }
+    if expanded.contains(group) { expanded.remove(group) }
+    else { expanded.insert(group) }
+    table.reloadData()
   }
 
-  @objc private func toggle(_ sender: NSButton) {
+  @objc private func toggleGroup(_ sender: NSButton) {
+    let group = sender.identifier?.rawValue ?? ""
+    let indices: [Int]
+    if group == "safe" {
+      indices = rows.indices.filter { rows[$0].risk != "risky" }
+    } else {
+      indices = rows.indices.filter { rows[$0].group == group }
+    }
+    let turnOn = sender.state != .on // after click, state already flipped by AppKit sometimes
+    let shouldSelect = !indices.allSatisfy { rows[$0].selected }
+    for i in indices { rows[i].selected = shouldSelect }
+    if shouldSelect { expanded.insert(group) }
+    table.reloadData()
+    _ = turnOn
+  }
+
+  @objc private func toggleItem(_ sender: NSButton) {
     let i = sender.tag
     guard rows.indices.contains(i) else { return }
     rows[i].selected = sender.state == .on
+    table.reloadData()
   }
 }
 
