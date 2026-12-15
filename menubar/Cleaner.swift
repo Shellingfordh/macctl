@@ -61,8 +61,35 @@ enum DuplicateKeepPolicy: Int {
  Quick Clean skips recursive `du`; freed bytes use volume free delta.
  Clean scans Downloads / Desktop / Documents / Movies after Full Disk Access.
  */
+private enum ScanLog {
+  private static let dir = NSHomeDirectory() + "/Library/Logs/macctl"
+  private static let file = dir + "/scan.log"
+
+  static func write(_ msg: String) {
+    let line = "\(ISO8601DateFormatter().string(from: Date()))  \(msg)\n"
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    if !fm.fileExists(atPath: file) {
+      fm.createFile(atPath: file, contents: line.data(using: .utf8))
+      return
+    }
+    guard let handle = FileHandle(forWritingAtPath: file) else { return }
+    defer { try? handle.close() }
+    _ = try? handle.seekToEnd()
+    if let data = line.data(using: .utf8) {
+      try? handle.write(contentsOf: data)
+    }
+  }
+}
+
 enum AppCleaner {
   private static var cachedUserFiles: [(path: String, name: String, size: Int64, modified: Date, folder: String)]?
+  /// Reuse user-folder walk when roots unchanged (avoids redoing Clean scan work).
+  private static var scanFingerprint: String?
+  private static var scanCachedAt: Date?
+  private static var scanRowsByKeep: [Int: [CatRow]] = [:]
+  private static let scanTTL: TimeInterval = 180 // 3 minutes
+
   struct Item {
     var path: String
     var size: Int64
@@ -146,19 +173,84 @@ enum AppCleaner {
     (path as NSString).lastPathComponent
   }
 
-  /// Clean… = safe + risky across Downloads/Desktop/Documents/Movies + iOS backups.
-  static func scanForCleanPanel(keepDuplicates: DuplicateKeepPolicy = .older) -> [CatRow] {
-    let roots = userFolderRoots()
-    let files = enumerateUserFiles(in: roots, maxDepth: 2)
-    cachedUserFiles = files
-    return buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+  /// Fingerprint of user roots (mtime + entry count) — same → skip re-walk.
+  private static func rootsFingerprint(_ roots: [String]) -> String {
+    let fm = FileManager.default
+    var parts: [String] = []
+    for root in roots {
+      let mtime = (try? fm.attributesOfItem(atPath: root)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+      let count = (try? fm.contentsOfDirectory(atPath: root))?.count ?? -1
+      parts.append("\(root)|\(Int(mtime))|\(count)")
+    }
+    return parts.joined(separator: ";")
   }
 
-  /// Rebuild from last scan cache when user toggles keep-older / keep-newer.
+  private static func cacheFresh(for fingerprint: String) -> Bool {
+    guard scanFingerprint == fingerprint,
+          let at = scanCachedAt,
+          Date().timeIntervalSince(at) < scanTTL,
+          cachedUserFiles != nil else { return false }
+    return true
+  }
+
+  /// Drop scan cache after deletes or forced refresh.
+  static func invalidateScanCache(reason: String) {
+    cachedUserFiles = nil
+    scanFingerprint = nil
+    scanCachedAt = nil
+    scanRowsByKeep.removeAll()
+    ScanLog.write("cache invalidate — \(reason)")
+  }
+
+  /// Clean… = safe + risky. Reuses last walk when folder fingerprint unchanged (≤3 min).
+  static func scanForCleanPanel(keepDuplicates: DuplicateKeepPolicy = .older) -> [CatRow] {
+    let roots = userFolderRoots()
+    let fp = rootsFingerprint(roots)
+    if cacheFresh(for: fp) {
+      if let cached = scanRowsByKeep[keepDuplicates.rawValue] {
+        ScanLog.write("scan HIT rows keep=\(keepDuplicates.rawValue) files=\(cachedUserFiles?.count ?? 0)")
+        return cached.map { r in
+          var c = r
+          // Fresh selection defaults each Clean open
+          c.selected = r.risk != "risky"
+          return c
+        }
+      }
+      if let files = cachedUserFiles {
+        ScanLog.write("scan HIT files→rebuild keep=\(keepDuplicates.rawValue) n=\(files.count)")
+        let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+        scanRowsByKeep[keepDuplicates.rawValue] = rows
+        return rows
+      }
+    }
+
+    ScanLog.write("scan MISS — full walk roots=\(roots.count)")
+    let t0 = Date()
+    let files = enumerateUserFiles(in: roots, maxDepth: 2)
+    cachedUserFiles = files
+    scanFingerprint = fp
+    scanCachedAt = Date()
+    scanRowsByKeep.removeAll()
+    let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+    scanRowsByKeep[keepDuplicates.rawValue] = rows
+    ScanLog.write(
+      String(format: "scan DONE files=%d rows=%d in %.2fs", files.count, rows.count, Date().timeIntervalSince(t0))
+    )
+    return rows
+  }
+
+  /// Rebuild from last scan cache when user toggles delete-newer / delete-older.
   static func rebuildPanelRows(keepDuplicates: DuplicateKeepPolicy) -> [CatRow] {
+    if let cached = scanRowsByKeep[keepDuplicates.rawValue], cachedUserFiles != nil {
+      ScanLog.write("rebuild HIT keep=\(keepDuplicates.rawValue)")
+      return cached
+    }
     let files = cachedUserFiles ?? enumerateUserFiles(in: userFolderRoots(), maxDepth: 2)
     cachedUserFiles = files
-    return buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+    ScanLog.write("rebuild from files keep=\(keepDuplicates.rawValue) n=\(files.count)")
+    let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+    scanRowsByKeep[keepDuplicates.rawValue] = rows
+    return rows
   }
 
   private static func buildPanelRows(

@@ -631,6 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let r = AppCleaner.runQuickClean()
       let text = AppCleaner.summaryText(r)
       let ok = r.failed == 0 || r.ok > 0 || (r.ok == 0 && r.failed == 0)
+      AppCleaner.invalidateScanCache(reason: "after quick clean")
       DispatchQueue.main.async {
         self.setBusy(false)
         self.statusItem.button?.toolTip = "macctl"
@@ -719,6 +720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let r = AppCleaner.delete(items, parallel: true)
         return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
       }()
+      AppCleaner.invalidateScanCache(reason: "after clean delete")
       DispatchQueue.main.async {
         self.setBusy(false)
         if outcome.ok {
