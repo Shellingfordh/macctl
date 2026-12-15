@@ -4,8 +4,8 @@ import Foundation
 /**
  Native scan + delete inside MacctlMenu.app (no Node).
  Quick Clean skips recursive `du`; freed bytes use volume free delta.
- Clean risky scan uses **Downloads only** (one Files & Folders TCC). Never Desktop/Documents/Movies
- — those each fire a separate system prompt. App does not clear TCC/UserDefaults on launch.
+ Clean risky scan covers Downloads / Desktop / Documents / Movies (+ iOS backups).
+ Prefer Full Disk Access once so macOS does not re-prompt per folder. App does not clear grants on launch.
  */
 enum AppCleaner {
   struct Item {
@@ -72,40 +72,58 @@ enum AppCleaner {
     return r
   }
 
-  private static let downloadsOKKey = "macctl.downloadsReadable"
+  private static let foldersOKKey = "macctl.userFoldersReadable"
 
-  /// True if Downloads listing works (TCC already granted for this app identity).
-  static var downloadsAccessible: Bool {
-    let path = p("Downloads")
-    guard FileManager.default.fileExists(atPath: path) else { return false }
-    do {
-      _ = try FileManager.default.contentsOfDirectory(atPath: path)
-      UserDefaults.standard.set(true, forKey: downloadsOKKey)
-      return true
-    } catch {
-      UserDefaults.standard.set(false, forKey: downloadsOKKey)
-      return false
+  /// Home folders used for risky Clean scans.
+  static func userFolderRoots() -> [String] {
+    ["Downloads", "Desktop", "Documents", "Movies"]
+      .map { p($0) }
+      .filter { FileManager.default.fileExists(atPath: $0) }
+  }
+
+  /// Probe on main before scan — updates remembered flag. Returns true if any root is readable.
+  static var userFoldersAccessible: Bool {
+    var ok = false
+    for root in userFolderRoots() {
+      if (try? FileManager.default.contentsOfDirectory(atPath: root)) != nil {
+        ok = true
+        break
+      }
     }
+    UserDefaults.standard.set(ok, forKey: foldersOKKey)
+    return ok
   }
 
-  /// Last known flag — does **not** reset on launch; only updates after a real probe.
-  static var rememberedDownloadsOK: Bool {
-    UserDefaults.standard.bool(forKey: downloadsOKKey)
+  static var rememberedFoldersOK: Bool {
+    UserDefaults.standard.bool(forKey: foldersOKKey)
   }
 
-  /// Clean… = safe + risky (Downloads only for large/dupes/installers + iOS backups in Library).
+  private static func formatDay(_ date: Date) -> String {
+    let df = DateFormatter()
+    df.dateStyle = .medium
+    df.timeStyle = .none
+    df.locale = Locale.current
+    return df.string(from: date)
+  }
+
+  private static func folderLabel(_ path: String) -> String {
+    (path as NSString).lastPathComponent
+  }
+
+  /// Clean… = safe + risky across Downloads/Desktop/Documents/Movies + iOS backups.
   static func scanForCleanPanel() -> [CatRow] {
-    let downloads = p("Downloads")
+    let roots = userFolderRoots()
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
-    // One protected folder only → at most one system Files & Folders dialog
-    if downloadsAccessible {
-      rows += scanLargeFileRows(in: [downloads], minBytes: 500 * 1024 * 1024, limit: 40)
-      rows += scanDuplicateRows(in: downloads)
-      rows += scanInstallerRows(in: downloads, olderThanDays: 30)
+    rows += scanLargeFileRows(in: roots, minBytes: 500 * 1024 * 1024, limit: 50)
+    for root in roots {
+      rows += scanDuplicateRows(in: root)
+      rows += scanInstallerRows(in: root, olderThanDays: 30)
     }
     rows += scanIosBackupRows()
-    return rows
+    // Dedupe by path id
+    var seen = Set<String>()
+    return rows.filter { seen.insert($0.id).inserted }
   }
 
   private static func volumeFreeBytes() -> UInt64 {
@@ -298,7 +316,7 @@ enum AppCleaner {
   // MARK: - Risky scans (Clean… — system TCC on first access)
 
   private static func scanLargeFileRows(in roots: [String], minBytes: Int64, limit: Int) -> [CatRow] {
-    var found: [(path: String, name: String, size: Int64)] = []
+    var found: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
     let fm = FileManager.default
     for root in roots {
       guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
@@ -306,49 +324,57 @@ enum AppCleaner {
         let path = (root as NSString).appendingPathComponent(name)
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-        let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
-        if size >= minBytes {
-          found.append((path, name, size))
-        }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value,
+              size >= minBytes else { continue }
+        let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
+        found.append((path, name, size, mtime, folderLabel(root)))
       }
     }
     found.sort { $0.size > $1.size }
     return found.prefix(limit).map { f in
       CatRow(
         id: "path:\(f.path)",
-        name: "\(L("cat.large-files")) · \(f.name)",
+        name: f.name,
         group: "large-files",
         risk: "risky",
         count: 1,
         size: f.size,
-        selected: false
+        selected: false,
+        subtitle: "\(L("cat.large-files")) · \(f.folder) · \(formatDay(f.modified))",
+        modified: f.modified
       )
     }
   }
 
   private static func scanDuplicateRows(in root: String) -> [CatRow] {
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
-    var map: [String: [(path: String, name: String, size: Int64)]] = [:]
+    var map: [String: [(path: String, name: String, size: Int64, modified: Date)]] = [:]
     for name in names {
       let path = (root as NSString).appendingPathComponent(name)
       var isDir: ObjCBool = false
       guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-      let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
-      if size < 1024 * 1024 { continue }
+      guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+            let size = (attrs[.size] as? NSNumber)?.int64Value,
+            size >= 1024 * 1024 else { continue }
+      let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
       let key = "\(name.lowercased())::\(size)"
-      map[key, default: []].append((path, name, size))
+      map[key, default: []].append((path, name, size, mtime))
     }
     var rows: [CatRow] = []
+    let folder = folderLabel(root)
     for (_, group) in map where group.count > 1 {
       for extra in group.dropFirst() {
         rows.append(CatRow(
           id: "path:\(extra.path)",
-          name: "\(L("cat.duplicates")) · \(extra.name)",
+          name: extra.name,
           group: "duplicates",
           risk: "risky",
           count: 1,
           size: extra.size,
-          selected: false
+          selected: false,
+          subtitle: "\(L("cat.duplicates")) · \(folder) · \(formatDay(extra.modified))",
+          modified: extra.modified
         ))
       }
     }
@@ -360,6 +386,7 @@ enum AppCleaner {
     let cutoff = Date().addingTimeInterval(-TimeInterval(olderThanDays * 86400))
     let exts: Set<String> = ["dmg", "pkg", "zip", "iso"]
     var rows: [CatRow] = []
+    let folder = folderLabel(root)
     for name in names {
       let ext = (name as NSString).pathExtension.lowercased()
       guard exts.contains(ext) else { continue }
@@ -372,12 +399,14 @@ enum AppCleaner {
       guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
       rows.append(CatRow(
         id: "path:\(path)",
-        name: "\(L("cat.installer")) · \(name)",
+        name: name,
         group: "installer",
         risk: "risky",
         count: 1,
         size: size,
-        selected: false
+        selected: false,
+        subtitle: "\(L("cat.installer")) · \(folder) · \(formatDay(mtime))",
+        modified: mtime
       ))
     }
     return rows.sorted { $0.size > $1.size }.prefix(30).map { $0 }
@@ -394,14 +423,17 @@ enum AppCleaner {
       let size = directorySize(path, timeoutSeconds: 3)
       if size <= 0 { continue }
       let short = name.count > 12 ? String(name.prefix(12)) + "…" : name
+      let mtime = (try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date) ?? nil
       rows.append(CatRow(
         id: "path:\(path)",
-        name: "\(L("cat.ios-backups")) · \(short)",
+        name: short,
         group: "ios-backups",
         risk: "risky",
         count: 1,
         size: size,
-        selected: false
+        selected: false,
+        subtitle: mtime.map { "\(L("cat.ios-backups")) · \(formatDay($0))" } ?? L("cat.ios-backups"),
+        modified: mtime
       ))
     }
     return rows.sorted { $0.size > $1.size }

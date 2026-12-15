@@ -14,6 +14,9 @@ struct CatRow {
   let count: Int
   let size: Int64
   var selected: Bool
+  /// Second line: folder · kind · date
+  var subtitle: String = ""
+  var modified: Date? = nil
   /// Single-file target when id is `path:…`
   var filePath: String? {
     if id.hasPrefix("path:") { return String(id.dropFirst(5)) }
@@ -42,8 +45,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   private func build() {
-    let width: CGFloat = 540
-    let height: CGFloat = 460
+    let width: CGFloat = 620
+    let height: CGFloat = 520
     let rect = NSRect(x: 0, y: 0, width: width, height: height)
     window = NSWindow(
       contentRect: rect,
@@ -88,60 +91,76 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       fx.addSubview(content)
     }
 
-    let subtitle = NSTextField(labelWithString: L("selectSubtitle"))
+    let subtitle = NSTextField(wrappingLabelWithString: L("selectSubtitle"))
     subtitle.font = .systemFont(ofSize: 12, weight: .regular)
     subtitle.textColor = .secondaryLabelColor
-    subtitle.frame = NSRect(x: 22, y: height - 78, width: width - 44, height: 22)
+    subtitle.maximumNumberOfLines = 2
+    subtitle.frame = NSRect(x: 20, y: height - 88, width: width - 40, height: 40)
     content.addSubview(subtitle)
 
-    let scroll = NSScrollView(frame: NSRect(x: 18, y: 64, width: width - 36, height: height - 160))
+    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: width - 32, height: height - 156))
     scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
     scroll.borderType = .noBorder
     scroll.drawsBackground = false
     scroll.wantsLayer = true
-    scroll.layer?.cornerRadius = 12
-    table = NSTableView(frame: scroll.bounds)
+    scroll.layer?.cornerRadius = 10
+
+    table = NSTableView(frame: NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: 0))
     table.headerView = nil
-    table.rowHeight = 32
+    table.rowHeight = 48
     table.backgroundColor = .clear
     table.usesAlternatingRowBackgroundColors = false
-    table.selectionHighlightStyle = .none
+    table.selectionHighlightStyle = .regular
     table.allowsMultipleSelection = false
+    table.allowsEmptySelection = true
     table.dataSource = self
     table.delegate = self
+    table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+    table.intercellSpacing = NSSize(width: 0, height: 2)
     if #available(macOS 11.0, *) {
-      table.style = .inset
+      table.style = .plain
     }
 
-    let colCheck = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("check"))
-    colCheck.width = 32
-    table.addTableColumn(colCheck)
-    let colName = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
-    colName.width = 320
-    table.addTableColumn(colName)
-    let colSize = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
-    colSize.width = 140
-    table.addTableColumn(colSize)
+    // Single full-width column — no horizontal scroll / empty middle gap
+    let col = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("row"))
+    col.resizingMask = .autoresizingMask
+    col.minWidth = 200
+    col.width = scroll.contentSize.width
+    table.addTableColumn(col)
 
     scroll.documentView = table
     content.addSubview(scroll)
 
-    let allBtn = glassButton(L("selectAll"), #selector(selectSafe))
-    allBtn.frame = NSRect(x: 18, y: 18, width: 128, height: 32)
+    let safeBtn = glassButton(L("selectAll"), #selector(selectSafe))
+    safeBtn.frame = NSRect(x: 16, y: 14, width: 100, height: 30)
+    content.addSubview(safeBtn)
+
+    let allBtn = glassButton(L("selectAllItems"), #selector(selectAllItems))
+    allBtn.frame = NSRect(x: 122, y: 14, width: 72, height: 30)
     content.addSubview(allBtn)
 
     let noneBtn = glassButton(L("selectNone"), #selector(selectNone))
-    noneBtn.frame = NSRect(x: 154, y: 18, width: 110, height: 32)
+    noneBtn.frame = NSRect(x: 200, y: 14, width: 72, height: 30)
     content.addSubview(noneBtn)
 
     let cancel = glassButton(L("cancel"), #selector(cancelTap))
-    cancel.frame = NSRect(x: width - 220, y: 18, width: 90, height: 32)
+    cancel.frame = NSRect(x: width - 196, y: 14, width: 80, height: 30)
     content.addSubview(cancel)
 
     let ok = glassButton(L("delete"), #selector(okTap))
     ok.keyEquivalent = "\r"
-    ok.frame = NSRect(x: width - 118, y: 18, width: 100, height: 32)
+    ok.frame = NSRect(x: width - 108, y: 14, width: 92, height: 30)
     content.addSubview(ok)
+
+    // Fit column after layout
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let w = max(scroll.contentSize.width, 400)
+      self.table.tableColumns.first?.width = w
+      self.table.sizeLastColumnToFit()
+    }
   }
 
   private func glassButton(_ title: String, _ sel: Selector) -> NSButton {
@@ -151,14 +170,17 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     } else {
       b.bezelStyle = .rounded
     }
-    b.font = .systemFont(ofSize: 13, weight: .medium)
+    b.font = .systemFont(ofSize: 12, weight: .medium)
     return b
   }
 
   @objc private func selectSafe() {
-    for i in rows.indices {
-      rows[i].selected = rows[i].risk != "risky"
-    }
+    for i in rows.indices { rows[i].selected = rows[i].risk != "risky" }
+    table.reloadData()
+  }
+
+  @objc private func selectAllItems() {
+    for i in rows.indices { rows[i].selected = true }
     table.reloadData()
   }
 
@@ -180,28 +202,72 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
+  func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+    rows[row].subtitle.isEmpty ? 36 : 48
+  }
+
   func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
     let r = rows[row]
-    let id = tableColumn?.identifier.rawValue ?? ""
-    if id == "check" {
-      let btn = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
-      btn.state = r.selected ? .on : .off
-      btn.tag = row
-      return btn
+    let width = max(tableView.bounds.width, tableColumn?.width ?? 560)
+
+    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 48))
+    let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggle(_:)))
+    check.state = r.selected ? .on : .off
+    check.tag = row
+    check.frame = NSRect(x: 6, y: 14, width: 22, height: 22)
+    cell.addSubview(check)
+
+    let title = NSTextField(labelWithString: r.name)
+    title.font = .systemFont(ofSize: 13, weight: .medium)
+    title.textColor = r.risk == "risky" ? .systemOrange : .labelColor
+    title.lineBreakMode = .byTruncatingMiddle
+    title.frame = NSRect(x: 32, y: r.subtitle.isEmpty ? 10 : 24, width: width - 200, height: 18)
+    cell.addSubview(title)
+
+    if !r.subtitle.isEmpty {
+      let sub = NSTextField(labelWithString: r.subtitle)
+      sub.font = .systemFont(ofSize: 11, weight: .regular)
+      sub.textColor = .secondaryLabelColor
+      sub.lineBreakMode = .byTruncatingMiddle
+      sub.frame = NSRect(x: 32, y: 6, width: width - 200, height: 14)
+      cell.addSubview(sub)
     }
-    let field = NSTextField(labelWithString: "")
-    field.isEditable = false
-    field.isBordered = false
-    field.backgroundColor = .clear
-    if id == "name" {
-      field.stringValue = "\(r.name)  ·  \(String(format: L("items"), r.count))"
-      field.font = .systemFont(ofSize: 13, weight: .medium)
-      field.textColor = r.risk == "risky" ? .systemRed : .labelColor
-    } else {
-      field.stringValue = AppDelegate.formatBytes(r.size)
-      field.alignment = .right
+
+    let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(r.size))
+    sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
+    sizeField.alignment = .right
+    sizeField.frame = NSRect(x: width - 158, y: r.subtitle.isEmpty ? 10 : 24, width: 90, height: 16)
+    cell.addSubview(sizeField)
+
+    if let mod = r.modified {
+      let df = DateFormatter()
+      df.dateStyle = .medium
+      df.timeStyle = .none
+      df.locale = Locale.current
+      let dateField = NSTextField(labelWithString: df.string(from: mod))
+      dateField.font = .systemFont(ofSize: 11, weight: .regular)
+      dateField.textColor = .secondaryLabelColor
+      dateField.alignment = .right
+      dateField.frame = NSRect(x: width - 158, y: 6, width: 90, height: 14)
+      cell.addSubview(dateField)
+    } else if r.count > 1 {
+      let cnt = NSTextField(labelWithString: String(format: L("items"), r.count))
+      cnt.font = .systemFont(ofSize: 11, weight: .regular)
+      cnt.textColor = .secondaryLabelColor
+      cnt.alignment = .right
+      cnt.frame = NSRect(x: width - 158, y: 6, width: 90, height: 14)
+      cell.addSubview(cnt)
     }
-    return field
+
+    return cell
+  }
+
+  func tableViewSelectionDidChange(_ notification: Notification) {
+    let row = table.selectedRow
+    guard rows.indices.contains(row) else { return }
+    rows[row].selected.toggle()
+    table.deselectAll(nil)
+    table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 0))
   }
 
   @objc private func toggle(_ sender: NSButton) {
@@ -424,17 +490,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
-  /// Clean… = safe + risky. Downloads TCC once per app identity (not cleared on launch).
+  /// Clean… = safe + risky across user folders. FDA once if folders blocked.
   @objc private func runCleanFlow() {
     setBusy(true)
     statusItem.button?.title = " " + L("scanning")
-    // Probe on main so the single system Files & Folders sheet (if any) attaches correctly
-    let downloadsOK = AppCleaner.downloadsAccessible
+    // Probe on main so system Files & Folders sheets attach to the app
+    let foldersOK = AppCleaner.userFoldersAccessible
     DispatchQueue.global(qos: .userInitiated).async {
       let rows = AppCleaner.scanForCleanPanel()
       DispatchQueue.main.async {
         self.setBusy(false)
-        if !downloadsOK {
+        if !foldersOK {
           self.offerFullDiskAccessOnce()
         }
         guard !rows.isEmpty else {

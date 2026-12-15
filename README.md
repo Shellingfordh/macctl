@@ -108,7 +108,7 @@ macctl
 - User folders only by default — never `/System`
 - Risky categories need `--risky` or explicit selection in the app
 - **Quick clean (safe)** — caches/trash/logs only, no confirm; result shows freed size
-- **Clean…** — safe + risky (large/dupes/installers in **Downloads only** + iOS backups). One system Files & Folders grant; enable Full Disk Access once if macOS blocks it. Relaunch does not clear grants — replacing the .app might.
+- **Clean…** — safe + risky across Downloads/Desktop/Documents/Movies (+ iOS backups). Panel shows size + date; enable Full Disk Access once to avoid repeated folder prompts.
 
 ---
 
