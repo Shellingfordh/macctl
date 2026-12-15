@@ -50,12 +50,19 @@ enum FullDiskAccess {
   }
 }
 
+/// Which duplicate copy to keep (the other copies are listed for deletion).
+enum DuplicateKeepPolicy: Int {
+  case older = 0 // keep oldest mtime
+  case newer = 1 // keep newest mtime
+}
+
 /**
  Native scan + delete inside MacctlMenu.app (no Node).
  Quick Clean skips recursive `du`; freed bytes use volume free delta.
  Clean scans Downloads / Desktop / Documents / Movies after Full Disk Access.
  */
 enum AppCleaner {
+  private static var cachedUserFiles: [(path: String, name: String, size: Int64, modified: Date, folder: String)]?
   struct Item {
     var path: String
     var size: Int64
@@ -140,13 +147,27 @@ enum AppCleaner {
   }
 
   /// Clean… = safe + risky across Downloads/Desktop/Documents/Movies + iOS backups.
-  static func scanForCleanPanel() -> [CatRow] {
+  static func scanForCleanPanel(keepDuplicates: DuplicateKeepPolicy = .older) -> [CatRow] {
     let roots = userFolderRoots()
     let files = enumerateUserFiles(in: roots, maxDepth: 2)
+    cachedUserFiles = files
+    return buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+  }
+
+  /// Rebuild from last scan cache when user toggles keep-older / keep-newer.
+  static func rebuildPanelRows(keepDuplicates: DuplicateKeepPolicy) -> [CatRow] {
+    let files = cachedUserFiles ?? enumerateUserFiles(in: userFolderRoots(), maxDepth: 2)
+    cachedUserFiles = files
+    return buildPanelRows(from: files, keepDuplicates: keepDuplicates)
+  }
+
+  private static func buildPanelRows(
+    from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    keepDuplicates: DuplicateKeepPolicy
+  ) -> [CatRow] {
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
-    // Duplicates first (cross-folder). Large-files skip those paths so dupes aren't hidden.
-    let dupes = scanDuplicateRows(from: files, limit: 60)
+    let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 60)
     let dupePaths = Set(dupes.compactMap(\.filePath))
     rows += dupes
     rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: dupePaths)
@@ -400,6 +421,7 @@ enum AppCleaner {
   /// Cross-folder duplicates: same name+size, or same size+ext for ≥10MB (e.g. copy with new name).
   private static func scanDuplicateRows(
     from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    keep: DuplicateKeepPolicy,
     limit: Int
   ) -> [CatRow] {
     let candidates = files.filter { $0.size >= 512 * 1024 } // ≥512KB
@@ -417,20 +439,23 @@ enum AppCleaner {
 
     var listed = Set<String>()
     var rows: [CatRow] = []
+    let deleteLabel = keep == .older ? L("dup.deleteNewer") : L("dup.deleteOlder")
+    let keepWord = keep == .older ? L("dup.keepOlder") : L("dup.keepNewer")
 
     func emitExtras(
       _ group: [(path: String, name: String, size: Int64, modified: Date, folder: String)]
     ) {
-      // Keep OLDEST (by mtime); list NEWER copies as delete candidates
+      // older → keep first (oldest); newer → keep last (newest)
       let sorted = group.sorted { $0.modified < $1.modified }
       guard sorted.count > 1 else { return }
-      let keep = sorted[0]
-      for extra in sorted.dropFirst() {
+      let keepFile = keep == .older ? sorted[0] : sorted[sorted.count - 1]
+      let extras = sorted.filter { $0.path != keepFile.path }
+      for extra in extras {
         guard listed.insert(extra.path).inserted else { continue }
-        let keepLabel = "\(keep.folder)/\(keep.name)"
+        let keepLabel = "\(keepFile.folder)/\(keepFile.name)"
         rows.append(CatRow(
           id: "path:\(extra.path)",
-          name: "\(L("dup.deleteThis")) · \(extra.name)",
+          name: "\(deleteLabel) · \(extra.name)",
           group: "duplicates",
           risk: "risky",
           count: 1,
@@ -440,8 +465,9 @@ enum AppCleaner {
             format: L("dup.subtitle"),
             extra.folder,
             formatDay(extra.modified),
+            keepWord,
             keepLabel,
-            formatDay(keep.modified)
+            formatDay(keepFile.modified)
           ),
           modified: extra.modified
         ))
@@ -452,7 +478,7 @@ enum AppCleaner {
       emitExtras(group)
     }
     for (_, group) in bySizeExt where Set(group.map(\.path)).count > 1 {
-      emitExtras(group) // skips paths already listed via name+size
+      emitExtras(group)
     }
 
     return rows.sorted { $0.size > $1.size }.prefix(limit).map { $0 }

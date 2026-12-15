@@ -28,8 +28,10 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   private var rows: [CatRow]
   /// Risky groups start collapsed — click header to expand and pick files.
   private var expanded: Set<String> = ["safe"]
+  private var keepDuplicates: DuplicateKeepPolicy = .older
   private var window: NSWindow!
   private var table: NSTableView!
+  private var keepSeg: NSSegmentedControl!
   private let onConfirm: ([String]) -> Void
   private let onCancel: () -> Void
 
@@ -77,8 +79,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   private func build() {
-    let width: CGFloat = 620
-    let height: CGFloat = 520
+    let width: CGFloat = 640
+    let height: CGFloat = 560
     let rect = NSRect(x: 0, y: 0, width: width, height: height)
     window = NSWindow(
       contentRect: rect,
@@ -127,10 +129,23 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     subtitle.font = .systemFont(ofSize: 12, weight: .regular)
     subtitle.textColor = .secondaryLabelColor
     subtitle.maximumNumberOfLines = 2
-    subtitle.frame = NSRect(x: 20, y: height - 88, width: width - 40, height: 40)
+    subtitle.frame = NSRect(x: 20, y: height - 78, width: width - 40, height: 32)
     content.addSubview(subtitle)
 
-    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: width - 32, height: height - 156))
+    let policyLabel = NSTextField(labelWithString: L("dup.policy"))
+    policyLabel.font = .systemFont(ofSize: 12, weight: .medium)
+    policyLabel.frame = NSRect(x: 20, y: height - 112, width: 72, height: 24)
+    content.addSubview(policyLabel)
+
+    keepSeg = NSSegmentedControl(labels: [L("dup.keepOlderBtn"), L("dup.keepNewerBtn")], trackingMode: .selectOne, target: self, action: #selector(keepPolicyChanged(_:)))
+    keepSeg.selectedSegment = 0
+    keepSeg.frame = NSRect(x: 92, y: height - 114, width: 220, height: 28)
+    if #available(macOS 11.0, *) {
+      keepSeg.controlSize = .regular
+    }
+    content.addSubview(keepSeg)
+
+    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: width - 32, height: height - 180))
     scroll.hasVerticalScroller = true
     scroll.hasHorizontalScroller = false
     scroll.autohidesScrollers = true
@@ -204,6 +219,21 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     return b
   }
 
+  @objc private func keepPolicyChanged(_ sender: NSSegmentedControl) {
+    let policy: DuplicateKeepPolicy = sender.selectedSegment == 1 ? .newer : .older
+    keepDuplicates = policy
+    let safeSel = Dictionary(uniqueKeysWithValues: rows.filter { $0.risk != "risky" }.map { ($0.id, $0.selected) })
+    var rebuilt = AppCleaner.rebuildPanelRows(keepDuplicates: policy)
+    for i in rebuilt.indices {
+      if let on = safeSel[rebuilt[i].id] {
+        rebuilt[i].selected = on
+      }
+    }
+    rows = rebuilt
+    expanded.insert("duplicates")
+    table.reloadData()
+  }
+
   @objc private func selectSafe() {
     for i in rows.indices { rows[i].selected = rows[i].risk != "risky" }
     table.reloadData()
@@ -211,13 +241,29 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   @objc private func selectAllItems() {
     for i in rows.indices { rows[i].selected = true }
-    // Expand risky groups so selection is visible
     for g in Self.riskyOrder { expanded.insert(g) }
     table.reloadData()
   }
 
   @objc private func selectNone() {
     for i in rows.indices { rows[i].selected = false }
+    table.reloadData()
+  }
+
+  @objc private func selectGroupAll(_ sender: NSButton) {
+    let group = sender.identifier?.rawValue ?? ""
+    selectAll(in: group)
+  }
+
+  private func selectAll(in group: String) {
+    let indices: [Int]
+    if group == "safe" {
+      indices = rows.indices.filter { rows[$0].risk != "risky" }
+    } else {
+      indices = rows.indices.filter { rows[$0].group == group }
+    }
+    for i in indices { rows[i].selected = true }
+    expanded.insert(group)
     table.reloadData()
   }
 
@@ -266,13 +312,17 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       systemSymbolName: open ? "chevron.down" : "chevron.right",
       accessibilityDescription: nil
     )
-    chevron.tag = group.hashValue
     chevron.target = self
     chevron.action = #selector(toggleExpand(_:))
     chevron.identifier = NSUserInterfaceItemIdentifier(group)
     cell.addSubview(chevron)
 
-    let selectedInGroup = rows.indices.filter { rows[$0].group == group || (group == "safe" && rows[$0].risk != "risky") }
+    let selectedInGroup: [Int]
+    if group == "safe" {
+      selectedInGroup = rows.indices.filter { rows[$0].risk != "risky" }
+    } else {
+      selectedInGroup = rows.indices.filter { rows[$0].group == group }
+    }
     let allOn = !selectedInGroup.isEmpty && selectedInGroup.allSatisfy { rows[$0].selected }
     let someOn = selectedInGroup.contains { rows[$0].selected }
     let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleGroup(_:)))
@@ -287,8 +337,16 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     let label = NSTextField(labelWithString: "\(title)  ·  \(String(format: L("items"), count))")
     label.font = .systemFont(ofSize: 13, weight: .semibold)
     label.textColor = risky ? .systemOrange : .labelColor
-    label.frame = NSRect(x: 54, y: 9, width: width - 170, height: 18)
+    label.frame = NSRect(x: 54, y: 9, width: max(120, width - 280), height: 18)
     cell.addSubview(label)
+
+    let allBtn = NSButton(title: L("groupSelectAll"), target: self, action: #selector(selectGroupAll(_:)))
+    allBtn.bezelStyle = .rounded
+    allBtn.controlSize = .small
+    allBtn.font = .systemFont(ofSize: 11, weight: .medium)
+    allBtn.identifier = NSUserInterfaceItemIdentifier(group)
+    allBtn.frame = NSRect(x: width - 198, y: 6, width: 78, height: 24)
+    cell.addSubview(allBtn)
 
     let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(size))
     sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
@@ -296,7 +354,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     sizeField.frame = NSRect(x: width - 110, y: 9, width: 96, height: 18)
     cell.addSubview(sizeField)
 
-    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: width - 170, height: 36))
+    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: max(80, width - 280), height: 36))
     hit.isBordered = false
     hit.title = ""
     hit.identifier = NSUserInterfaceItemIdentifier(group)
