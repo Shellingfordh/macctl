@@ -245,24 +245,6 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     table.reloadData()
   }
 
-  @objc private func selectGroupAll(_ sender: NSButton) {
-    let group = sender.identifier?.rawValue ?? ""
-    guard group != "duplicates" else { return }
-    selectAll(in: group)
-  }
-
-  private func selectAll(in group: String) {
-    let indices: [Int]
-    if group == "safe" {
-      indices = rows.indices.filter { rows[$0].risk != "risky" }
-    } else {
-      indices = rows.indices.filter { rows[$0].group == group }
-    }
-    for i in indices { rows[i].selected = true }
-    expanded.insert(group)
-    table.reloadData()
-  }
-
   @objc private func cancelTap() {
     window.close()
     onCancel()
@@ -278,7 +260,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
     switch lines()[row] {
-    case .header: return 36
+    case .header(let group, _, _, _, _):
+      return group == "duplicates" ? 40 : 36
     case .item(let i): return rows[i].subtitle.isEmpty ? 36 : 46
     }
   }
@@ -295,13 +278,14 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   private func headerCell(group: String, title: String, count: Int, size: Int64, risky: Bool, width: CGFloat) -> NSView {
-    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 36))
+    let headerH: CGFloat = group == "duplicates" ? 40 : 36
+    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: headerH))
     cell.wantsLayer = true
     cell.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(risky ? 0.08 : 0.06).cgColor
     cell.layer?.cornerRadius = 6
 
     let open = expanded.contains(group)
-    let chevron = NSButton(frame: NSRect(x: 6, y: 7, width: 22, height: 22))
+    let chevron = NSButton(frame: NSRect(x: 6, y: (headerH - 22) / 2, width: 22, height: 22))
     chevron.bezelStyle = .inline
     chevron.isBordered = false
     chevron.image = NSImage(
@@ -327,17 +311,20 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     else if someOn { check.state = .mixed }
     else { check.state = .off }
     check.identifier = NSUserInterfaceItemIdentifier(group)
-    check.frame = NSRect(x: 30, y: 8, width: 20, height: 20)
+    check.frame = NSRect(x: 30, y: (headerH - 20) / 2, width: 20, height: 20)
     cell.addSubview(check)
 
-    let actionWidth: CGFloat = group == "duplicates" ? 148 : 78
+    // Duplicates only: wide Delete newer/older (that selects deletes). Others: checkbox is enough — no Select all.
+    let segW: CGFloat = group == "duplicates" ? 210 : 0
+    let sizeW: CGFloat = 88
     let label = NSTextField(labelWithString: "\(title)  ·  \(String(format: L("items"), count))")
     label.font = .systemFont(ofSize: 13, weight: .semibold)
     label.textColor = risky ? .systemOrange : .labelColor
-    label.frame = NSRect(x: 54, y: 9, width: max(100, width - 130 - actionWidth), height: 18)
+    label.lineBreakMode = .byTruncatingTail
+    let labelW = max(80, width - 54 - 12 - (segW > 0 ? segW + 8 : 0) - sizeW - 8)
+    label.frame = NSRect(x: 54, y: (headerH - 18) / 2, width: labelW, height: 18)
     cell.addSubview(label)
 
-    // Same slot: duplicates → 删较新/删较旧 (selects what to delete); others → 全选本组
     if group == "duplicates" {
       let seg = NSSegmentedControl(
         labels: [L("dup.deleteNewerBtn"), L("dup.deleteOlderBtn")],
@@ -346,27 +333,23 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
         action: #selector(duplicateDeletePolicy(_:))
       )
       seg.segmentStyle = .rounded
-      seg.controlSize = .small
+      seg.controlSize = .regular
+      seg.font = .systemFont(ofSize: 12, weight: .medium)
       seg.selectedSegment = keepDuplicates == .older ? 0 : 1
-      seg.frame = NSRect(x: width - 110 - actionWidth, y: 6, width: actionWidth, height: 24)
+      // Equal wide segments so labels aren’t clipped
+      seg.setWidth(102, forSegment: 0)
+      seg.setWidth(102, forSegment: 1)
+      seg.frame = NSRect(x: width - sizeW - 8 - segW, y: (headerH - 28) / 2, width: segW, height: 28)
       cell.addSubview(seg)
-    } else {
-      let allBtn = NSButton(title: L("groupSelectAll"), target: self, action: #selector(selectGroupAll(_:)))
-      allBtn.bezelStyle = .rounded
-      allBtn.controlSize = .small
-      allBtn.font = .systemFont(ofSize: 11, weight: .medium)
-      allBtn.identifier = NSUserInterfaceItemIdentifier(group)
-      allBtn.frame = NSRect(x: width - 110 - actionWidth, y: 6, width: actionWidth, height: 24)
-      cell.addSubview(allBtn)
     }
 
     let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(size))
     sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     sizeField.alignment = .right
-    sizeField.frame = NSRect(x: width - 110, y: 9, width: 96, height: 18)
+    sizeField.frame = NSRect(x: width - sizeW - 4, y: (headerH - 18) / 2, width: sizeW, height: 18)
     cell.addSubview(sizeField)
 
-    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: max(80, width - 130 - actionWidth), height: 36))
+    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: labelW, height: headerH))
     hit.isBordered = false
     hit.title = ""
     hit.identifier = NSUserInterfaceItemIdentifier(group)

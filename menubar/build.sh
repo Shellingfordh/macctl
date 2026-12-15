@@ -54,8 +54,8 @@ fi
 # Self-contained CLI inside the app (separate from Terminal install.sh CLI)
 bash "$ROOT/bundle-cli.sh" "$OUT"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.2.19" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.2.19" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.2.20" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.2.20" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
 # Stable ad-hoc signature so Files & Folders TCC sticks better across launches
 codesign --force --deep --sign - "$OUT" 2>/dev/null || true
