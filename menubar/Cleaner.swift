@@ -27,8 +27,14 @@ enum AppCleaner {
     ([home] + parts).joined(separator: "/")
   }
 
-  static let menuCategories: [String] = [
+  /// Quick Clean only — safe/moderate, fast, no risky / no Desktop-Downloads walk.
+  static let quickCategories: [String] = [
     "trash", "temp", "finder", "browser", "user-cache", "user-logs", "homebrew",
+  ]
+
+  /// Clean… panel also offers these risky groups (default unchecked).
+  static let riskyCategories: [String] = [
+    "large-files", "duplicates", "installer", "ios-backups",
   ]
 
   static func categoryTitle(_ id: String) -> String {
@@ -40,18 +46,33 @@ enum AppCleaner {
     case "user-cache": return L("cat.user-cache")
     case "user-logs": return L("cat.user-logs")
     case "homebrew": return L("cat.homebrew")
+    case "large-files": return L("cat.large-files")
+    case "duplicates": return L("cat.duplicates")
+    case "installer": return L("cat.installer")
+    case "ios-backups": return L("cat.ios-backups")
     default: return id
     }
   }
 
   /// Fast path for menu Quick Clean: exist-check only, no `du`, parallel delete.
   static func runQuickClean() -> Result {
-    let items = collect(ids: menuCategories, measure: false)
+    let items = collect(ids: quickCategories, measure: false)
     return delete(items, parallel: true)
   }
 
+  /// Clean… picker: safe category aggregates + risky per-file rows (large files desc, dupes, …).
+  static func scanForCleanPanel() -> [CatRow] {
+    var rows: [CatRow] = []
+    rows += scanCategories(quickCategories)
+    rows += scanLargeFileRows(minBytes: 500 * 1024 * 1024, limit: 40)
+    rows += scanDuplicateRows()
+    rows += scanInstallerRows(olderThanDays: 30)
+    rows += scanIosBackupRows()
+    return rows
+  }
+
   /// Picker scan — measure sizes in parallel with a short `du` timeout.
-  static func scanCategories(_ ids: [String] = menuCategories) -> [CatRow] {
+  static func scanCategories(_ ids: [String]) -> [CatRow] {
     let items = collect(ids: ids, measure: true)
     var byCat: [String: (size: Int64, count: Int, risk: String)] = [:]
     for i in items {
@@ -65,7 +86,7 @@ enum AppCleaner {
       return CatRow(
         id: id,
         name: categoryTitle(id),
-        group: "",
+        group: id,
         risk: row.risk,
         count: row.count,
         size: row.size,
@@ -76,6 +97,26 @@ enum AppCleaner {
 
   static func items(forCategoryIds ids: [String], measure: Bool = true) -> [Item] {
     collect(ids: ids, measure: measure)
+  }
+
+  /// Resolve Clean panel selection → delete targets (categories + individual files).
+  static func items(forSelection ids: [String], rows: [CatRow]) -> [Item] {
+    let catIds = ids.filter { !$0.hasPrefix("path:") }
+    var out = collect(ids: catIds, measure: false)
+    let rowById = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+    for id in ids where id.hasPrefix("path:") {
+      let path = String(id.dropFirst(5))
+      let meta = rowById[id]
+      out.append(Item(
+        path: path,
+        size: meta?.size ?? 0,
+        category: meta?.group ?? "large-files",
+        name: meta?.name ?? (path as NSString).lastPathComponent,
+        emptyOnly: false,
+        risk: meta?.risk ?? "risky"
+      ))
+    }
+    return out
   }
 
   static func delete(_ items: [Item], parallel: Bool = true) -> Result {
@@ -192,6 +233,124 @@ enum AppCleaner {
       return String(format: L("cleanSummaryOk"), r.ok, freed)
     }
     return String(format: L("cleanSummaryPartial"), r.ok, freed, r.failed)
+  }
+
+  // MARK: - Risky scans (Clean… only; may touch Downloads — TCC once on MacctlMenu)
+
+  private static func scanLargeFileRows(minBytes: Int64, limit: Int) -> [CatRow] {
+    let roots = [
+      p("Downloads"), p("Desktop"), p("Documents"), p("Movies"),
+    ]
+    var found: [(path: String, name: String, size: Int64)] = []
+    let fm = FileManager.default
+    for root in roots {
+      guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
+      for name in names {
+        let path = (root as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
+        let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+        if size >= minBytes {
+          found.append((path, name, size))
+        }
+      }
+    }
+    found.sort { $0.size > $1.size }
+    return found.prefix(limit).map { f in
+      CatRow(
+        id: "path:\(f.path)",
+        name: "\(L("cat.large-files")) · \(f.name)",
+        group: "large-files",
+        risk: "risky",
+        count: 1,
+        size: f.size,
+        selected: false
+      )
+    }
+  }
+
+  private static func scanDuplicateRows() -> [CatRow] {
+    let root = p("Downloads")
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+    var map: [String: [(path: String, name: String, size: Int64)]] = [:]
+    for name in names {
+      let path = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
+      let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+      if size < 1024 * 1024 { continue }
+      let key = "\(name.lowercased())::\(size)"
+      map[key, default: []].append((path, name, size))
+    }
+    var rows: [CatRow] = []
+    for (_, group) in map where group.count > 1 {
+      // Keep first; offer the rest for deletion
+      for extra in group.dropFirst() {
+        rows.append(CatRow(
+          id: "path:\(extra.path)",
+          name: "\(L("cat.duplicates")) · \(extra.name)",
+          group: "duplicates",
+          risk: "risky",
+          count: 1,
+          size: extra.size,
+          selected: false
+        ))
+      }
+    }
+    return rows.sorted { $0.size > $1.size }.prefix(40).map { $0 }
+  }
+
+  private static func scanInstallerRows(olderThanDays: Int) -> [CatRow] {
+    let root = p("Downloads")
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+    let cutoff = Date().addingTimeInterval(-TimeInterval(olderThanDays * 86400))
+    let exts: Set<String> = ["dmg", "pkg", "zip", "iso"]
+    var rows: [CatRow] = []
+    for name in names {
+      let ext = (name as NSString).pathExtension.lowercased()
+      guard exts.contains(ext) else { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+            let size = (attrs[.size] as? NSNumber)?.int64Value,
+            let mtime = attrs[.modificationDate] as? Date,
+            mtime < cutoff else { continue }
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
+      rows.append(CatRow(
+        id: "path:\(path)",
+        name: "\(L("cat.installer")) · \(name)",
+        group: "installer",
+        risk: "risky",
+        count: 1,
+        size: size,
+        selected: false
+      ))
+    }
+    return rows.sorted { $0.size > $1.size }.prefix(30).map { $0 }
+  }
+
+  private static func scanIosBackupRows() -> [CatRow] {
+    let root = p("Library", "Application Support", "MobileSync", "Backup")
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+    var rows: [CatRow] = []
+    for name in names {
+      let path = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      let size = directorySize(path, timeoutSeconds: 3)
+      if size <= 0 { continue }
+      let short = name.count > 12 ? String(name.prefix(12)) + "…" : name
+      rows.append(CatRow(
+        id: "path:\(path)",
+        name: "\(L("cat.ios-backups")) · \(short)",
+        group: "ios-backups",
+        risk: "risky",
+        count: 1,
+        size: size,
+        selected: false
+      ))
+    }
+    return rows.sorted { $0.size > $1.size }
   }
 
   // MARK: - Collect

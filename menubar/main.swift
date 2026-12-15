@@ -6,6 +6,7 @@ private let launchAgentLabel = "com.shellingfordh.macctl.menubar"
 private let launchAgentPath = NSHomeDirectory() + "/Library/LaunchAgents/\(launchAgentLabel).plist"
 
 struct CatRow {
+  /// Category id (e.g. `trash`) or `path:/absolute/file` for per-file risky rows.
   let id: String
   let name: String
   let group: String
@@ -13,6 +14,11 @@ struct CatRow {
   let count: Int
   let size: Int64
   var selected: Bool
+  /// Single-file target when id is `path:…`
+  var filePath: String? {
+    if id.hasPrefix("path:") { return String(id.dropFirst(5)) }
+    return nil
+  }
 }
 
 final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
@@ -289,7 +295,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(.separator())
 
     // Clean = pick sensitive categories; Quick clean = safe defaults, no confirm
-    menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "trash"))
+    // Clean… = pick incl. risky (large files / dupes). Quick = safe defaults, no prompt.
+    menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
@@ -409,17 +416,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
+  // (Clean… is the selective / risky path — see runCleanFlow)
+
   private static func looksLikePermissionError(_ s: String) -> Bool {
     let t = s.lowercased()
     return t.contains("eacces") || t.contains("eperm") || t.contains("permission")
       || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
-  /// Clean with category picker — native scan/delete only (no Node → no repeat file prompts).
+  /// Clean… = selective, includes risky (large files desc / duplicates / installers / iOS backups).
   @objc private func runCleanFlow() {
     setBusy(true)
+    statusItem.button?.title = " " + L("scanning")
     DispatchQueue.global(qos: .userInitiated).async {
-      let rows = AppCleaner.scanCategories()
+      let rows = AppCleaner.scanForCleanPanel()
       DispatchQueue.main.async {
         self.setBusy(false)
         guard !rows.isEmpty else {
@@ -439,10 +449,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private func confirmAndClean(ids: [String], rows: [CatRow]) {
     cleanPanel = nil
     guard !ids.isEmpty else { return }
-    let size = rows.filter { ids.contains($0.id) }.reduce(Int64(0)) { $0 + $1.size }
+    let selected = rows.filter { ids.contains($0.id) }
+    let size = selected.reduce(Int64(0)) { $0 + $1.size }
+    let riskyCount = selected.filter { $0.risk == "risky" }.count
     let a = NSAlert()
     a.messageText = L("confirm")
-    a.informativeText = String(format: L("confirmDetail"), ids.count, Self.formatBytes(size))
+    var detail = String(format: L("confirmDetail"), ids.count, Self.formatBytes(size))
+    if riskyCount > 0 {
+      detail += "\n\n" + String(format: L("confirmRisky"), riskyCount)
+    }
+    a.informativeText = detail
     a.alertStyle = .warning
     a.addButton(withTitle: L("delete"))
     a.addButton(withTitle: L("cancel"))
@@ -451,10 +467,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
-      let items = AppCleaner.items(forCategoryIds: ids)
+      let items = AppCleaner.items(forSelection: ids, rows: rows)
       let outcome: (ok: Bool, text: String) = {
         if items.isEmpty { return (true, L("nothing")) }
-        let r = AppCleaner.delete(items)
+        let r = AppCleaner.delete(items, parallel: true)
         return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
       }()
       DispatchQueue.main.async {

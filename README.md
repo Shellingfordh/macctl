@@ -107,7 +107,8 @@ macctl
 
 - User folders only by default — never `/System`
 - Risky categories need `--risky` or explicit selection in the app
-- Menu bar Clean keeps category checkboxes; Quick clean uses safe defaults with no confirm
+- **Quick clean (safe)** — caches/trash/logs only, no confirm, fast
+- **Clean…** — same safe items plus risky picks (large files newest-first, duplicates, old installers, iOS backups); risky rows default unchecked
 
 ---
 
