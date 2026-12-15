@@ -31,7 +31,6 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   private var keepDuplicates: DuplicateKeepPolicy = .older
   private var window: NSWindow!
   private var table: NSTableView!
-  private var keepSeg: NSSegmentedControl!
   private let onConfirm: ([String]) -> Void
   private let onCancel: () -> Void
 
@@ -40,7 +39,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     case item(rowIndex: Int)
   }
 
-  private static let riskyOrder = ["large-files", "duplicates", "installer", "ios-backups"]
+  /// Duplicates first among risky groups.
+  private static let riskyOrder = ["duplicates", "large-files", "installer", "ios-backups"]
 
   init(rows: [CatRow], onConfirm: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
     self.rows = rows
@@ -80,7 +80,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   private func build() {
     let width: CGFloat = 640
-    let height: CGFloat = 560
+    let height: CGFloat = 520
     let rect = NSRect(x: 0, y: 0, width: width, height: height)
     window = NSWindow(
       contentRect: rect,
@@ -129,23 +129,10 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     subtitle.font = .systemFont(ofSize: 12, weight: .regular)
     subtitle.textColor = .secondaryLabelColor
     subtitle.maximumNumberOfLines = 2
-    subtitle.frame = NSRect(x: 20, y: height - 78, width: width - 40, height: 32)
+    subtitle.frame = NSRect(x: 20, y: height - 88, width: width - 40, height: 40)
     content.addSubview(subtitle)
 
-    let policyLabel = NSTextField(labelWithString: L("dup.policy"))
-    policyLabel.font = .systemFont(ofSize: 12, weight: .medium)
-    policyLabel.frame = NSRect(x: 20, y: height - 112, width: 72, height: 24)
-    content.addSubview(policyLabel)
-
-    keepSeg = NSSegmentedControl(labels: [L("dup.keepOlderBtn"), L("dup.keepNewerBtn")], trackingMode: .selectOne, target: self, action: #selector(keepPolicyChanged(_:)))
-    keepSeg.selectedSegment = 0
-    keepSeg.frame = NSRect(x: 92, y: height - 114, width: 220, height: 28)
-    if #available(macOS 11.0, *) {
-      keepSeg.controlSize = .regular
-    }
-    content.addSubview(keepSeg)
-
-    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: width - 32, height: height - 180))
+    let scroll = NSScrollView(frame: NSRect(x: 16, y: 56, width: width - 32, height: height - 156))
     scroll.hasVerticalScroller = true
     scroll.hasHorizontalScroller = false
     scroll.autohidesScrollers = true
@@ -219,13 +206,21 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     return b
   }
 
-  @objc private func keepPolicyChanged(_ sender: NSSegmentedControl) {
+  /// Segment on duplicates header: 0 = delete newer (keep older), 1 = delete older (keep newer).
+  /// Choosing it rebuilds the list and selects all duplicate delete-candidates (that IS the “select all”).
+  @objc private func duplicateDeletePolicy(_ sender: NSSegmentedControl) {
     let policy: DuplicateKeepPolicy = sender.selectedSegment == 1 ? .newer : .older
+    applyDuplicateDeletePolicy(policy)
+  }
+
+  private func applyDuplicateDeletePolicy(_ policy: DuplicateKeepPolicy) {
     keepDuplicates = policy
-    let safeSel = Dictionary(uniqueKeysWithValues: rows.filter { $0.risk != "risky" }.map { ($0.id, $0.selected) })
+    let otherSel = Dictionary(uniqueKeysWithValues: rows.filter { $0.group != "duplicates" }.map { ($0.id, $0.selected) })
     var rebuilt = AppCleaner.rebuildPanelRows(keepDuplicates: policy)
     for i in rebuilt.indices {
-      if let on = safeSel[rebuilt[i].id] {
+      if rebuilt[i].group == "duplicates" {
+        rebuilt[i].selected = true
+      } else if let on = otherSel[rebuilt[i].id] {
         rebuilt[i].selected = on
       }
     }
@@ -252,6 +247,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   @objc private func selectGroupAll(_ sender: NSButton) {
     let group = sender.identifier?.rawValue ?? ""
+    guard group != "duplicates" else { return }
     selectAll(in: group)
   }
 
@@ -334,19 +330,35 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     check.frame = NSRect(x: 30, y: 8, width: 20, height: 20)
     cell.addSubview(check)
 
+    let actionWidth: CGFloat = group == "duplicates" ? 148 : 78
     let label = NSTextField(labelWithString: "\(title)  ·  \(String(format: L("items"), count))")
     label.font = .systemFont(ofSize: 13, weight: .semibold)
     label.textColor = risky ? .systemOrange : .labelColor
-    label.frame = NSRect(x: 54, y: 9, width: max(120, width - 280), height: 18)
+    label.frame = NSRect(x: 54, y: 9, width: max(100, width - 130 - actionWidth), height: 18)
     cell.addSubview(label)
 
-    let allBtn = NSButton(title: L("groupSelectAll"), target: self, action: #selector(selectGroupAll(_:)))
-    allBtn.bezelStyle = .rounded
-    allBtn.controlSize = .small
-    allBtn.font = .systemFont(ofSize: 11, weight: .medium)
-    allBtn.identifier = NSUserInterfaceItemIdentifier(group)
-    allBtn.frame = NSRect(x: width - 198, y: 6, width: 78, height: 24)
-    cell.addSubview(allBtn)
+    // Same slot: duplicates → 删较新/删较旧 (selects what to delete); others → 全选本组
+    if group == "duplicates" {
+      let seg = NSSegmentedControl(
+        labels: [L("dup.deleteNewerBtn"), L("dup.deleteOlderBtn")],
+        trackingMode: .selectOne,
+        target: self,
+        action: #selector(duplicateDeletePolicy(_:))
+      )
+      seg.segmentStyle = .rounded
+      seg.controlSize = .small
+      seg.selectedSegment = keepDuplicates == .older ? 0 : 1
+      seg.frame = NSRect(x: width - 110 - actionWidth, y: 6, width: actionWidth, height: 24)
+      cell.addSubview(seg)
+    } else {
+      let allBtn = NSButton(title: L("groupSelectAll"), target: self, action: #selector(selectGroupAll(_:)))
+      allBtn.bezelStyle = .rounded
+      allBtn.controlSize = .small
+      allBtn.font = .systemFont(ofSize: 11, weight: .medium)
+      allBtn.identifier = NSUserInterfaceItemIdentifier(group)
+      allBtn.frame = NSRect(x: width - 110 - actionWidth, y: 6, width: actionWidth, height: 24)
+      cell.addSubview(allBtn)
+    }
 
     let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(size))
     sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
@@ -354,7 +366,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     sizeField.frame = NSRect(x: width - 110, y: 9, width: 96, height: 18)
     cell.addSubview(sizeField)
 
-    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: max(80, width - 280), height: 36))
+    let hit = NSButton(frame: NSRect(x: 54, y: 0, width: max(80, width - 130 - actionWidth), height: 36))
     hit.isBordered = false
     hit.title = ""
     hit.identifier = NSUserInterfaceItemIdentifier(group)
