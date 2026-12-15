@@ -421,21 +421,28 @@ enum AppCleaner {
     func emitExtras(
       _ group: [(path: String, name: String, size: Int64, modified: Date, folder: String)]
     ) {
-      // Keep oldest copy; list the rest for deletion
+      // Keep OLDEST (by mtime); list NEWER copies as delete candidates
       let sorted = group.sorted { $0.modified < $1.modified }
       guard sorted.count > 1 else { return }
-      let keepName = sorted[0].name
+      let keep = sorted[0]
       for extra in sorted.dropFirst() {
         guard listed.insert(extra.path).inserted else { continue }
+        let keepLabel = "\(keep.folder)/\(keep.name)"
         rows.append(CatRow(
           id: "path:\(extra.path)",
-          name: extra.name,
+          name: "\(L("dup.deleteThis")) · \(extra.name)",
           group: "duplicates",
           risk: "risky",
           count: 1,
           size: extra.size,
           selected: false,
-          subtitle: "\(L("cat.duplicates")) · \(extra.folder) · \(formatDay(extra.modified)) · vs \(keepName)",
+          subtitle: String(
+            format: L("dup.subtitle"),
+            extra.folder,
+            formatDay(extra.modified),
+            keepLabel,
+            formatDay(keep.modified)
+          ),
           modified: extra.modified
         ))
       }
