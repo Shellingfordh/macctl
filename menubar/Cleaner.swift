@@ -142,17 +142,45 @@ enum AppCleaner {
   /// Clean… = safe + risky across Downloads/Desktop/Documents/Movies + iOS backups.
   static func scanForCleanPanel() -> [CatRow] {
     let roots = userFolderRoots()
+    let files = enumerateUserFiles(in: roots, maxDepth: 2)
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
-    rows += scanLargeFileRows(in: roots, minBytes: 500 * 1024 * 1024, limit: 50)
-    for root in roots {
-      rows += scanDuplicateRows(in: root)
-      rows += scanInstallerRows(in: root, olderThanDays: 30)
-    }
+    // Duplicates first (cross-folder). Large-files skip those paths so dupes aren't hidden.
+    let dupes = scanDuplicateRows(from: files, limit: 60)
+    let dupePaths = Set(dupes.compactMap(\.filePath))
+    rows += dupes
+    rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: dupePaths)
+    rows += scanInstallerRows(from: files, olderThanDays: 30, limit: 40)
     rows += scanIosBackupRows()
-    // Dedupe by path id
     var seen = Set<String>()
     return rows.filter { seen.insert($0.id).inserted }
+  }
+
+  /// Shallow walk of user folders (depth 0 = root files, 1 = one subfolder, …).
+  private static func enumerateUserFiles(in roots: [String], maxDepth: Int) -> [(path: String, name: String, size: Int64, modified: Date, folder: String)] {
+    var out: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
+    let fm = FileManager.default
+    func walk(_ dir: String, folder: String, depth: Int) {
+      guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
+      for name in names {
+        if name.hasPrefix(".") { continue }
+        let path = (dir as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+        if isDir.boolValue {
+          if depth < maxDepth { walk(path, folder: folder, depth: depth + 1) }
+          continue
+        }
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value else { continue }
+        let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
+        out.append((path, name, size, mtime, folder))
+      }
+    }
+    for root in roots {
+      walk(root, folder: folderLabel(root), depth: 0)
+    }
+    return out
   }
 
   private static func volumeFreeBytes() -> UInt64 {
@@ -344,56 +372,61 @@ enum AppCleaner {
 
   // MARK: - Risky scans (Clean… — system TCC on first access)
 
-  private static func scanLargeFileRows(in roots: [String], minBytes: Int64, limit: Int) -> [CatRow] {
-    var found: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
-    let fm = FileManager.default
-    for root in roots {
-      guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
-      for name in names {
-        let path = (root as NSString).appendingPathComponent(name)
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-        guard let attrs = try? fm.attributesOfItem(atPath: path),
-              let size = (attrs[.size] as? NSNumber)?.int64Value,
-              size >= minBytes else { continue }
-        let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
-        found.append((path, name, size, mtime, folderLabel(root)))
+  private static func scanLargeFileRows(
+    from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    minBytes: Int64,
+    limit: Int,
+    excluding: Set<String>
+  ) -> [CatRow] {
+    files
+      .filter { $0.size >= minBytes && !excluding.contains($0.path) }
+      .sorted { $0.size > $1.size }
+      .prefix(limit)
+      .map { f in
+        CatRow(
+          id: "path:\(f.path)",
+          name: f.name,
+          group: "large-files",
+          risk: "risky",
+          count: 1,
+          size: f.size,
+          selected: false,
+          subtitle: "\(L("cat.large-files")) · \(f.folder) · \(formatDay(f.modified))",
+          modified: f.modified
+        )
       }
-    }
-    found.sort { $0.size > $1.size }
-    return found.prefix(limit).map { f in
-      CatRow(
-        id: "path:\(f.path)",
-        name: f.name,
-        group: "large-files",
-        risk: "risky",
-        count: 1,
-        size: f.size,
-        selected: false,
-        subtitle: "\(L("cat.large-files")) · \(f.folder) · \(formatDay(f.modified))",
-        modified: f.modified
-      )
-    }
   }
 
-  private static func scanDuplicateRows(in root: String) -> [CatRow] {
-    guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
-    var map: [String: [(path: String, name: String, size: Int64, modified: Date)]] = [:]
-    for name in names {
-      let path = (root as NSString).appendingPathComponent(name)
-      var isDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-      guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-            let size = (attrs[.size] as? NSNumber)?.int64Value,
-            size >= 1024 * 1024 else { continue }
-      let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
-      let key = "\(name.lowercased())::\(size)"
-      map[key, default: []].append((path, name, size, mtime))
+  /// Cross-folder duplicates: same name+size, or same size+ext for ≥10MB (e.g. copy with new name).
+  private static func scanDuplicateRows(
+    from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    limit: Int
+  ) -> [CatRow] {
+    let candidates = files.filter { $0.size >= 512 * 1024 } // ≥512KB
+    var byNameSize: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
+    var bySizeExt: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
+    for f in candidates {
+      let ns = "\(f.name.lowercased())|\(f.size)"
+      byNameSize[ns, default: []].append(f)
+      if f.size >= 10 * 1024 * 1024 {
+        let ext = (f.name as NSString).pathExtension.lowercased()
+        let se = "\(f.size)|\(ext)"
+        bySizeExt[se, default: []].append(f)
+      }
     }
+
+    var listed = Set<String>()
     var rows: [CatRow] = []
-    let folder = folderLabel(root)
-    for (_, group) in map where group.count > 1 {
-      for extra in group.dropFirst() {
+
+    func emitExtras(
+      _ group: [(path: String, name: String, size: Int64, modified: Date, folder: String)]
+    ) {
+      // Keep oldest copy; list the rest for deletion
+      let sorted = group.sorted { $0.modified < $1.modified }
+      guard sorted.count > 1 else { return }
+      let keepName = sorted[0].name
+      for extra in sorted.dropFirst() {
+        guard listed.insert(extra.path).inserted else { continue }
         rows.append(CatRow(
           id: "path:\(extra.path)",
           name: extra.name,
@@ -402,43 +435,48 @@ enum AppCleaner {
           count: 1,
           size: extra.size,
           selected: false,
-          subtitle: "\(L("cat.duplicates")) · \(folder) · \(formatDay(extra.modified))",
+          subtitle: "\(L("cat.duplicates")) · \(extra.folder) · \(formatDay(extra.modified)) · vs \(keepName)",
           modified: extra.modified
         ))
       }
     }
-    return rows.sorted { $0.size > $1.size }.prefix(40).map { $0 }
+
+    for (_, group) in byNameSize where Set(group.map(\.path)).count > 1 {
+      emitExtras(group)
+    }
+    for (_, group) in bySizeExt where Set(group.map(\.path)).count > 1 {
+      emitExtras(group) // skips paths already listed via name+size
+    }
+
+    return rows.sorted { $0.size > $1.size }.prefix(limit).map { $0 }
   }
 
-  private static func scanInstallerRows(in root: String, olderThanDays: Int) -> [CatRow] {
-    guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+  private static func scanInstallerRows(
+    from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    olderThanDays: Int,
+    limit: Int
+  ) -> [CatRow] {
     let cutoff = Date().addingTimeInterval(-TimeInterval(olderThanDays * 86400))
     let exts: Set<String> = ["dmg", "pkg", "zip", "iso"]
-    var rows: [CatRow] = []
-    let folder = folderLabel(root)
-    for name in names {
-      let ext = (name as NSString).pathExtension.lowercased()
-      guard exts.contains(ext) else { continue }
-      let path = (root as NSString).appendingPathComponent(name)
-      guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-            let size = (attrs[.size] as? NSNumber)?.int64Value,
-            let mtime = attrs[.modificationDate] as? Date,
-            mtime < cutoff else { continue }
-      var isDir: ObjCBool = false
-      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
-      rows.append(CatRow(
-        id: "path:\(path)",
-        name: name,
-        group: "installer",
-        risk: "risky",
-        count: 1,
-        size: size,
-        selected: false,
-        subtitle: "\(L("cat.installer")) · \(folder) · \(formatDay(mtime))",
-        modified: mtime
-      ))
-    }
-    return rows.sorted { $0.size > $1.size }.prefix(30).map { $0 }
+    return files
+      .filter {
+        exts.contains(($0.name as NSString).pathExtension.lowercased()) && $0.modified < cutoff
+      }
+      .sorted { $0.size > $1.size }
+      .prefix(limit)
+      .map { f in
+        CatRow(
+          id: "path:\(f.path)",
+          name: f.name,
+          group: "installer",
+          risk: "risky",
+          count: 1,
+          size: f.size,
+          selected: false,
+          subtitle: "\(L("cat.installer")) · \(f.folder) · \(formatDay(f.modified))",
+          modified: f.modified
+        )
+      }
   }
 
   private static func scanIosBackupRows() -> [CatRow] {
