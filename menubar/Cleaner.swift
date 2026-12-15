@@ -2,39 +2,53 @@ import AppKit
 import Foundation
 
 /**
- Persist Downloads access with a security-scoped bookmark so Clean does not
- re-prompt Files & Folders every click (ad-hoc rebuilds still benefit within a session).
+ One-time folder grant for Clean’s risky scans (Downloads / Desktop / Documents / Movies).
+ Security-scoped bookmark → later Cleans reuse it; no re-prompt every click.
  */
 enum FolderAccess {
-  private static let bookmarkKey = "macctl.downloadsBookmark"
+  private static let bookmarkKey = "macctl.cleanHomeBookmark"
+  private static let legacyDownloadsKey = "macctl.downloadsBookmark"
   private static var activeURL: URL?
 
-  /// Resolve saved bookmark, or ask once via Open panel. Returns path or nil if cancelled.
-  static func ensureDownloads() -> String? {
+  /// Call on main before Clean scan. Returns user-folder roots for risky walk (empty if cancelled).
+  static func ensureCleanFolders() -> [String] {
     if let url = resolveBookmark() {
       activeURL = url
       _ = url.startAccessingSecurityScopedResource()
-      return url.path
+      return riskyRoots(under: url)
     }
     let panel = NSOpenPanel()
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.allowsMultipleSelection = false
     panel.canCreateDirectories = false
-    panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
-    panel.message = L("grantDownloads")
-    panel.prompt = L("grantDownloadsBtn")
+    panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory())
+    panel.message = L("grantFolders")
+    panel.prompt = L("grantFoldersBtn")
     NSApp.activate(ignoringOtherApps: true)
-    guard panel.runModal() == .OK, let url = panel.url else { return nil }
+    guard panel.runModal() == .OK, let url = panel.url else { return [] }
     saveBookmark(url)
     activeURL = url
     _ = url.startAccessingSecurityScopedResource()
-    return url.path
+    return riskyRoots(under: url)
   }
 
   static func stopAccessing() {
     activeURL?.stopAccessingSecurityScopedResource()
     activeURL = nil
+  }
+
+  private static func riskyRoots(under url: URL) -> [String] {
+    let base = url.path
+    let home = NSHomeDirectory()
+    // User may pick Home or Downloads; always derive the four folders under home when possible.
+    let rootHome = (base == home || base.hasPrefix(home + "/")) ? home : base
+    let names = ["Downloads", "Desktop", "Documents", "Movies"]
+    if rootHome == home || FileManager.default.fileExists(atPath: (rootHome as NSString).appendingPathComponent("Downloads")) {
+      return names.map { (rootHome as NSString).appendingPathComponent($0) }
+        .filter { FileManager.default.fileExists(atPath: $0) }
+    }
+    return [base]
   }
 
   private static func saveBookmark(_ url: URL) {
@@ -45,13 +59,14 @@ enum FolderAccess {
         relativeTo: nil
       )
       UserDefaults.standard.set(data, forKey: bookmarkKey)
-    } catch {
-      // Non-fatal — TCC may still stick by bundle path for this install.
-    }
+      UserDefaults.standard.removeObject(forKey: legacyDownloadsKey)
+    } catch {}
   }
 
   private static func resolveBookmark() -> URL? {
-    guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
+    let data = UserDefaults.standard.data(forKey: bookmarkKey)
+      ?? UserDefaults.standard.data(forKey: legacyDownloadsKey)
+    guard let data else { return nil }
     var stale = false
     do {
       let url = try URL(
@@ -64,6 +79,7 @@ enum FolderAccess {
       return url
     } catch {
       UserDefaults.standard.removeObject(forKey: bookmarkKey)
+      UserDefaults.standard.removeObject(forKey: legacyDownloadsKey)
       return nil
     }
   }
@@ -129,18 +145,18 @@ enum AppCleaner {
     return delete(items, parallel: true)
   }
 
-  /// Clean… first paint: **safe categories only** — never touch Downloads/Desktop (no TCC spam).
-  static func scanForCleanPanel() -> [CatRow] {
-    scanCategories(quickCategories)
-  }
-
-  /// Opt-in risky rows. Call only after `FolderAccess.ensureDownloads()` (bookmark sticks).
-  static func scanRiskyRows(downloadsRoot: String) -> [CatRow] {
+  /// Clean… = safe categories + risky (large / dupes / installers / iOS backups).
+  /// Pass folder roots from `FolderAccess.ensureCleanFolders()` (empty → skip Downloads-based risky).
+  static func scanForCleanPanel(folderRoots: [String]) -> [CatRow] {
     var rows: [CatRow] = []
-    rows += scanLargeFileRows(in: [downloadsRoot], minBytes: 500 * 1024 * 1024, limit: 40)
-    rows += scanDuplicateRows(in: downloadsRoot)
-    rows += scanInstallerRows(in: downloadsRoot, olderThanDays: 30)
-    rows += scanIosBackupRows() // Library — no Files & Folders prompt
+    rows += scanCategories(quickCategories)
+    if !folderRoots.isEmpty {
+      let downloads = folderRoots.first { ($0 as NSString).lastPathComponent == "Downloads" } ?? folderRoots[0]
+      rows += scanLargeFileRows(in: folderRoots, minBytes: 500 * 1024 * 1024, limit: 40)
+      rows += scanDuplicateRows(in: downloads)
+      rows += scanInstallerRows(in: downloads, olderThanDays: 30)
+    }
+    rows += scanIosBackupRows()
     return rows
   }
 

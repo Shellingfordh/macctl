@@ -108,7 +108,7 @@ macctl
 - User folders only by default — never `/System`
 - Risky categories need `--risky` or explicit selection in the app
 - **Quick clean (safe)** — caches/trash/logs only, no confirm, fast (never touches Downloads)
-- **Clean…** — safe items first (no folder prompt). Optional **Scan risky…** adds large files / duplicates / installers / iOS backups after a one-time Downloads grant (bookmark remembered)
+- **Clean…** — safe + risky (large files, duplicates, installers, iOS backups). First use asks for Home/Downloads once (bookmark remembered); later Cleans do not re-prompt
 
 ---
 
