@@ -1,9 +1,8 @@
 import Foundation
 
 /**
- Native scan + delete inside MacctlMenu.app.
- Menubar Clean/Quick Clean must NOT spawn Node — on Apple Silicon, Homebrew/portable
- `node` gets its own TCC identity and re-prompts for Files & Folders every click.
+ Native scan + delete inside MacctlMenu.app (no Node).
+ Quick Clean skips `du` (very slow on Intel) and deletes in parallel.
  */
 enum AppCleaner {
   struct Item {
@@ -28,7 +27,6 @@ enum AppCleaner {
     ([home] + parts).joined(separator: "/")
   }
 
-  /// Categories the menu bar exposes (safe / moderate only).
   static let menuCategories: [String] = [
     "trash", "temp", "finder", "browser", "user-cache", "user-logs", "homebrew",
   ]
@@ -46,9 +44,15 @@ enum AppCleaner {
     }
   }
 
-  /// Scan known paths in-process → category rows for the picker.
+  /// Fast path for menu Quick Clean: exist-check only, no `du`, parallel delete.
+  static func runQuickClean() -> Result {
+    let items = collect(ids: menuCategories, measure: false)
+    return delete(items, parallel: true)
+  }
+
+  /// Picker scan — measure sizes in parallel with a short `du` timeout.
   static func scanCategories(_ ids: [String] = menuCategories) -> [CatRow] {
-    let items = collect(ids: ids)
+    let items = collect(ids: ids, measure: true)
     var byCat: [String: (size: Int64, count: Int, risk: String)] = [:]
     for i in items {
       var row = byCat[i.category] ?? (0, 0, i.risk)
@@ -70,17 +74,74 @@ enum AppCleaner {
     }
   }
 
-  static func items(forCategoryIds ids: [String]) -> [Item] {
-    collect(ids: ids)
+  static func items(forCategoryIds ids: [String], measure: Bool = true) -> [Item] {
+    collect(ids: ids, measure: measure)
   }
 
-  static func delete(_ items: [Item]) -> Result {
+  static func delete(_ items: [Item], parallel: Bool = true) -> Result {
+    guard !items.isEmpty else {
+      return Result(ok: 0, failed: 0, freed: 0, errors: [])
+    }
+    if !parallel || items.count == 1 {
+      return deleteSerial(items)
+    }
+
+    var oks = [Int](repeating: 0, count: items.count)
+    var fails = [Int](repeating: 0, count: items.count)
+    var freeds = [Int64](repeating: 0, count: items.count)
+    var errs = [String?](repeating: nil, count: items.count)
+
+    DispatchQueue.concurrentPerform(iterations: items.count) { i in
+      let item = items[i]
+      let path = (item.path as NSString).expandingTildeInPath
+      if isProtected(path) {
+        fails[i] = 1
+        errs[i] = "protected: \(path)"
+        return
+      }
+      let err: String?
+      if item.emptyOnly || shouldEmptyOnly(path) {
+        err = emptyDirectory(path)
+      } else {
+        do {
+          try FileManager.default.removeItem(atPath: path)
+          err = nil
+        } catch {
+          var isDir: ObjCBool = false
+          if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+            err = emptyDirectory(path)
+          } else {
+            err = error.localizedDescription
+          }
+        }
+      }
+      if let err {
+        fails[i] = 1
+        errs[i] = "\(path): \(err)"
+      } else {
+        oks[i] = 1
+        freeds[i] = max(item.size, 0)
+      }
+    }
+
+    var errors: [String] = []
+    for e in errs {
+      guard let e else { continue }
+      if errors.count < 8 { errors.append(e) }
+    }
+    return Result(
+      ok: oks.reduce(0, +),
+      failed: fails.reduce(0, +),
+      freed: freeds.reduce(0, +),
+      errors: errors
+    )
+  }
+
+  private static func deleteSerial(_ items: [Item]) -> Result {
     var ok = 0
     var failed = 0
     var freed: Int64 = 0
     var errors: [String] = []
-    let fm = FileManager.default
-
     for item in items {
       let path = (item.path as NSString).expandingTildeInPath
       if isProtected(path) {
@@ -90,15 +151,15 @@ enum AppCleaner {
       }
       let err: String?
       if item.emptyOnly || shouldEmptyOnly(path) {
-        err = emptyDirectory(path, fm: fm)
+        err = emptyDirectory(path)
       } else {
         do {
-          try fm.removeItem(atPath: path)
+          try FileManager.default.removeItem(atPath: path)
           err = nil
         } catch {
           var isDir: ObjCBool = false
-          if fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
-            err = emptyDirectory(path, fm: fm)
+          if FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue {
+            err = emptyDirectory(path)
           } else {
             err = error.localizedDescription
           }
@@ -116,6 +177,16 @@ enum AppCleaner {
   }
 
   static func summaryText(_ r: Result) -> String {
+    if r.ok == 0 && r.failed == 0 {
+      return L("nothing")
+    }
+    // Quick clean often has size=0 (skipped du) — don't claim fake bytes
+    if r.freed <= 0 {
+      if r.failed == 0 {
+        return String(format: L("cleanSummaryOkNoSize"), r.ok)
+      }
+      return String(format: L("cleanSummaryPartialNoSize"), r.ok, r.failed)
+    }
     let freed = AppDelegate.formatBytes(r.freed)
     if r.failed == 0 {
       return String(format: L("cleanSummaryOk"), r.ok, freed)
@@ -123,28 +194,22 @@ enum AppCleaner {
     return String(format: L("cleanSummaryPartial"), r.ok, freed, r.failed)
   }
 
-  // MARK: - Collect targets (no Desktop/Documents/Downloads — avoids repeat TCC)
+  // MARK: - Collect
 
-  private static func collect(ids: [String]) -> [Item] {
-    var out: [Item] = []
+  private static func collect(ids: [String], measure: Bool) -> [Item] {
+    var raw: [Item] = []
     let set = Set(ids)
     if set.contains("trash") {
-      out += sized([
-        entry("Trash", p(".Trash"), "trash", emptyOnly: true, risk: "safe"),
-      ])
+      raw.append(entry("Trash", p(".Trash"), "trash", emptyOnly: true, risk: "safe"))
     }
     if set.contains("temp") {
-      out += sized([
-        entry("/tmp", "/tmp", "temp", emptyOnly: true, risk: "safe"),
-      ])
+      raw.append(entry("/tmp", "/tmp", "temp", emptyOnly: true, risk: "safe"))
     }
     if set.contains("user-logs") {
-      out += sized([
-        entry("User Logs", p("Library", "Logs"), "user-logs", emptyOnly: true, risk: "moderate"),
-      ])
+      raw.append(entry("User Logs", p("Library", "Logs"), "user-logs", emptyOnly: true, risk: "moderate"))
     }
     if set.contains("browser") {
-      out += sized([
+      raw += [
         entry("Chrome Cache", p("Library", "Caches", "Google", "Chrome"), "browser", risk: "safe"),
         entry("Safari Cache", p("Library", "Caches", "com.apple.Safari"), "browser", risk: "safe"),
         entry("Firefox Cache", p("Library", "Caches", "Firefox", "Profiles"), "browser", risk: "safe"),
@@ -156,34 +221,37 @@ enum AppCleaner {
         entry("Opera Cache", p("Library", "Caches", "com.operasoftware.Opera"), "browser", risk: "safe"),
         entry("Vivaldi Cache", p("Library", "Caches", "Vivaldi"), "browser", risk: "safe"),
         entry("Tor Cache", p("Library", "Caches", "TorBrowser-Data"), "browser", risk: "safe"),
-      ])
+      ]
     }
     if set.contains("finder") {
-      out += sized([
+      raw += [
         entry("QuickLook", p("Library", "Caches", "com.apple.QuickLook.thumbnailcache"), "finder", risk: "safe"),
         entry("Font caches", p("Library", "Caches", "com.apple.ATS"), "finder", risk: "safe"),
-      ])
-      // Only ~/.DS_Store — do NOT touch Desktop/Documents/Downloads (TCC spam)
+      ]
       let ds = p(".DS_Store")
       if FileManager.default.fileExists(atPath: ds) {
-        out += sized([entry(".DS_Store", ds, "finder", emptyOnly: false, risk: "safe")])
+        raw.append(entry(".DS_Store", ds, "finder", risk: "safe"))
       }
     }
     if set.contains("user-cache") {
-      out += scanUserCaches()
+      raw += listUserCacheTargets()
     }
     if set.contains("homebrew") {
       for prefix in ["/opt/homebrew", "/usr/local"] {
-        let cache = "\(prefix)/var/homebrew/cache"
-        out += sized([
-          entry("Homebrew cache", cache, "homebrew", risk: "moderate"),
-        ])
+        raw.append(entry("Homebrew cache", "\(prefix)/var/homebrew/cache", "homebrew", risk: "moderate"))
       }
-      out += sized([
-        entry("Homebrew Caches", p("Library", "Caches", "Homebrew"), "homebrew", risk: "moderate"),
-      ])
+      raw.append(entry("Homebrew Caches", p("Library", "Caches", "Homebrew"), "homebrew", risk: "moderate"))
     }
-    return out.filter { $0.size > 0 || $0.emptyOnly }
+
+    let existing = raw.filter { FileManager.default.fileExists(atPath: $0.path) }
+    guard measure else { return existing }
+
+    // Parallel size — each du capped so Intel doesn't stall for minutes
+    var sizedItems = existing
+    DispatchQueue.concurrentPerform(iterations: sizedItems.count) { i in
+      sizedItems[i].size = directorySize(sizedItems[i].path, timeoutSeconds: 2)
+    }
+    return sizedItems.filter { $0.size > 0 || $0.emptyOnly }
   }
 
   private static let reservedCaches: Set<String> = [
@@ -194,17 +262,18 @@ enum AppCleaner {
     "com.spotify.client", "us.zoom.xos", "com.apple.QuickLook.thumbnailcache", "com.apple.ATS",
   ]
 
-  private static func scanUserCaches() -> [Item] {
+  /// List cache dirs without measuring (Quick Clean) / measured later if needed.
+  private static func listUserCacheTargets() -> [Item] {
     let root = p("Library", "Caches")
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
     var items: [Item] = []
     for name in names {
       if name.hasPrefix(".") || reservedCaches.contains(name) { continue }
       let path = (root as NSString).appendingPathComponent(name)
-      let size = directorySize(path)
-      if size < 1024 * 1024 { continue }
+      var isDir: ObjCBool = false
+      guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
       items.append(Item(
-        path: path, size: size, category: "user-cache",
+        path: path, size: 0, category: "user-cache",
         name: "Cache · \(name)", emptyOnly: false, risk: "moderate"
       ))
     }
@@ -218,38 +287,39 @@ enum AppCleaner {
     Item(path: path, size: 0, category: cat, name: name, emptyOnly: emptyOnly, risk: risk)
   }
 
-  private static func sized(_ items: [Item]) -> [Item] {
-    items.compactMap { item in
-      guard FileManager.default.fileExists(atPath: item.path) else { return nil }
-      var copy = item
-      copy.size = directorySize(item.path)
-      return copy
-    }
-  }
-
-  private static func directorySize(_ path: String) -> Int64 {
+  /// `du -sk` with hard timeout — kill hung processes on large Intel disks.
+  private static func directorySize(_ path: String, timeoutSeconds: TimeInterval) -> Int64 {
     let fm = FileManager.default
     var isDir: ObjCBool = false
     guard fm.fileExists(atPath: path, isDirectory: &isDir) else { return 0 }
     if !isDir.boolValue {
       return (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
     }
-    // Fast path: du -sk
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/du")
-    p.arguments = ["-sk", path]
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/du")
+    proc.arguments = ["-sk", path]
     let out = Pipe()
-    p.standardOutput = out
-    p.standardError = FileHandle.nullDevice
+    proc.standardOutput = out
+    proc.standardError = FileHandle.nullDevice
     do {
-      try p.run()
-      p.waitUntilExit()
-      let data = out.fileHandleForReading.readDataToEndOfFile()
-      let s = String(data: data, encoding: .utf8) ?? ""
-      if let kb = Int64(s.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? "") {
-        return kb * 1024
-      }
-    } catch {}
+      try proc.run()
+    } catch {
+      return 0
+    }
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while proc.isRunning, Date() < deadline {
+      Thread.sleep(forTimeInterval: 0.05)
+    }
+    if proc.isRunning {
+      proc.terminate()
+      // give up on size — still keep emptyOnly targets via filter
+      return 0
+    }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    let s = String(data: data, encoding: .utf8) ?? ""
+    if let kb = Int64(s.split(whereSeparator: { $0.isWhitespace }).first.map(String.init) ?? "") {
+      return kb * 1024
+    }
     return 0
   }
 
@@ -275,25 +345,30 @@ enum AppCleaner {
     return keep.contains(r)
   }
 
-  private static func emptyDirectory(_ dir: String, fm: FileManager) -> String? {
+  private static func emptyDirectory(_ dir: String) -> String? {
+    let fm = FileManager.default
     let children: [String]
     do {
       children = try fm.contentsOfDirectory(atPath: dir)
     } catch {
       return error.localizedDescription
     }
-    var removed = 0
-    var last: String?
-    for name in children {
-      let full = (dir as NSString).appendingPathComponent(name)
+    if children.isEmpty { return nil }
+
+    var fails = [Int](repeating: 0, count: children.count)
+    var lastErr = [String?](repeating: nil, count: children.count)
+    DispatchQueue.concurrentPerform(iterations: children.count) { i in
+      let full = (dir as NSString).appendingPathComponent(children[i])
       do {
         try fm.removeItem(atPath: full)
-        removed += 1
       } catch {
-        last = error.localizedDescription
+        fails[i] = 1
+        lastErr[i] = error.localizedDescription
       }
     }
-    if removed > 0 || children.isEmpty { return nil }
-    return last ?? "EMPTY_FAILED"
+    let failed = fails.reduce(0, +)
+    let removed = children.count - failed
+    if removed > 0 { return nil }
+    return lastErr.compactMap { $0 }.first ?? "EMPTY_FAILED"
   }
 }

@@ -384,26 +384,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() { NSApp.terminate(nil) }
 
-  /// Quick clean: 100% native (no Node) — TCC sticks to MacctlMenu once.
+  /// Quick clean: native, no `du` (Intel was stalling for minutes), parallel delete.
   @objc private func runQuickClean() {
     setBusy(true)
+    // After rebuildMenu — show immediate feedback (setBusy resets the bar title)
+    statusItem.button?.title = " " + L("quickRunning")
     statusItem.button?.toolTip = L("quickRunning")
     DispatchQueue.global(qos: .userInitiated).async {
-      let items = AppCleaner.items(forCategoryIds: AppCleaner.menuCategories)
-      let outcome: (ok: Bool, text: String) = {
-        if items.isEmpty { return (true, L("nothing")) }
-        let r = AppCleaner.delete(items)
-        return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
-      }()
+      let r = AppCleaner.runQuickClean()
+      let text = AppCleaner.summaryText(r)
+      let ok = r.failed == 0 || r.ok > 0 || (r.ok == 0 && r.failed == 0)
       DispatchQueue.main.async {
         self.setBusy(false)
         self.statusItem.button?.toolTip = "macctl"
-        if outcome.ok {
-          self.alert(L("quickDone"), outcome.text)
-        } else if Self.looksLikePermissionError(outcome.text) {
-          self.alert(L("cleanFail"), L("fdaHint") + "\n\n" + String(outcome.text.suffix(400)))
+        if ok {
+          self.alert(L("quickDone"), text)
+        } else if Self.looksLikePermissionError(text) {
+          self.alert(L("cleanFail"), L("fdaHint") + "\n\n" + String(text.suffix(400)))
         } else {
-          self.alert(L("cleanFail"), outcome.text)
+          self.alert(L("cleanFail"), text)
         }
         self.refreshMetricsAsync(heavy: false, force: true)
       }
