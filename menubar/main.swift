@@ -499,19 +499,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     rebuildMenu()
   }
 
-  /// Checked / mixed when registered (even if Settings approval still pending).
+  /// Checked when SMAppService is on/pending, or LaunchAgent fallback is installed.
   private func isStartAtLoginWanted() -> Bool {
     if #available(macOS 13.0, *) {
       let s = SMAppService.mainApp.status
-      return s == .enabled || s == .requiresApproval
+      if s == .enabled || s == .requiresApproval { return true }
     }
     return FileManager.default.fileExists(atPath: launchAgentPath)
   }
 
-  /// True only when the system will actually launch us at login.
+  /// True when login launch is actually armed.
   private func isStartAtLoginEnabled() -> Bool {
     if #available(macOS 13.0, *) {
-      return SMAppService.mainApp.status == .enabled
+      if SMAppService.mainApp.status == .enabled { return true }
     }
     return FileManager.default.fileExists(atPath: launchAgentPath)
   }
@@ -521,14 +521,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       switch SMAppService.mainApp.status {
       case .enabled:
         startAtLoginItem.state = .on
+        return
       case .requiresApproval:
         startAtLoginItem.state = .mixed
+        return
       default:
-        startAtLoginItem.state = .off
+        break
       }
-      return
     }
-    startAtLoginItem.state = isStartAtLoginEnabled() ? .on : .off
+    startAtLoginItem.state = FileManager.default.fileExists(atPath: launchAgentPath) ? .on : .off
   }
 
   private func enableStartAtLogin() {
@@ -537,31 +538,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       alert(L("error"), L("appPath"))
       return
     }
-    // Prefer official Login Item API (shows in System Settings; no password).
+    // Warn if not under Applications (either /Applications or ~/Applications)
+    if !appPath.contains("/Applications/") {
+      alert(L("error"), L("loginMoveToApps") + "\n\n" + appPath)
+      return
+    }
+
+    // 1) Try official Login Item API (needs proper signing; often .notFound for ad-hoc builds)
     if #available(macOS 13.0, *) {
-      removeLegacyLaunchAgent()
       do {
         try SMAppService.mainApp.register()
       } catch {
-        // Already registered is fine — fall through to status check
+        // fall through — may already be registered or unsupported for this binary
       }
       switch SMAppService.mainApp.status {
       case .enabled:
+        removeLegacyLaunchAgent()
         alert(L("loginOk"), L("loginEnabled"))
+        return
       case .requiresApproval:
+        removeLegacyLaunchAgent()
         SMAppService.openSystemSettingsLoginItems()
         alert(L("loginOk"), L("loginNeedsApproval"))
-      case .notFound:
-        alert(L("error"), L("loginNotFound"))
-      default:
-        alert(L("error"), L("loginFailed"))
+        return
+      case .notFound, .notRegistered:
+        // Ad-hoc / Intel unsigned builds hit this even from Applications — use LaunchAgent
+        break
+      @unknown default:
+        break
       }
-      return
     }
-    // macOS 12 fallback: user LaunchAgent (won't appear under Login Items)
-    writeLaunchAgent(appPath: appPath)
-    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(launchAgentLabel)"])
-    _ = Self.run("/bin/launchctl", ["bootstrap", "gui/\(getuid())", launchAgentPath])
+
+    // 2) Reliable fallback for universal ad-hoc apps (Intel + Apple Silicon)
+    enableLaunchAgent(appPath: appPath)
     alert(L("loginOk"), L("loginLegacy"))
   }
 
@@ -572,12 +581,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     removeLegacyLaunchAgent()
   }
 
+  private func enableLaunchAgent(appPath: String) {
+    writeLaunchAgent(appPath: appPath)
+    let uid = getuid()
+    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(launchAgentLabel)"])
+    // modern load
+    let boot = Self.run("/bin/launchctl", ["bootstrap", "gui/\(uid)", launchAgentPath])
+    if !boot.ok {
+      _ = Self.run("/bin/launchctl", ["load", "-w", launchAgentPath])
+    }
+  }
+
   private func removeLegacyLaunchAgent() {
-    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(getuid())/\(launchAgentLabel)"])
+    let uid = getuid()
+    _ = Self.run("/bin/launchctl", ["bootout", "gui/\(uid)/\(launchAgentLabel)"])
+    _ = Self.run("/bin/launchctl", ["unload", "-w", launchAgentPath])
     try? FileManager.default.removeItem(atPath: launchAgentPath)
   }
 
   private func writeLaunchAgent(appPath: String) {
+    // Use absolute .app path with `open -a` — works for /Applications and ~/Applications
     let plist: [String: Any] = [
       "Label": launchAgentLabel,
       "ProgramArguments": ["/usr/bin/open", "-a", appPath],
