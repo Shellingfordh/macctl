@@ -554,19 +554,47 @@ enum AppCleaner {
       raw.append(entry("User Logs", p("Library", "Logs"), "user-logs", emptyOnly: true, risk: "moderate"))
     }
     if set.contains("browser") {
+      // Library/Caches (common) + Application Support profile caches (often the real bulk)
       raw += [
-        entry("Chrome Cache", p("Library", "Caches", "Google", "Chrome"), "browser", risk: "safe"),
-        entry("Safari Cache", p("Library", "Caches", "com.apple.Safari"), "browser", risk: "safe"),
-        entry("Firefox Cache", p("Library", "Caches", "Firefox", "Profiles"), "browser", risk: "safe"),
-        entry("Arc Cache", p("Library", "Caches", "company.thebrowser.Browser"), "browser", risk: "safe"),
-        entry("Edge Cache", p("Library", "Caches", "com.microsoft.edgemac"), "browser", risk: "safe"),
-        entry("Edge Cache (alt)", p("Library", "Caches", "Microsoft Edge"), "browser", risk: "safe"),
-        entry("Brave Cache", p("Library", "Caches", "BraveSoftware", "Brave-Browser"), "browser", risk: "safe"),
-        entry("Chromium Cache", p("Library", "Caches", "Chromium"), "browser", risk: "safe"),
-        entry("Opera Cache", p("Library", "Caches", "com.operasoftware.Opera"), "browser", risk: "safe"),
-        entry("Vivaldi Cache", p("Library", "Caches", "Vivaldi"), "browser", risk: "safe"),
-        entry("Tor Cache", p("Library", "Caches", "TorBrowser-Data"), "browser", risk: "safe"),
+        entry("Chrome Cache", p("Library", "Caches", "Google", "Chrome"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Safari Cache", p("Library", "Caches", "com.apple.Safari"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Safari WebKit Cache", p("Library", "Caches", "com.apple.WebKit.WebContent"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Safari Container Cache", p("Library", "Containers", "com.apple.Safari", "Data", "Library", "Caches"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Firefox Cache", p("Library", "Caches", "Firefox", "Profiles"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Arc Cache", p("Library", "Caches", "company.thebrowser.Browser"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Edge Cache", p("Library", "Caches", "com.microsoft.edgemac"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Edge Cache (alt)", p("Library", "Caches", "Microsoft Edge"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Brave Cache", p("Library", "Caches", "BraveSoftware", "Brave-Browser"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Chromium Cache", p("Library", "Caches", "Chromium"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Opera Cache", p("Library", "Caches", "com.operasoftware.Opera"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Vivaldi Cache", p("Library", "Caches", "Vivaldi"), "browser", emptyOnly: true, risk: "safe"),
+        entry("Tor Cache", p("Library", "Caches", "TorBrowser-Data"), "browser", emptyOnly: true, risk: "safe"),
       ]
+      raw += chromiumProfileCacheItems(
+        supportRoot: p("Library", "Application Support", "Google", "Chrome"),
+        label: "Chrome"
+      )
+      raw += chromiumProfileCacheItems(
+        supportRoot: p("Library", "Application Support", "Microsoft Edge"),
+        label: "Edge"
+      )
+      raw += chromiumProfileCacheItems(
+        supportRoot: p("Library", "Application Support", "BraveSoftware", "Brave-Browser"),
+        label: "Brave"
+      )
+      raw += chromiumProfileCacheItems(
+        supportRoot: p("Library", "Application Support", "Arc"),
+        label: "Arc"
+      )
+      raw += chromiumProfileCacheItems(
+        supportRoot: p("Library", "Application Support", "Vivaldi"),
+        label: "Vivaldi"
+      )
+      raw += chromiumProfileCacheItems(
+        supportRoot: p("Library", "Application Support", "Chromium"),
+        label: "Chromium"
+      )
+      raw += firefoxProfileCacheItems()
     }
     if set.contains("finder") {
       raw += [
@@ -602,10 +630,64 @@ enum AppCleaner {
   private static let reservedCaches: Set<String> = [
     "Google", "com.apple.Safari", "Firefox", "company.thebrowser.Browser",
     "com.microsoft.edgemac", "Microsoft Edge", "BraveSoftware", "Chromium",
-    "com.operasoftware.Opera", "Vivaldi", "TorBrowser-Data",
+    "com.operasoftware.Opera", "Vivaldi", "TorBrowser-Data", "com.apple.WebKit.WebContent",
     "Yarn", "CocoaPods", "JetBrains", "Homebrew", "Adobe", "Dropbox", "com.google.drivefs",
     "com.spotify.client", "us.zoom.xos", "com.apple.QuickLook.thumbnailcache", "com.apple.ATS",
   ]
+
+  /// Chromium-family: wipe Cache / Code Cache / GPUCache under each profile (keeps cookies/logins).
+  private static func chromiumProfileCacheItems(supportRoot: String, label: String) -> [Item] {
+    let fm = FileManager.default
+    guard fm.fileExists(atPath: supportRoot) else { return [] }
+    let topLeaves = ["GrShaderCache", "GraphiteDawnCache", "ShaderCache", "Component Crx Cache"]
+    let profileLeaves = [
+      "Cache", "Code Cache", "GPUCache", "DawnCache",
+      "Service Worker/CacheStorage", "Service Worker/ScriptCache",
+    ]
+    var items: [Item] = []
+    for leaf in topLeaves {
+      let path = (supportRoot as NSString).appendingPathComponent(leaf)
+      if fm.fileExists(atPath: path) {
+        items.append(entry("\(label) · \(leaf)", path, "browser", emptyOnly: true, risk: "safe"))
+      }
+    }
+    guard let names = try? fm.contentsOfDirectory(atPath: supportRoot) else { return items }
+    for name in names {
+      if name.hasPrefix(".") { continue }
+      let profile = (supportRoot as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: profile, isDirectory: &isDir), isDir.boolValue else { continue }
+      // Profiles look like Default, Profile 1, Guest Profile, System Profile
+      let looksLikeProfile = name == "Default" || name.hasPrefix("Profile") || name.contains("Profile")
+      guard looksLikeProfile else { continue }
+      for leaf in profileLeaves {
+        let path = (profile as NSString).appendingPathComponent(leaf)
+        if fm.fileExists(atPath: path) {
+          items.append(entry("\(label) · \(name)/\(leaf)", path, "browser", emptyOnly: true, risk: "safe"))
+        }
+      }
+    }
+    return items
+  }
+
+  private static func firefoxProfileCacheItems() -> [Item] {
+    let root = p("Library", "Application Support", "Firefox", "Profiles")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var items: [Item] = []
+    for name in names {
+      let profile = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: profile, isDirectory: &isDir), isDir.boolValue else { continue }
+      for leaf in ["cache2", "startupCache", "OfflineCache"] {
+        let path = (profile as NSString).appendingPathComponent(leaf)
+        if fm.fileExists(atPath: path) {
+          items.append(entry("Firefox · \(name)/\(leaf)", path, "browser", emptyOnly: true, risk: "safe"))
+        }
+      }
+    }
+    return items
+  }
 
   /// List cache dirs without measuring (Quick Clean) / measured later if needed.
   private static func listUserCacheTargets() -> [Item] {
