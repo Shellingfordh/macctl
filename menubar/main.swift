@@ -424,14 +424,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
-  /// Clean… = safe + risky. First system Files & Folders prompt sticks on MacctlMenu.app.
+  /// Clean… = safe + risky. Downloads TCC once per app identity (not cleared on launch).
   @objc private func runCleanFlow() {
     setBusy(true)
     statusItem.button?.title = " " + L("scanning")
+    // Probe on main so the single system Files & Folders sheet (if any) attaches correctly
+    let downloadsOK = AppCleaner.downloadsAccessible
     DispatchQueue.global(qos: .userInitiated).async {
       let rows = AppCleaner.scanForCleanPanel()
       DispatchQueue.main.async {
         self.setBusy(false)
+        if !downloadsOK {
+          self.offerFullDiskAccessOnce()
+        }
         guard !rows.isEmpty else {
           self.alert(L("scanDone"), L("nothing"))
           return
@@ -442,6 +447,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           onCancel: { [weak self] in self?.cleanPanel = nil }
         )
         self.cleanPanel?.show()
+      }
+    }
+  }
+
+  private static let fdaPromptKey = "macctl.fdaPrompted.v1"
+
+  /// One alert ever (UserDefaults — survives relaunch). Opens system Full Disk Access.
+  private func offerFullDiskAccessOnce() {
+    guard !UserDefaults.standard.bool(forKey: Self.fdaPromptKey) else { return }
+    UserDefaults.standard.set(true, forKey: Self.fdaPromptKey)
+    let a = NSAlert()
+    a.messageText = L("fdaTitle")
+    a.informativeText = L("fdaHint")
+    a.alertStyle = .informational
+    a.addButton(withTitle: L("fdaOpen"))
+    a.addButton(withTitle: L("cancel"))
+    NSApp.activate(ignoringOtherApps: true)
+    if a.runModal() == .alertFirstButtonReturn {
+      if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+        NSWorkspace.shared.open(url)
       }
     }
   }

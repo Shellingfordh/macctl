@@ -3,8 +3,9 @@ import Foundation
 
 /**
  Native scan + delete inside MacctlMenu.app (no Node).
- Quick Clean skips recursive `du` (slow on Intel); freed bytes use volume free delta.
- Clean walks Downloads etc. — system Files & Folders TCC asks once on the .app (no custom panel).
+ Quick Clean skips recursive `du`; freed bytes use volume free delta.
+ Clean risky scan uses **Downloads only** (one Files & Folders TCC). Never Desktop/Documents/Movies
+ — those each fire a separate system prompt. App does not clear TCC/UserDefaults on launch.
  */
 enum AppCleaner {
   struct Item {
@@ -71,17 +72,38 @@ enum AppCleaner {
     return r
   }
 
-  /// Clean… = safe + risky. System may ask Files & Folders once for Downloads/Desktop/Documents.
+  private static let downloadsOKKey = "macctl.downloadsReadable"
+
+  /// True if Downloads listing works (TCC already granted for this app identity).
+  static var downloadsAccessible: Bool {
+    let path = p("Downloads")
+    guard FileManager.default.fileExists(atPath: path) else { return false }
+    do {
+      _ = try FileManager.default.contentsOfDirectory(atPath: path)
+      UserDefaults.standard.set(true, forKey: downloadsOKKey)
+      return true
+    } catch {
+      UserDefaults.standard.set(false, forKey: downloadsOKKey)
+      return false
+    }
+  }
+
+  /// Last known flag — does **not** reset on launch; only updates after a real probe.
+  static var rememberedDownloadsOK: Bool {
+    UserDefaults.standard.bool(forKey: downloadsOKKey)
+  }
+
+  /// Clean… = safe + risky (Downloads only for large/dupes/installers + iOS backups in Library).
   static func scanForCleanPanel() -> [CatRow] {
-    let roots = [
-      p("Downloads"), p("Desktop"), p("Documents"), p("Movies"),
-    ].filter { FileManager.default.fileExists(atPath: $0) }
     let downloads = p("Downloads")
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
-    rows += scanLargeFileRows(in: roots, minBytes: 500 * 1024 * 1024, limit: 40)
-    rows += scanDuplicateRows(in: downloads)
-    rows += scanInstallerRows(in: downloads, olderThanDays: 30)
+    // One protected folder only → at most one system Files & Folders dialog
+    if downloadsAccessible {
+      rows += scanLargeFileRows(in: [downloads], minBytes: 500 * 1024 * 1024, limit: 40)
+      rows += scanDuplicateRows(in: downloads)
+      rows += scanInstallerRows(in: downloads, olderThanDays: 30)
+    }
     rows += scanIosBackupRows()
     return rows
   }

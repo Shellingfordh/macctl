@@ -9,9 +9,9 @@
 	<key>CFBundleIdentifier</key>
 	<string>com.shellingfordh.macctl.menubar</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.11</string>
+	<string>0.2.12</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.11</string>
+	<string>0.2.12</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIconName</key>
@@ -28,5 +28,7 @@
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>macctl may use system services for cleanup inside the app.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Clean scans Downloads for large files, duplicates, and old installers.</string>
 </dict>
 </plist>
