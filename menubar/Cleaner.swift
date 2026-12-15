@@ -1,11 +1,59 @@
+import AppKit
 import Darwin
 import Foundation
 
 /**
+ Full Disk Access — the one permission Clean needs for all user folders.
+ macOS has no API to grant it; we detect + open System Settings once until enabled.
+ */
+enum FullDiskAccess {
+  /// Live check (not cleared on relaunch). Uses FDA-gated paths under ~/Library.
+  static func isGranted() -> Bool {
+    let home = NSHomeDirectory()
+    let probes = [
+      home + "/Library/Safari/Bookmarks.plist",
+      home + "/Library/Safari/CloudTabs.db",
+      home + "/Library/Mail",
+      home + "/Library/Application Support/Knowledge/knowledgeC.db",
+      home + "/Library/PersonalizationPortrait",
+    ]
+    let fm = FileManager.default
+    for path in probes {
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+      if isDir.boolValue {
+        if (try? fm.contentsOfDirectory(atPath: path)) != nil { return true }
+        return false
+      }
+      if fm.isReadableFile(atPath: path) { return true }
+      if (try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])) != nil {
+        return true
+      }
+      return false
+    }
+    // No probe files on this Mac — treat Downloads+Documents both readable as enough
+    let dl = home + "/Downloads"
+    let doc = home + "/Documents"
+    let dlOK = (try? fm.contentsOfDirectory(atPath: dl)) != nil
+    let docOK = (try? fm.contentsOfDirectory(atPath: doc)) != nil
+    return dlOK && docOK
+  }
+
+  static func openSystemSettings() {
+    let candidates = [
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+      "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+    ]
+    for s in candidates {
+      if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
+    }
+  }
+}
+
+/**
  Native scan + delete inside MacctlMenu.app (no Node).
  Quick Clean skips recursive `du`; freed bytes use volume free delta.
- Clean risky scan covers Downloads / Desktop / Documents / Movies (+ iOS backups).
- Prefer Full Disk Access once so macOS does not re-prompt per folder. App does not clear grants on launch.
+ Clean scans Downloads / Desktop / Documents / Movies after Full Disk Access.
  */
 enum AppCleaner {
   struct Item {
@@ -72,30 +120,11 @@ enum AppCleaner {
     return r
   }
 
-  private static let foldersOKKey = "macctl.userFoldersReadable"
-
   /// Home folders used for risky Clean scans.
   static func userFolderRoots() -> [String] {
     ["Downloads", "Desktop", "Documents", "Movies"]
       .map { p($0) }
       .filter { FileManager.default.fileExists(atPath: $0) }
-  }
-
-  /// Probe on main before scan — updates remembered flag. Returns true if any root is readable.
-  static var userFoldersAccessible: Bool {
-    var ok = false
-    for root in userFolderRoots() {
-      if (try? FileManager.default.contentsOfDirectory(atPath: root)) != nil {
-        ok = true
-        break
-      }
-    }
-    UserDefaults.standard.set(ok, forKey: foldersOKKey)
-    return ok
-  }
-
-  static var rememberedFoldersOK: Bool {
-    UserDefaults.standard.bool(forKey: foldersOKKey)
   }
 
   private static func formatDay(_ date: Date) -> String {
