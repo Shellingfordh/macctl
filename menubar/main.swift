@@ -21,19 +21,49 @@ struct CatRow {
   }
 }
 
+/// Shared row list so Confirm uses rows after opt-in risky scan appends.
+private enum CleanPanelRowBox {
+  static var rows: [CatRow] = []
+}
+
 final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDelegate {
   private var rows: [CatRow]
   private var window: NSWindow!
   private var table: NSTableView!
+  private var scanRiskyBtn: NSButton!
   private let onConfirm: ([String]) -> Void
   private let onCancel: () -> Void
+  private let onScanRisky: () -> Void
 
-  init(rows: [CatRow], onConfirm: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
+  init(
+    rows: [CatRow],
+    onConfirm: @escaping ([String]) -> Void,
+    onCancel: @escaping () -> Void,
+    onScanRisky: @escaping () -> Void
+  ) {
     self.rows = rows
     self.onConfirm = onConfirm
     self.onCancel = onCancel
+    self.onScanRisky = onScanRisky
     super.init()
     build()
+  }
+
+  func appendRiskyRows(_ extra: [CatRow]) {
+    let existing = Set(rows.map(\.id))
+    let fresh = extra.filter { !existing.contains($0.id) }
+    guard !fresh.isEmpty else {
+      setScanningRisky(false)
+      return
+    }
+    rows.append(contentsOf: fresh)
+    table.reloadData()
+    setScanningRisky(false)
+  }
+
+  func setScanningRisky(_ busy: Bool) {
+    scanRiskyBtn?.isEnabled = !busy
+    scanRiskyBtn?.title = busy ? L("scanning") : L("scanRisky")
   }
 
   func show() {
@@ -126,12 +156,16 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     scroll.documentView = table
     content.addSubview(scroll)
 
+    scanRiskyBtn = glassButton(L("scanRisky"), #selector(scanRiskyTap))
+    scanRiskyBtn.frame = NSRect(x: 18, y: 18, width: 148, height: 32)
+    content.addSubview(scanRiskyBtn)
+
     let allBtn = glassButton(L("selectAll"), #selector(selectSafe))
-    allBtn.frame = NSRect(x: 18, y: 18, width: 128, height: 32)
+    allBtn.frame = NSRect(x: 174, y: 18, width: 118, height: 32)
     content.addSubview(allBtn)
 
     let noneBtn = glassButton(L("selectNone"), #selector(selectNone))
-    noneBtn.frame = NSRect(x: 154, y: 18, width: 110, height: 32)
+    noneBtn.frame = NSRect(x: 300, y: 18, width: 100, height: 32)
     content.addSubview(noneBtn)
 
     let cancel = glassButton(L("cancel"), #selector(cancelTap))
@@ -165,6 +199,11 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   @objc private func selectNone() {
     for i in rows.indices { rows[i].selected = false }
     table.reloadData()
+  }
+
+  @objc private func scanRiskyTap() {
+    setScanningRisky(true)
+    onScanRisky()
   }
 
   @objc private func cancelTap() {
@@ -424,7 +463,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       || t.contains("operation not permitted") || t.contains("not permitted")
   }
 
-  /// Clean… = selective, includes risky (large files desc / duplicates / installers / iOS backups).
+  /// Clean… = safe categories first (no Downloads TCC). Risky scan is opt-in in the panel.
   @objc private func runCleanFlow() {
     setBusy(true)
     statusItem.button?.title = " " + L("scanning")
@@ -436,18 +475,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           self.alert(L("scanDone"), L("nothing"))
           return
         }
-        self.cleanPanel = CleanPanelController(
-          rows: rows,
-          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: rows) },
-          onCancel: { [weak self] in self?.cleanPanel = nil }
+        self.presentCleanPanel(rows: rows)
+      }
+    }
+  }
+
+  private func presentCleanPanel(rows: [CatRow]) {
+    CleanPanelRowBox.rows = rows
+    cleanPanel = CleanPanelController(
+      rows: rows,
+      onConfirm: { [weak self] ids in
+        self?.confirmAndClean(ids: ids, rows: CleanPanelRowBox.rows)
+      },
+      onCancel: { [weak self] in
+        FolderAccess.stopAccessing()
+        CleanPanelRowBox.rows = []
+        self?.cleanPanel = nil
+      },
+      onScanRisky: { [weak self] in self?.runRiskyScanIntoPanel() }
+    )
+    cleanPanel?.show()
+  }
+
+  private func runRiskyScanIntoPanel() {
+    // Bookmark / Open panel must run on main
+    guard let root = FolderAccess.ensureDownloads() else {
+      cleanPanel?.setScanningRisky(false)
+      return
+    }
+    cleanPanel?.setScanningRisky(true)
+    DispatchQueue.global(qos: .userInitiated).async {
+      let extra = AppCleaner.scanRiskyRows(downloadsRoot: root)
+      DispatchQueue.main.async {
+        CleanPanelRowBox.rows.append(
+          contentsOf: extra.filter { e in !CleanPanelRowBox.rows.contains { $0.id == e.id } }
         )
-        self.cleanPanel?.show()
+        self.cleanPanel?.appendRiskyRows(extra)
       }
     }
   }
 
   private func confirmAndClean(ids: [String], rows: [CatRow]) {
     cleanPanel = nil
+    FolderAccess.stopAccessing()
     guard !ids.isEmpty else { return }
     let selected = rows.filter { ids.contains($0.id) }
     let size = selected.reduce(Int64(0)) { $0 + $1.size }

@@ -1,4 +1,73 @@
+import AppKit
 import Foundation
+
+/**
+ Persist Downloads access with a security-scoped bookmark so Clean does not
+ re-prompt Files & Folders every click (ad-hoc rebuilds still benefit within a session).
+ */
+enum FolderAccess {
+  private static let bookmarkKey = "macctl.downloadsBookmark"
+  private static var activeURL: URL?
+
+  /// Resolve saved bookmark, or ask once via Open panel. Returns path or nil if cancelled.
+  static func ensureDownloads() -> String? {
+    if let url = resolveBookmark() {
+      activeURL = url
+      _ = url.startAccessingSecurityScopedResource()
+      return url.path
+    }
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.canCreateDirectories = false
+    panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Downloads")
+    panel.message = L("grantDownloads")
+    panel.prompt = L("grantDownloadsBtn")
+    NSApp.activate(ignoringOtherApps: true)
+    guard panel.runModal() == .OK, let url = panel.url else { return nil }
+    saveBookmark(url)
+    activeURL = url
+    _ = url.startAccessingSecurityScopedResource()
+    return url.path
+  }
+
+  static func stopAccessing() {
+    activeURL?.stopAccessingSecurityScopedResource()
+    activeURL = nil
+  }
+
+  private static func saveBookmark(_ url: URL) {
+    do {
+      let data = try url.bookmarkData(
+        options: [.withSecurityScope],
+        includingResourceValuesForKeys: nil,
+        relativeTo: nil
+      )
+      UserDefaults.standard.set(data, forKey: bookmarkKey)
+    } catch {
+      // Non-fatal — TCC may still stick by bundle path for this install.
+    }
+  }
+
+  private static func resolveBookmark() -> URL? {
+    guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
+    var stale = false
+    do {
+      let url = try URL(
+        resolvingBookmarkData: data,
+        options: [.withSecurityScope, .withoutUI],
+        relativeTo: nil,
+        bookmarkDataIsStale: &stale
+      )
+      if stale { saveBookmark(url) }
+      return url
+    } catch {
+      UserDefaults.standard.removeObject(forKey: bookmarkKey)
+      return nil
+    }
+  }
+}
 
 /**
  Native scan + delete inside MacctlMenu.app (no Node).
@@ -60,14 +129,18 @@ enum AppCleaner {
     return delete(items, parallel: true)
   }
 
-  /// Clean… picker: safe category aggregates + risky per-file rows (large files desc, dupes, …).
+  /// Clean… first paint: **safe categories only** — never touch Downloads/Desktop (no TCC spam).
   static func scanForCleanPanel() -> [CatRow] {
+    scanCategories(quickCategories)
+  }
+
+  /// Opt-in risky rows. Call only after `FolderAccess.ensureDownloads()` (bookmark sticks).
+  static func scanRiskyRows(downloadsRoot: String) -> [CatRow] {
     var rows: [CatRow] = []
-    rows += scanCategories(quickCategories)
-    rows += scanLargeFileRows(minBytes: 500 * 1024 * 1024, limit: 40)
-    rows += scanDuplicateRows()
-    rows += scanInstallerRows(olderThanDays: 30)
-    rows += scanIosBackupRows()
+    rows += scanLargeFileRows(in: [downloadsRoot], minBytes: 500 * 1024 * 1024, limit: 40)
+    rows += scanDuplicateRows(in: downloadsRoot)
+    rows += scanInstallerRows(in: downloadsRoot, olderThanDays: 30)
+    rows += scanIosBackupRows() // Library — no Files & Folders prompt
     return rows
   }
 
@@ -235,12 +308,9 @@ enum AppCleaner {
     return String(format: L("cleanSummaryPartial"), r.ok, freed, r.failed)
   }
 
-  // MARK: - Risky scans (Clean… only; may touch Downloads — TCC once on MacctlMenu)
+  // MARK: - Risky scans (opt-in only; Downloads via security-scoped bookmark)
 
-  private static func scanLargeFileRows(minBytes: Int64, limit: Int) -> [CatRow] {
-    let roots = [
-      p("Downloads"), p("Desktop"), p("Documents"), p("Movies"),
-    ]
+  private static func scanLargeFileRows(in roots: [String], minBytes: Int64, limit: Int) -> [CatRow] {
     var found: [(path: String, name: String, size: Int64)] = []
     let fm = FileManager.default
     for root in roots {
@@ -269,8 +339,7 @@ enum AppCleaner {
     }
   }
 
-  private static func scanDuplicateRows() -> [CatRow] {
-    let root = p("Downloads")
+  private static func scanDuplicateRows(in root: String) -> [CatRow] {
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
     var map: [String: [(path: String, name: String, size: Int64)]] = [:]
     for name in names {
@@ -284,7 +353,6 @@ enum AppCleaner {
     }
     var rows: [CatRow] = []
     for (_, group) in map where group.count > 1 {
-      // Keep first; offer the rest for deletion
       for extra in group.dropFirst() {
         rows.append(CatRow(
           id: "path:\(extra.path)",
@@ -300,8 +368,7 @@ enum AppCleaner {
     return rows.sorted { $0.size > $1.size }.prefix(40).map { $0 }
   }
 
-  private static func scanInstallerRows(olderThanDays: Int) -> [CatRow] {
-    let root = p("Downloads")
+  private static func scanInstallerRows(in root: String, olderThanDays: Int) -> [CatRow] {
     guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
     let cutoff = Date().addingTimeInterval(-TimeInterval(olderThanDays * 86400))
     let exts: Set<String> = ["dmg", "pkg", "zip", "iso"]
