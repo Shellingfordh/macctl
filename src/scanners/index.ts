@@ -21,7 +21,8 @@ const DEFAULT_SAFE: CategoryId[] = [
 ];
 
 const RISKY: CategoryId[] = [
-  'installer', 'leftovers', 'docker', 'large-files', 'ios-backups', 'mail-attachments', 'duplicates',
+  'installer', 'leftovers', 'docker', 'large-files', 'ios-backups',
+  'mail-attachments', 'document-versions', 'duplicates',
 ];
 
 export function defaultCategories(includeRisky = false): CategoryId[] {
@@ -132,7 +133,15 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
     case 'ios-backups':
       return scanIosBackups();
     case 'mail-attachments':
-      return named([{ name: 'Mail Downloads', path: P.mailDownloads, category: id, risk: 'risky', rebuildable: false, note: '用户附件，勿当垃圾' }]);
+      return named([
+        { name: 'Mail Downloads', path: P.mailDownloads, category: id, risk: 'risky', rebuildable: false, emptyOnly: true, note: '用户附件，勿当垃圾' },
+        { name: 'Mail Downloads (legacy)', path: P.mailDownloadsLegacy, category: id, risk: 'risky', rebuildable: false, emptyOnly: true, note: '用户附件，勿当垃圾' },
+      ]);
+    case 'document-versions':
+      return named([
+        { name: 'Document Revisions', path: P.documentRevisions, category: id, risk: 'risky', rebuildable: false, emptyOnly: true },
+        { name: 'Document Revisions (volume)', path: P.documentRevisionsVolume, category: id, risk: 'risky', rebuildable: false, emptyOnly: true, note: 'may need FDA / root' },
+      ]);
     case 'duplicates':
       return scanDuplicates();
     case 'launch-orphans':

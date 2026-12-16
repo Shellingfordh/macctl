@@ -846,7 +846,7 @@ enum AppCleaner {
     "go-build", "typescript", "node-gyp",
   ]
 
-  /// Known app caches (CLI `apps`) — Telegram omitted (may include media; use CLI if needed).
+  /// Known app caches — same set as CLI `apps` (Telegram may include media cache).
   private static func applicationCacheItems() -> [Item] {
     var items: [Item] = [
       entry("Adobe Media Cache", p("Library", "Application Support", "Adobe", "Common", "Media Cache Files"), "apps", emptyOnly: true, risk: "moderate"),
@@ -870,6 +870,8 @@ enum AppCleaner {
       entry("Obsidian Cache", p("Library", "Application Support", "obsidian", "Cache"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Dropbox Cache", p("Library", "Caches", "Dropbox"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Google Drive Cache", p("Library", "Caches", "com.google.drivefs"), "apps", emptyOnly: true, risk: "moderate"),
+      // Match CLI: may include media — still under apps; Clean confirms before delete
+      entry("Telegram data", p("Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"), "apps", emptyOnly: true, risk: "moderate"),
     ]
     items += appSupportCacheItems()
     return items

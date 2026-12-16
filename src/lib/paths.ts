@@ -28,6 +28,9 @@ export const P = {
   savedState: join(HOME, 'Library', 'Saved Application State'),
   iosBackups: join(HOME, 'Library', 'Application Support', 'MobileSync', 'Backup'),
   mailDownloads: join(HOME, 'Library', 'Containers', 'com.apple.mail', 'Data', 'Library', 'Mail Downloads'),
+  mailDownloadsLegacy: join(HOME, 'Library', 'Mail Downloads'),
+  documentRevisions: join(HOME, 'Library', 'DocumentRevisions'),
+  documentRevisionsVolume: '/.DocumentRevisions-V100',
 
   chrome: join(HOME, 'Library', 'Caches', 'Google', 'Chrome'),
   safari: join(HOME, 'Library', 'Caches', 'com.apple.Safari'),

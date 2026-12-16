@@ -16,6 +16,7 @@ export type CategoryId =
   | 'large-files'
   | 'ios-backups'
   | 'mail-attachments'
+  | 'document-versions'
   | 'duplicates'
   | 'launch-orphans';
 
@@ -57,6 +58,7 @@ export const CATEGORIES: Record<CategoryId, CategoryMeta> = {
   'large-files': { id: 'large-files', group: 'Storage', risk: 'risky' },
   'ios-backups': { id: 'ios-backups', group: 'Backups', risk: 'risky' },
   'mail-attachments': { id: 'mail-attachments', group: 'Storage', risk: 'risky' },
+  'document-versions': { id: 'document-versions', group: 'Storage', risk: 'risky' },
   duplicates: { id: 'duplicates', group: 'Storage', risk: 'risky' },
   'launch-orphans': { id: 'launch-orphans', group: 'Maintenance', risk: 'moderate' },
 };
