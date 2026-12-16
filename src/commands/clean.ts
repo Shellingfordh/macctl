@@ -5,6 +5,7 @@ import ora from 'ora';
 import type { CategoryId, CleanableItem } from '../types.js';
 import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
 import { removePath } from '../lib/fs.js';
+import { removeOllamaModel } from '../lib/ollama.js';
 import { formatSize } from '../lib/size.js';
 import { appendHistory } from '../lib/history.js';
 import { getPlatformInfo } from '../platform.js';
@@ -85,42 +86,74 @@ export async function runClean(opts: {
     byCat.set(item.category, arr);
   }
 
-  let selectedIds: CategoryId[];
+  // Choice values: category id, or `item:<path>` for per-model (Ollama) rows
+  type ChoiceVal = string;
+  let selectedVals: ChoiceVal[];
   // Like mac-cleaner-cli: --all / explicit categories skip checkbox; --yes only skips final confirm
   const skipCheckbox = opts.all || !!opts.category || !!opts.categories?.length;
 
   if (skipCheckbox) {
-    selectedIds = [...byCat.keys()];
+    // Explicit -c ml-models → keep item paths so caller can still dry-run the list;
+    // -a / multi-cat still expands to every item in those categories.
+    selectedVals = [];
+    for (const [id, catItems] of byCat) {
+      if (id === 'ml-models') {
+        for (const i of catItems) selectedVals.push(`item:${i.path}`);
+      } else {
+        selectedVals.push(id);
+      }
+    }
   } else if (!interactive) {
     console.log(chalk.yellow(t('clean.noneSelected')));
     console.log(chalk.dim('Use -a -y for non-interactive clean.\n'));
     return;
   } else {
     console.log(chalk.bold(t('clean.selectTitle')));
-    const rows = [...byCat.entries()].map(([id, catItems]) => {
+    const rows: { name: string; value: ChoiceVal; checked: boolean }[] = [];
+    for (const [id, catItems] of byCat) {
+      if (id === 'ml-models') {
+        // Per-model opt-in — never pre-check
+        for (const i of catItems) {
+          rows.push({
+            name: `${chalk.red('●')} ${i.name.padEnd(28)} ${chalk.yellow(formatSize(i.size).padStart(10))}`,
+            value: `item:${i.path}`,
+            checked: false,
+          });
+        }
+        continue;
+      }
       const size = catItems.reduce((s, i) => s + i.size, 0);
       const risk = catItems[0]?.risk ?? 'moderate';
       const icon = risk === 'safe' ? chalk.green('●') : risk === 'moderate' ? chalk.yellow('●') : chalk.red('●');
-      return {
+      rows.push({
         name: `${icon} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t('clean.itemMeta', { count: catItems.length }))}`,
         value: id,
         checked: risk !== 'risky',
-      };
-    });
+      });
+    }
 
-    selectedIds = await checkbox<CategoryId>({
+    selectedVals = await checkbox<ChoiceVal>({
       message: t('clean.selectMessage'),
       choices: rows,
-      pageSize: Math.min(16, rows.length + 2),
+      pageSize: Math.min(20, rows.length + 2),
     });
   }
 
-  if (selectedIds.length === 0) {
+  if (selectedVals.length === 0) {
     console.log(chalk.yellow(t('clean.noneSelected')));
     return;
   }
 
-  const selected = actionable.filter((i) => selectedIds.includes(i.category));
+  const itemPaths = new Set(
+    selectedVals.filter((v) => v.startsWith('item:')).map((v) => v.slice(5)),
+  );
+  const selectedCats = new Set(
+    selectedVals.filter((v) => !v.startsWith('item:')) as CategoryId[],
+  );
+  const selected = actionable.filter(
+    (i) => selectedCats.has(i.category) || itemPaths.has(i.path),
+  );
+  const selectedIds = [...new Set(selected.map((i) => i.category))];
   const totalBytes = selected.reduce((s, i) => s + i.size, 0);
 
   if (dryRun) {
@@ -162,7 +195,12 @@ export async function runClean(opts: {
   const errors: string[] = [];
   for (const item of selected) {
     if (delSpinner) delSpinner.text = t('clean.deletingPath', { path: shortPath(item.path) });
-    const err = await removePath(item.path, { emptyOnly: item.emptyOnly });
+    let err: string | null;
+    if (item.path.startsWith('ollama:')) {
+      err = await removeOllamaModel(item.path.slice('ollama:'.length));
+    } else {
+      err = await removePath(item.path, { emptyOnly: item.emptyOnly });
+    }
     if (err) {
       errors.push(`${shortPath(item.path)}: ${err}`);
     } else {

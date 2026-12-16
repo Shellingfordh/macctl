@@ -112,25 +112,24 @@ enum AppCleaner {
     ([home] + parts).joined(separator: "/")
   }
 
-  /// Quick Clean (one-click): only rebuildable junk — no backups, sandboxes, ML weights, or deep heuristics.
+  /// Quick Clean (one-click): rebuildable junk only — no backups, orphans, or ML weights.
   static let quickCategories: [String] = [
     "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs",
     "homebrew", "launch-orphans", "rebuildable", "apps",
   ]
 
-  /// Clean… panel, pre-checked: review once — backups / orphans / dev / models.
+  /// Clean… panel, pre-checked (review once): backups / orphans / dev caches.
   static let cleanModerateCategories: [String] = [
-    "dev", "mail-backups", "app-support-orphans", "container-orphans", "ml-models",
+    "dev", "mail-backups", "app-support-orphans", "container-orphans",
   ]
 
-  /// Clean… panel, default unchecked (Downloads walk / user data).
-  /// File-walk groups (large/dupes/installer/ios) are built separately; the rest via `collect`.
+  /// Clean… panel, default unchecked.
   static let riskyCategories: [String] = [
     "large-files", "duplicates", "installer", "ios-backups",
-    "leftovers", "mail-attachments", "document-versions",
+    "leftovers", "mail-attachments", "document-versions", "ml-models",
   ]
 
-  /// Risky categories that are path aggregates (not per-file walk rows).
+  /// Risky categories that are path aggregates (Ollama is per-model rows, not here).
   static let riskyCollectCategories: [String] = [
     "leftovers", "mail-attachments", "document-versions",
   ]
@@ -414,6 +413,7 @@ enum AppCleaner {
     rows += scanCategories(quickCategories)
     rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
+    rows += ollamaModelRows() // per-model, default unchecked
     let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 60)
     let dupePaths = Set(dupes.compactMap(\.filePath))
     rows += dupes
@@ -525,9 +525,9 @@ enum AppCleaner {
     collect(ids: ids, measure: measure)
   }
 
-  /// Resolve Clean panel selection → delete targets (categories + individual files).
+  /// Resolve Clean panel selection → delete targets (categories + files + ollama models).
   static func items(forSelection ids: [String], rows: [CatRow]) -> [Item] {
-    let catIds = ids.filter { !$0.hasPrefix("path:") }
+    let catIds = ids.filter { !$0.hasPrefix("path:") && !$0.hasPrefix("ollama:") }
     var out = collect(ids: catIds, measure: false)
     let rowById = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
     for id in ids where id.hasPrefix("path:") {
@@ -540,6 +540,17 @@ enum AppCleaner {
         name: meta?.name ?? (path as NSString).lastPathComponent,
         emptyOnly: false,
         risk: meta?.risk ?? "risky"
+      ))
+    }
+    for id in ids where id.hasPrefix("ollama:") {
+      let meta = rowById[id]
+      out.append(Item(
+        path: id,
+        size: meta?.size ?? 0,
+        category: "ml-models",
+        name: meta?.name ?? id,
+        emptyOnly: false,
+        risk: "risky"
       ))
     }
     return out
@@ -560,6 +571,18 @@ enum AppCleaner {
 
     DispatchQueue.concurrentPerform(iterations: items.count) { i in
       let item = items[i]
+      if item.path.hasPrefix("ollama:") {
+        let name = String(item.path.dropFirst("ollama:".count))
+        let bytes = item.size
+        if let err = removeOllamaModel(name) {
+          fails[i] = 1
+          errs[i] = "ollama \(name): \(err)"
+        } else {
+          oks[i] = 1
+          freeds[i] = max(bytes, 0)
+        }
+        return
+      }
       let path = (item.path as NSString).expandingTildeInPath
       if isProtected(path) {
         fails[i] = 1
@@ -611,6 +634,17 @@ enum AppCleaner {
     var freed: Int64 = 0
     var errors: [String] = []
     for item in items {
+      if item.path.hasPrefix("ollama:") {
+        let name = String(item.path.dropFirst("ollama:".count))
+        if let err = removeOllamaModel(name) {
+          failed += 1
+          if errors.count < 8 { errors.append("ollama \(name): \(err)") }
+        } else {
+          ok += 1
+          freed += max(item.size, 0)
+        }
+        continue
+      }
       let path = (item.path as NSString).expandingTildeInPath
       if isProtected(path) {
         failed += 1
@@ -903,16 +937,6 @@ enum AppCleaner {
     if set.contains("apps") {
       raw += applicationCacheItems()
     }
-    if set.contains("ml-models") {
-      raw += [
-        entry("Ollama models", p(".ollama", "models"), "ml-models", emptyOnly: true, risk: "moderate"),
-        entry(
-          "Telegram data",
-          p("Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"),
-          "ml-models", emptyOnly: true, risk: "moderate"
-        ),
-      ]
-    }
     if set.contains("launch-orphans") {
       raw += launchOrphanItems()
     }
@@ -1031,9 +1055,124 @@ enum AppCleaner {
       entry("Obsidian Cache", p("Library", "Application Support", "obsidian", "Cache"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Dropbox Cache", p("Library", "Caches", "Dropbox"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Google Drive Cache", p("Library", "Caches", "com.google.drivefs"), "apps", emptyOnly: true, risk: "moderate"),
+      entry(
+        "Telegram data",
+        p("Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"),
+        "apps", emptyOnly: true, risk: "moderate"
+      ),
     ]
     items += appSupportCacheItems()
     return items
+  }
+
+  /// One Clean-panel row per Ollama model (default unchecked).
+  private static func ollamaModelRows() -> [CatRow] {
+    listOllamaModels().filter { $0.size > 0 }.map { model in
+      CatRow(
+        id: "ollama:\(model.name)",
+        name: "Ollama · \(model.name)",
+        group: "ml-models",
+        risk: "risky",
+        count: 1,
+        size: model.size,
+        selected: false,
+        subtitle: L("ollama.modelHint")
+      )
+    }
+  }
+
+  private struct OllamaModelInfo {
+    var name: String
+    var manifestPath: String
+    var size: Int64
+    var digests: [String]
+  }
+
+  private static func listOllamaModels() -> [OllamaModelInfo] {
+    let library = p(".ollama", "models", "manifests", "registry.ollama.ai", "library")
+    let fm = FileManager.default
+    guard let models = try? fm.contentsOfDirectory(atPath: library) else { return [] }
+    var out: [OllamaModelInfo] = []
+    for model in models {
+      let modelRoot = (library as NSString).appendingPathComponent(model)
+      guard let tags = try? fm.contentsOfDirectory(atPath: modelRoot) else { continue }
+      for tag in tags {
+        let manifestPath = (modelRoot as NSString).appendingPathComponent(tag)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: manifestPath, isDirectory: &isDir), !isDir.boolValue else { continue }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: manifestPath)),
+              let json = try? JSONSerialization.jsonObject(with: data) else { continue }
+        let digests = ollamaDigests(from: json)
+        var size: Int64 = 0
+        for d in digests {
+          let blob = ollamaBlobPath(d)
+          if let attrs = try? fm.attributesOfItem(atPath: blob),
+             let n = (attrs[.size] as? NSNumber)?.int64Value {
+            size += n
+          }
+        }
+        out.append(OllamaModelInfo(
+          name: "\(model):\(tag)",
+          manifestPath: manifestPath,
+          size: size,
+          digests: digests
+        ))
+      }
+    }
+    return out.sorted { $0.size > $1.size }
+  }
+
+  private static func ollamaDigests(from json: Any) -> [String] {
+    var set = Set<String>()
+    func walk(_ node: Any) {
+      if let arr = node as? [Any] {
+        for x in arr { walk(x) }
+        return
+      }
+      guard let dict = node as? [String: Any] else { return }
+      if let d = dict["digest"] as? String, d.hasPrefix("sha256:") {
+        set.insert(d)
+      }
+      for v in dict.values { walk(v) }
+    }
+    walk(json)
+    return Array(set)
+  }
+
+  private static func ollamaBlobPath(_ digest: String) -> String {
+    let id = digest.replacingOccurrences(of: "sha256:", with: "sha256-")
+    return p(".ollama", "models", "blobs", id)
+  }
+
+  /// Prefer `ollama rm`; if daemon is down, delete manifest + unreferenced blobs.
+  private static func removeOllamaModel(_ name: String) -> String? {
+    let models = listOllamaModels()
+    guard let hit = models.first(where: { $0.name == name }) else {
+      return "unknown model"
+    }
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    proc.arguments = ["ollama", "rm", name]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+      if proc.terminationStatus == 0 { return nil }
+    } catch {
+      // fall through to file delete
+    }
+    let fm = FileManager.default
+    let keep = Set(models.filter { $0.manifestPath != hit.manifestPath }.flatMap(\.digests))
+    do {
+      try fm.removeItem(atPath: hit.manifestPath)
+    } catch {
+      return error.localizedDescription
+    }
+    for d in hit.digests where !keep.contains(d) {
+      try? fm.removeItem(atPath: ollamaBlobPath(d))
+    }
+    return nil
   }
 
   /// Shallow Application Support/*/Cache dirs (CLI keeps top 25 after measure).

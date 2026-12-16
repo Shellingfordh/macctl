@@ -7,6 +7,7 @@ import { named } from '../lib/collect.js';
 import { exists, getSize, mapPool } from '../lib/fs.js';
 import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
 import { appSupportFolderHasApp, installedAppNames } from '../lib/app-match.js';
+import { listOllamaModels } from '../lib/ollama.js';
 import { categoryName, groupName } from '../lib/i18n.js';
 
 export type ScanOptions = {
@@ -23,9 +24,9 @@ const QUICK: CategoryId[] = [
   'homebrew', 'launch-orphans', 'rebuildable', 'apps',
 ];
 
-/** Matches menubar Clean pre-checked moderate (review once). */
+/** Matches menubar Clean pre-checked moderate (review once — not one-click Quick). */
 const MODERATE: CategoryId[] = [
-  'dev', 'mail-backups', 'app-support-orphans', 'container-orphans', 'ml-models',
+  'dev', 'mail-backups', 'app-support-orphans', 'container-orphans',
 ];
 
 /** Default CLI scan without --risky = Quick + Moderate. */
@@ -33,7 +34,7 @@ const DEFAULT_SAFE: CategoryId[] = [...QUICK, ...MODERATE];
 
 const RISKY: CategoryId[] = [
   'installer', 'leftovers', 'docker', 'large-files', 'ios-backups',
-  'mail-attachments', 'document-versions', 'duplicates',
+  'mail-attachments', 'document-versions', 'duplicates', 'ml-models',
 ];
 
 export function defaultCategories(includeRisky = false): CategoryId[] {
@@ -127,16 +128,14 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'Obsidian Cache', path: P.obsidian, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Dropbox Cache', path: P.dropbox, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Google Drive Cache', path: P.gdrive, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, emptyOnly: true, note: 'may include media cache' },
       ]);
       const support = await scanAppSupportCaches();
       const seen = new Set(known.map((i) => i.path));
       return [...known, ...support.filter((i) => !seen.has(i.path))];
     }
     case 'ml-models':
-      return named([
-        { name: 'Ollama models', path: P.ollamaModels, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true, note: 'local LLM weights; re-pull if needed' },
-        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, emptyOnly: true, note: 'may include media cache' },
-      ]);
+      return scanOllamaModels();
     case 'finder':
       return scanFinder();
     case 'installer':
@@ -611,6 +610,22 @@ async function scanHomeCache(): Promise<CleanableItem[]> {
     return [];
   }
   return out.sort((a, b) => b.size - a.size).slice(0, 30);
+}
+
+/** One row per Ollama model — risky / opt-in (`ollama:name` path for delete). */
+async function scanOllamaModels(): Promise<CleanableItem[]> {
+  const models = await listOllamaModels();
+  // Skip 0-byte cloud stubs (no local weights)
+  return models.filter((m) => m.size > 0).map((m) => ({
+    path: `ollama:${m.name}`,
+    size: m.size,
+    name: `Ollama · ${m.name}`,
+    isDirectory: false,
+    risk: 'risky' as const,
+    category: 'ml-models' as const,
+    rebuildable: true,
+    note: '勾选要删的模型；可用 ollama pull 再下',
+  }));
 }
 
 /** ~/Library/Mail.backup* and similar Mail migration leftovers. */

@@ -92,7 +92,7 @@ const en: Dict = {
   'cat.home-cache': 'Home ~/.cache',
   'cat.mail-backups': 'Mail backups',
   'cat.rebuildable': 'Rebuildable system data',
-  'cat.ml-models': 'Models & chat data',
+  'cat.ml-models': 'Ollama models',
   'desc.trash': '~/.Trash',
   'desc.temp': '/tmp and user temp',
   'desc.user-cache': '~/Library/Caches (excluding browser/dev)',
@@ -116,7 +116,7 @@ const en: Dict = {
   'desc.home-cache': '~/.cache (codex-runtimes, uv, pip helpers, …)',
   'desc.mail-backups': '~/Library/Mail.backup* migration leftovers',
   'desc.rebuildable': 'Photos analysis / media artwork caches that rebuild',
-  'desc.ml-models': 'Ollama weights / Telegram data (review before delete)',
+  'desc.ml-models': 'Per-model Ollama weights (opt-in; never Quick Clean)',
 };
 
 const zh: Dict = {
@@ -205,7 +205,7 @@ const zh: Dict = {
   'cat.home-cache': '用户 ~/.cache',
   'cat.mail-backups': '邮件备份残留',
   'cat.rebuildable': '可重建系统数据',
-  'cat.ml-models': '模型与聊天数据',
+  'cat.ml-models': 'Ollama 模型',
   'desc.trash': '~/.Trash',
   'desc.temp': '/tmp 与用户临时目录',
   'desc.user-cache': '~/Library/Caches（排除浏览器与开发缓存）',
@@ -229,7 +229,7 @@ const zh: Dict = {
   'desc.home-cache': '~/.cache（codex-runtimes、uv 等）',
   'desc.mail-backups': '~/Library/Mail.backup* 迁移备份残留',
   'desc.rebuildable': '照片分析 / 媒体封面等可重建缓存',
-  'desc.ml-models': 'Ollama 模型 / Telegram 数据（删除前请确认）',
+  'desc.ml-models': '按模型勾选删除（不进 Quick；需 --risky 或 Clean 面板）',
 };
 
 /** Thin overlays on English for common system languages. */
