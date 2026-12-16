@@ -693,18 +693,27 @@ enum AppCleaner {
     if r.ok == 0 && r.failed == 0 {
       return L("nothing")
     }
+    var text: String
     // Quick clean often has size=0 (skipped du) — don't claim fake bytes
     if r.freed <= 0 {
       if r.failed == 0 {
-        return String(format: L("cleanSummaryOkNoSize"), r.ok)
+        text = String(format: L("cleanSummaryOkNoSize"), r.ok)
+      } else {
+        text = String(format: L("cleanSummaryPartialNoSize"), r.ok, r.failed)
       }
-      return String(format: L("cleanSummaryPartialNoSize"), r.ok, r.failed)
+    } else {
+      let freed = AppDelegate.formatBytes(r.freed)
+      if r.failed == 0 {
+        text = String(format: L("cleanSummaryOk"), r.ok, freed)
+      } else {
+        text = String(format: L("cleanSummaryPartial"), r.ok, freed, r.failed)
+      }
     }
-    let freed = AppDelegate.formatBytes(r.freed)
-    if r.failed == 0 {
-      return String(format: L("cleanSummaryOk"), r.ok, freed)
+    if !r.errors.isEmpty {
+      text += "\n\n" + r.errors.prefix(6).joined(separator: "\n")
+      ScanLog.write("clean errors: " + r.errors.joined(separator: " | "))
     }
-    return String(format: L("cleanSummaryPartial"), r.ok, freed, r.failed)
+    return text
   }
 
   // MARK: - Risky scans (Clean… — system TCC on first access)

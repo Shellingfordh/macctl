@@ -40,20 +40,43 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     case item(rowIndex: Int)
   }
 
-  /// Duplicates first among risky groups.
-  private static let riskyOrder = ["duplicates", "large-files", "installer", "ios-backups"]
+  /// Preferred order for risky groups; any other risky `group` is appended automatically.
+  private static let riskyOrder = [
+    "duplicates", "large-files", "installer", "ios-backups",
+    "ml-models", "leftovers", "mail-attachments", "document-versions",
+  ]
 
   init(rows: [CatRow], onConfirm: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
     self.rows = rows
     self.onConfirm = onConfirm
     self.onCancel = onCancel
     super.init()
+    // Ollama / other opt-in groups start expanded so they’re visible
+    if rows.contains(where: { $0.group == "ml-models" }) {
+      expanded.insert("ml-models")
+    }
     build()
   }
 
   func show() {
     NSApp.activate(ignoringOtherApps: true)
     window.makeKeyAndOrderFront(nil)
+  }
+
+  private func riskyGroupsInOrder() -> [String] {
+    var seen = Set<String>()
+    var out: [String] = []
+    for g in Self.riskyOrder {
+      if rows.contains(where: { $0.group == g && $0.risk == "risky" }) {
+        out.append(g)
+        seen.insert(g)
+      }
+    }
+    let extras = Set(rows.filter { $0.risk == "risky" }.map(\.group))
+      .subtracting(seen)
+      .subtracting(["safe"])
+      .sorted()
+    return out + extras
   }
 
   private func lines() -> [Line] {
@@ -66,7 +89,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
         for i in safeIdx { out.append(.item(rowIndex: i)) }
       }
     }
-    for group in Self.riskyOrder {
+    for group in riskyGroupsInOrder() {
       let idx = rows.indices.filter { rows[$0].group == group }
       guard !idx.isEmpty else { continue }
       let size = idx.reduce(Int64(0)) { $0 + rows[$1].size }
