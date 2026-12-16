@@ -31,6 +31,10 @@ fi
     --outfile="$RES/macctl/cli.cjs"
 )
 chmod 644 "$RES/macctl/cli.cjs"
+# Shared tier / ML path contracts (single source for CLI runtime + Swift Resources)
+mkdir -p "$RES/shared"
+cp "$REPO_ROOT/shared/"*.json "$RES/shared/"
+cp "$REPO_ROOT/shared/"*.json "$RES/macctl/"
 printf '%s\n' "$NODE_VERSION" > "$RES/macctl/RUNTIME_VERSION"
 
 cat > "$RES/macctl/run" <<'EOF'

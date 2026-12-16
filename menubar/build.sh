@@ -47,15 +47,18 @@ lipo -create -output "$OUT/Contents/MacOS/MacctlMenu" \
 file "$OUT/Contents/MacOS/MacctlMenu"
 
 cp "$ROOT/Info.plist" "$OUT/Contents/Info.plist"
-mkdir -p "$OUT/Contents/Resources"
+mkdir -p "$OUT/Contents/Resources/shared"
 if [[ -f "$ROOT/AppIcon.icns" ]]; then
   cp "$ROOT/AppIcon.icns" "$OUT/Contents/Resources/AppIcon.icns"
 fi
+# Canonical clean tiers + ML path roots (Swift + CLI)
+REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+cp "$REPO_ROOT/shared/"*.json "$OUT/Contents/Resources/shared/"
 # Self-contained CLI inside the app (separate from Terminal install.sh CLI)
 bash "$ROOT/bundle-cli.sh" "$OUT"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.2.31" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.2.31" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.3.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
 # Stable ad-hoc signature so Files & Folders TCC sticks better across launches
 codesign --force --deep --sign - "$OUT" 2>/dev/null || true

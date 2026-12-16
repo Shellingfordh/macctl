@@ -1,24 +1,15 @@
+import { readFileSync } from 'fs';
 import { readdir, stat } from 'fs/promises';
-import { join } from 'path';
+import { dirname, join } from 'path';
+import { fileURLToPath } from 'url';
 import { exists, getSize } from './fs.js';
 import { HOME } from './paths.js';
 import { listOllamaModels } from './ollama.js';
 import type { CleanableItem } from '../types.js';
+import { HOME_CACHE_ML_SKIP_FROM_TIERS } from './clean-tiers.js';
 
 /** ~/.cache names that belong to ML weights — never Quick Clean via home-cache. */
-export const HOME_CACHE_ML_SKIP = new Set([
-  'huggingface',
-  'torch',
-  'mlx',
-  'llama.cpp',
-  'llama-cpp',
-  'gpt4all',
-  'lm-studio',
-  'lmstudio',
-  'whisper',
-  'huggingface_hub',
-  'transformers',
-]);
+export const HOME_CACHE_ML_SKIP = HOME_CACHE_ML_SKIP_FROM_TIERS;
 
 export type MlTarget = {
   /** Selection id: `ollama:name` or absolute path */
@@ -27,6 +18,65 @@ export type MlTarget = {
   path: string;
   size: number;
 };
+
+type MlRootsFile = {
+  dirChildren: { prefix: string; roots: string[] }[];
+  wholeDirs: { label: string; path: string; minBytes?: number }[];
+  huggingfaceHub: string;
+  exts: string[];
+};
+
+function expandHome(p: string): string {
+  if (p.startsWith('~/')) return join(HOME, p.slice(2));
+  if (p === '~') return HOME;
+  return p;
+}
+
+function moduleDirs(): string[] {
+  const dirs: string[] = [];
+  if (process.argv[1]) dirs.push(dirname(process.argv[1]));
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const d = (globalThis as any).__dirname as string | undefined;
+    if (d) dirs.push(d);
+  } catch {
+    // ignore
+  }
+  try {
+    const u = import.meta.url;
+    if (u) dirs.push(dirname(fileURLToPath(u)));
+  } catch {
+    // ignore
+  }
+  dirs.push(process.cwd());
+  return [...new Set(dirs.filter(Boolean))];
+}
+
+function loadMlRoots(): MlRootsFile {
+  const candidates: string[] = [];
+  for (const dir of moduleDirs()) {
+    candidates.push(
+      join(dir, 'ml-path-roots.json'),
+      join(dir, 'shared', 'ml-path-roots.json'),
+      join(dir, '../shared', 'ml-path-roots.json'),
+      join(dir, '../../shared', 'ml-path-roots.json'),
+    );
+  }
+  candidates.push(join(process.cwd(), 'shared/ml-path-roots.json'));
+  for (const p of candidates) {
+    try {
+      return JSON.parse(readFileSync(p, 'utf8')) as MlRootsFile;
+    } catch {
+      // next
+    }
+  }
+  return {
+    dirChildren: [],
+    wholeDirs: [],
+    huggingfaceHub: '~/.cache/huggingface/hub',
+    exts: ['.gguf', '.bin', '.safetensors', '.mlx'],
+  };
+}
 
 async function dirSizeIfExists(path: string, minBytes = 1024 * 1024): Promise<number> {
   if (!(await exists(path))) return 0;
@@ -39,8 +89,8 @@ async function dirSizeIfExists(path: string, minBytes = 1024 * 1024): Promise<nu
 }
 
 /** HuggingFace hub repos: ~/.cache/huggingface/hub/models--org--name */
-async function listHuggingFaceHub(): Promise<MlTarget[]> {
-  const hub = join(HOME, '.cache', 'huggingface', 'hub');
+async function listHuggingFaceHub(hubRel: string): Promise<MlTarget[]> {
+  const hub = expandHome(hubRel);
   if (!(await exists(hub))) return [];
   const out: MlTarget[] = [];
   let names: string[] = [];
@@ -71,17 +121,13 @@ async function listHuggingFaceHub(): Promise<MlTarget[]> {
   return out;
 }
 
-/** Flat model files / folders under known vendor roots. */
 async function listUnderRoot(
   root: string,
   labelPrefix: string,
-  opts?: { exts?: string[]; maxDepth?: number },
+  exts: string[],
 ): Promise<MlTarget[]> {
   if (!(await exists(root))) return [];
-  const exts = opts?.exts ?? ['.gguf', '.bin', '.safetensors', '.mlx'];
   const out: MlTarget[] = [];
-
-  // Prefer listing immediate children (common for LM Studio / GPT4All model dirs)
   let names: string[] = [];
   try {
     names = await readdir(root);
@@ -121,9 +167,9 @@ async function wholeDir(path: string, label: string, minBytes = 8 * 1024 * 1024)
  * Opt-in only (risk: risky) — never Quick Clean.
  */
 export async function listAllMlTargets(): Promise<MlTarget[]> {
+  const cfg = loadMlRoots();
   const chunks: MlTarget[][] = [];
 
-  // Ollama — per model
   const ollama = await listOllamaModels();
   chunks.push(
     ollama
@@ -136,45 +182,18 @@ export async function listAllMlTargets(): Promise<MlTarget[]> {
       })),
   );
 
-  chunks.push(await listHuggingFaceHub());
+  chunks.push(await listHuggingFaceHub(cfg.huggingfaceHub));
 
-  // Aggregate HF caches that aren’t per-repo (datasets / xet)
-  chunks.push(await wholeDir(join(HOME, '.cache', 'huggingface', 'xet'), 'HuggingFace · xet cache'));
-  chunks.push(await wholeDir(join(HOME, '.cache', 'huggingface', 'datasets'), 'HuggingFace · datasets'));
-
-  // LM Studio
-  for (const root of [
-    join(HOME, '.lmstudio', 'models'),
-    join(HOME, '.cache', 'lm-studio', 'models'),
-    join(HOME, 'Library', 'Application Support', 'LM Studio', 'models'),
-    join(HOME, 'Library', 'Application Support', 'LM Studio', '.internal', 'models'),
-  ]) {
-    chunks.push(await listUnderRoot(root, 'LM Studio'));
+  for (const group of cfg.dirChildren) {
+    for (const root of group.roots) {
+      chunks.push(await listUnderRoot(expandHome(root), group.prefix, cfg.exts));
+    }
   }
 
-  // GPT4All
-  for (const root of [
-    join(HOME, 'Library', 'Application Support', 'nomic.ai', 'GPT4All'),
-    join(HOME, '.local', 'share', 'nomic.ai', 'GPT4All'),
-    join(HOME, 'Library', 'Application Support', 'GPT4All'),
-  ]) {
-    chunks.push(await listUnderRoot(root, 'GPT4All'));
+  for (const w of cfg.wholeDirs) {
+    chunks.push(await wholeDir(expandHome(w.path), w.label, w.minBytes ?? 8 * 1024 * 1024));
   }
 
-  // llama.cpp / MLX / whisper / torch hub
-  chunks.push(await wholeDir(join(HOME, '.cache', 'llama.cpp'), 'llama.cpp · cache'));
-  chunks.push(await wholeDir(join(HOME, '.cache', 'llama-cpp'), 'llama.cpp · cache'));
-  chunks.push(await listUnderRoot(join(HOME, '.cache', 'mlx'), 'MLX'));
-  chunks.push(await wholeDir(join(HOME, '.cache', 'whisper'), 'Whisper · cache'));
-  chunks.push(await wholeDir(join(HOME, '.cache', 'torch', 'hub'), 'PyTorch · hub'));
-
-  // Jan / LocalAI / Open WebUI
-  chunks.push(await listUnderRoot(join(HOME, 'Library', 'Application Support', 'Jan', 'data', 'models'), 'Jan'));
-  chunks.push(await listUnderRoot(join(HOME, '.jan', 'models'), 'Jan'));
-  chunks.push(await listUnderRoot(join(HOME, '.local', 'share', 'localai', 'models'), 'LocalAI'));
-  chunks.push(await wholeDir(join(HOME, '.open-webui'), 'Open WebUI · data', 32 * 1024 * 1024));
-
-  // Dedupe by path
   const seen = new Set<string>();
   const out: MlTarget[] = [];
   for (const list of chunks) {

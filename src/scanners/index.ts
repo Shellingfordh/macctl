@@ -8,6 +8,12 @@ import { exists, getSize, mapPool } from '../lib/fs.js';
 import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
 import { appSupportFolderHasApp, installedAppNames } from '../lib/app-match.js';
 import { HOME_CACHE_ML_SKIP, mlTargetsAsCleanableItems } from '../lib/ml-stores.js';
+import {
+  defaultCategories as tiersDefault,
+  MODERATE_CATEGORIES,
+  QUICK_CATEGORIES,
+  RISKY_CATEGORIES,
+} from '../lib/clean-tiers.js';
 import { categoryName, groupName } from '../lib/i18n.js';
 
 export type ScanOptions = {
@@ -18,27 +24,12 @@ export type ScanOptions = {
   onProgress?: (label: string) => void;
 };
 
-/** Matches menubar Quick Clean — rebuildable junk only. */
-const QUICK: CategoryId[] = [
-  'trash', 'temp', 'finder', 'browser', 'user-cache', 'home-cache', 'user-logs',
-  'homebrew', 'launch-orphans', 'rebuildable', 'apps',
-];
-
-/** Matches menubar Clean pre-checked moderate (review once — not one-click Quick). */
-const MODERATE: CategoryId[] = [
-  'dev', 'mail-backups', 'app-support-orphans', 'container-orphans',
-];
-
-/** Default CLI scan without --risky = Quick + Moderate. */
-const DEFAULT_SAFE: CategoryId[] = [...QUICK, ...MODERATE];
-
-const RISKY: CategoryId[] = [
-  'installer', 'leftovers', 'docker', 'large-files', 'ios-backups',
-  'mail-attachments', 'document-versions', 'duplicates', 'ml-models',
-];
+export const QUICK = QUICK_CATEGORIES;
+export const MODERATE = MODERATE_CATEGORIES;
+export const RISKY = RISKY_CATEGORIES;
 
 export function defaultCategories(includeRisky = false): CategoryId[] {
-  return includeRisky ? [...DEFAULT_SAFE, ...RISKY] : [...DEFAULT_SAFE];
+  return tiersDefault(includeRisky);
 }
 
 export async function scanAll(options: ScanOptions = {}): Promise<CleanableItem[]> {
@@ -168,6 +159,10 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
       return scanAppSupportOrphans();
     case 'container-orphans':
       return scanContainerOrphans();
+    case 'group-container-orphans':
+      return scanGroupContainerOrphans();
+    case 'root-orphans':
+      return scanRootOrphans();
     case 'home-cache':
       return scanHomeCache();
     case 'mail-backups':
@@ -505,6 +500,12 @@ async function scanLaunchOrphans(): Promise<CleanableItem[]> {
 }
 
 /** Application Support folders with no matching installed .app — moderate, safe to remove. */
+function isForeignOwner(uid: number | undefined): boolean {
+  const me = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  if (me === undefined || uid === undefined) return false;
+  return uid !== me;
+}
+
 async function scanAppSupportOrphans(): Promise<CleanableItem[]> {
   if (!(await exists(P.appSupport))) return [];
   const installed = await installedAppNames();
@@ -517,13 +518,8 @@ async function scanAppSupportOrphans(): Promise<CleanableItem[]> {
       try {
         const s = await stat(path);
         if (!s.isDirectory()) continue;
-      } catch {
-        continue;
-      }
-      try {
-        const s = await stat(path);
-        // Skip root-owned leftovers (e.g. ape-party) — user clean will fail without sudo
-        if (typeof s.uid === 'number' && s.uid !== process.getuid?.()) continue;
+        // Root/other-owned → root-orphans (admin delete)
+        if (isForeignOwner(s.uid)) continue;
       } catch {
         continue;
       }
@@ -542,6 +538,65 @@ async function scanAppSupportOrphans(): Promise<CleanableItem[]> {
     }
   } catch {
     return [];
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+
+/** Root/other-uid leftovers under Application Support / Containers (need admin). */
+async function scanRootOrphans(): Promise<CleanableItem[]> {
+  const installed = await installedAppNames();
+  const bundles = await installedBundleIds();
+  const out: CleanableItem[] = [];
+  const me = typeof process.getuid === 'function' ? process.getuid() : -1;
+
+  const consider = async (
+    path: string,
+    name: string,
+    kind: string,
+  ) => {
+    try {
+      const s = await stat(path);
+      if (!s.isDirectory()) return;
+      if (!isForeignOwner(s.uid)) return;
+      const size = await getSize(path);
+      if (size < 64 * 1024) return;
+      out.push({
+        path,
+        size,
+        name: `Root leftover · ${name}`,
+        isDirectory: true,
+        risk: 'moderate',
+        category: 'root-orphans',
+        rebuildable: false,
+        note: `${kind}; uid=${s.uid} (you=${me}) — needs administrator`,
+      });
+    } catch {
+      // skip
+    }
+  };
+
+  if (await exists(P.appSupport)) {
+    try {
+      for (const name of await readdir(P.appSupport)) {
+        if (name.startsWith('.')) continue;
+        if (appSupportFolderHasApp(name, installed)) continue;
+        await consider(join(P.appSupport, name), name, 'Application Support');
+      }
+    } catch {
+      // skip
+    }
+  }
+  if (await exists(P.containers)) {
+    try {
+      for (const name of await readdir(P.containers)) {
+        if (name.startsWith('.') || name.startsWith('com.apple.')) continue;
+        if (bundles.has(name)) continue;
+        if ([...bundles].some((id) => name === id || name.startsWith(id + '.'))) continue;
+        await consider(join(P.containers, name), name, 'Containers');
+      }
+    } catch {
+      // skip
+    }
   }
   return out.sort((a, b) => b.size - a.size).slice(0, 40);
 }
@@ -579,6 +634,50 @@ async function scanContainerOrphans(): Promise<CleanableItem[]> {
         category: 'container-orphans',
         rebuildable: false,
         note: '无对应已安装 App 的 sandbox',
+      });
+    }
+  } catch {
+    return [];
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+
+/** Group Containers without matching installed app (skip group.com.apple.*). */
+async function scanGroupContainerOrphans(): Promise<CleanableItem[]> {
+  if (!(await exists(P.groupContainers))) return [];
+  const bundles = await installedBundleIds();
+  const installed = await installedAppNames();
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.groupContainers)) {
+      if (name.startsWith('.')) continue;
+      if (name.startsWith('group.com.apple.') || name.startsWith('com.apple.')) continue;
+      // TeamID.bundle or group.bundle — try match trailing bundle-ish token
+      const tail = name.includes('.') ? name.split('.').slice(-2).join('.') : name;
+      if (bundles.has(name) || bundles.has(tail)) continue;
+      if ([...bundles].some((id) => name.endsWith(id) || name.includes(id))) continue;
+      // Heuristic name match against installed apps (e.g. Telegram)
+      const lower = name.toLowerCase();
+      if ([...installed].some((a) => a.length >= 4 && lower.includes(a))) continue;
+      const path = join(P.groupContainers, name);
+      try {
+        const s = await stat(path);
+        if (!s.isDirectory()) continue;
+        if (isForeignOwner(s.uid)) continue;
+      } catch {
+        continue;
+      }
+      const size = await getSize(path);
+      if (size < 5 * 1024 * 1024) continue;
+      out.push({
+        path,
+        size,
+        name: `Orphan group · ${name}`,
+        isDirectory: true,
+        risk: 'moderate',
+        category: 'group-container-orphans',
+        rebuildable: false,
+        note: 'Group Containers 无对应已安装 App',
       });
     }
   } catch {

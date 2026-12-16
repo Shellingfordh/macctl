@@ -21,6 +21,8 @@ export type CategoryId =
   | 'launch-orphans'
   | 'app-support-orphans'
   | 'container-orphans'
+  | 'group-container-orphans'
+  | 'root-orphans'
   | 'home-cache'
   | 'mail-backups'
   | 'rebuildable'
@@ -69,6 +71,8 @@ export const CATEGORIES: Record<CategoryId, CategoryMeta> = {
   'launch-orphans': { id: 'launch-orphans', group: 'Maintenance', risk: 'moderate' },
   'app-support-orphans': { id: 'app-support-orphans', group: 'Apps', risk: 'moderate' },
   'container-orphans': { id: 'container-orphans', group: 'Apps', risk: 'moderate' },
+  'group-container-orphans': { id: 'group-container-orphans', group: 'Apps', risk: 'moderate' },
+  'root-orphans': { id: 'root-orphans', group: 'Apps', risk: 'moderate' },
   'home-cache': { id: 'home-cache', group: 'System junk', risk: 'moderate' },
   'mail-backups': { id: 'mail-backups', group: 'Storage', risk: 'moderate' },
   rebuildable: { id: 'rebuildable', group: 'System junk', risk: 'moderate' },

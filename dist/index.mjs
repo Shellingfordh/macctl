@@ -6,11 +6,11 @@ import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import ora from "ora";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
 import { dirname, extname, join, resolve } from "path";
-import { constants, existsSync } from "fs";
+import { constants, existsSync, readFileSync } from "fs";
 import { promisify } from "util";
+import { fileURLToPath } from "url";
 import checkbox from "@inquirer/checkbox";
 import confirm from "@inquirer/confirm";
-import { fileURLToPath } from "url";
 // \0rolldown/runtime.js
 var __defProp = Object.defineProperty;
 var __exportAll = (all, no_symbols) => {
@@ -156,6 +156,11 @@ const CATEGORIES = {
 		group: "Storage",
 		risk: "risky"
 	},
+	"document-versions": {
+		id: "document-versions",
+		group: "Storage",
+		risk: "risky"
+	},
 	duplicates: {
 		id: "duplicates",
 		group: "Storage",
@@ -165,6 +170,46 @@ const CATEGORIES = {
 		id: "launch-orphans",
 		group: "Maintenance",
 		risk: "moderate"
+	},
+	"app-support-orphans": {
+		id: "app-support-orphans",
+		group: "Apps",
+		risk: "moderate"
+	},
+	"container-orphans": {
+		id: "container-orphans",
+		group: "Apps",
+		risk: "moderate"
+	},
+	"group-container-orphans": {
+		id: "group-container-orphans",
+		group: "Apps",
+		risk: "moderate"
+	},
+	"root-orphans": {
+		id: "root-orphans",
+		group: "Apps",
+		risk: "moderate"
+	},
+	"home-cache": {
+		id: "home-cache",
+		group: "System junk",
+		risk: "moderate"
+	},
+	"mail-backups": {
+		id: "mail-backups",
+		group: "Storage",
+		risk: "moderate"
+	},
+	rebuildable: {
+		id: "rebuildable",
+		group: "System junk",
+		risk: "moderate"
+	},
+	"ml-models": {
+		id: "ml-models",
+		group: "Apps",
+		risk: "risky"
 	}
 };
 // src/lib/fs.ts
@@ -350,10 +395,18 @@ const P = {
 	appSupport: join(HOME, "Library", "Application Support"),
 	containers: join(HOME, "Library", "Containers"),
 	groupContainers: join(HOME, "Library", "Group Containers"),
+	homeCache: join(HOME, ".cache"),
+	library: join(HOME, "Library"),
+	ollamaModels: join(HOME, ".ollama", "models"),
+	mediaAnalysis: join(HOME, "Library", "Containers", "com.apple.mediaanalysisd"),
+	ampArtwork: join(HOME, "Library", "Containers", "com.apple.AMPArtworkAgent"),
 	launchAgents: join(HOME, "Library", "LaunchAgents"),
 	savedState: join(HOME, "Library", "Saved Application State"),
 	iosBackups: join(HOME, "Library", "Application Support", "MobileSync", "Backup"),
 	mailDownloads: join(HOME, "Library", "Containers", "com.apple.mail", "Data", "Library", "Mail Downloads"),
+	mailDownloadsLegacy: join(HOME, "Library", "Mail Downloads"),
+	documentRevisions: join(HOME, "Library", "DocumentRevisions"),
+	documentRevisionsVolume: "/.DocumentRevisions-V100",
 	chrome: join(HOME, "Library", "Caches", "Google", "Chrome"),
 	safari: join(HOME, "Library", "Caches", "com.apple.Safari"),
 	firefox: join(HOME, "Library", "Caches", "Firefox", "Profiles"),
@@ -396,6 +449,11 @@ const P = {
 	adobePremiere: join(HOME, "Library", "Caches", "Adobe", "Premiere Pro"),
 	adobeAfterEffects: join(HOME, "Library", "Caches", "Adobe", "After Effects"),
 	steam: join(HOME, "Library", "Application Support", "Steam", "appcache"),
+	/** Lark / Feishu regenerable bulk (not the whole LarkShell tree). */
+	larkSdkStorage: join(HOME, "Library", "Application Support", "LarkShell", "sdk_storage"),
+	larkAha: join(HOME, "Library", "Application Support", "LarkShell", "aha"),
+	larkCodeCache: join(HOME, "Library", "Application Support", "LarkShell", "CodeCache"),
+	larkSandboxRuntime: join(HOME, "Library", "Application Support", "LarkShell", "sandbox_runtime"),
 	discord: join(HOME, "Library", "Application Support", "discord", "Cache"),
 	spotify: join(HOME, "Library", "Caches", "com.spotify.client"),
 	slack: join(HOME, "Library", "Containers", "com.tinyspeck.slackmacgap", "Data", "Library", "Caches"),
@@ -442,6 +500,445 @@ const RESERVED_CACHE_NAMES = /* @__PURE__ */ new Set([
 	"com.apple.QuickLook.thumbnailcache",
 	"com.apple.ATS"
 ]);
+// src/lib/app-match.ts
+/** Application Support folder names that must never be treated as uninstall orphans. */
+const PROTECTED_APP_SUPPORT = /* @__PURE__ */ new Set([
+	"MobileSync",
+	"CallHistoryDB",
+	"CallHistoryTransactions",
+	"Knowledge",
+	"AddressBook",
+	"Apple",
+	"iCloud",
+	"CloudDocs",
+	"SyncServices",
+	"com.apple.sharedfilelist",
+	"CrashReporter"
+]);
+/** Folder name (lower) → alternate app name tokens that count as “still installed”. */
+const APP_SUPPORT_ALIASES = {
+	larkshell: [
+		"lark",
+		"feishu",
+		"飞书",
+		"larkshell",
+		"bytedance"
+	],
+	steam: ["steam"],
+	discord: ["discord"],
+	spotify: ["spotify"],
+	telegram: ["telegram"],
+	slack: ["slack"],
+	zoom: ["zoom"],
+	obs: ["obs"],
+	obsidian: ["obsidian"],
+	docker: ["docker"],
+	"code": [
+		"visual studio code",
+		"code",
+		"cursor"
+	]
+};
+async function installedAppNames() {
+	const names = /* @__PURE__ */ new Set();
+	for (const root of [P.applications, P.userApplications]) {
+		if (!await exists(root)) continue;
+		try {
+			for (const name of await readdir(root)) {
+				if (!name.endsWith(".app")) continue;
+				const base = name.slice(0, -4).toLowerCase();
+				names.add(base);
+				const plist = join(root, name, "Contents", "Info.plist");
+				if (!await exists(plist)) continue;
+				try {
+					const xml = await readFile(plist, "utf8");
+					for (const key of [
+						"CFBundleName",
+						"CFBundleDisplayName",
+						"CFBundleExecutable"
+					]) {
+						const m = xml.match(new RegExp(`<key>${key}</key>\\s*<string>([^<]+)</string>`));
+						if (m?.[1]) names.add(m[1].toLowerCase());
+					}
+				} catch {}
+			}
+		} catch {}
+	}
+	return names;
+}
+/** True if an installed app likely owns this Application Support folder. */
+function appSupportFolderHasApp(folder, installed) {
+	const n = folder.toLowerCase();
+	if (PROTECTED_APP_SUPPORT.has(folder) || n.startsWith("com.apple.")) return true;
+	if (installed.has(n)) return true;
+	if (APP_SUPPORT_ALIASES[n]?.some((a) => {
+		if (installed.has(a)) return true;
+		if (a.length < 4) return false;
+		return [...installed].some((i) => i.length >= 4 && (i.includes(a) || a.includes(i)));
+	})) return true;
+	for (const a of installed) {
+		if (a.length < 4) continue;
+		if (n.includes(a) || a.includes(n)) return true;
+	}
+	return false;
+}
+// src/lib/ollama.ts
+function blobPath(digest) {
+	const id = digest.replace("sha256:", "sha256-");
+	return join(P.ollamaModels, "blobs", id);
+}
+function digestsFromManifest(json) {
+	const out = /* @__PURE__ */ new Set();
+	const walk = (node) => {
+		if (!node || typeof node !== "object") return;
+		if (Array.isArray(node)) {
+			for (const x of node) walk(x);
+			return;
+		}
+		const o = node;
+		if (typeof o.digest === "string" && o.digest.startsWith("sha256:")) out.add(o.digest);
+		for (const v of Object.values(o)) walk(v);
+	};
+	walk(json);
+	return [...out];
+}
+/** List local Ollama models from manifests (works even if `ollama serve` is down). */
+async function listOllamaModels() {
+	const library = join(P.ollamaModels, "manifests", "registry.ollama.ai", "library");
+	if (!await exists(library)) return [];
+	const models = [];
+	let modelDirs = [];
+	try {
+		modelDirs = await readdir(library);
+	} catch {
+		return [];
+	}
+	for (const model of modelDirs) {
+		const modelRoot = join(library, model);
+		let tags = [];
+		try {
+			tags = await readdir(modelRoot);
+		} catch {
+			continue;
+		}
+		for (const tag of tags) {
+			const manifestPath = join(modelRoot, tag);
+			try {
+				if (!(await stat(manifestPath)).isFile()) continue;
+				const raw = await readFile(manifestPath, "utf8");
+				const digests = digestsFromManifest(JSON.parse(raw));
+				let size = 0;
+				for (const d of digests) try {
+					size += (await stat(blobPath(d))).size;
+				} catch {}
+				models.push({
+					name: `${model}:${tag}`,
+					manifestPath,
+					size,
+					digests
+				});
+			} catch {}
+		}
+	}
+	return models.sort((a, b) => b.size - a.size);
+}
+/** Collect digests still referenced by remaining manifests. */
+async function allReferencedDigests(exceptManifest) {
+	const refs = /* @__PURE__ */ new Set();
+	const models = await listOllamaModels();
+	for (const m of models) {
+		if (exceptManifest && m.manifestPath === exceptManifest) continue;
+		for (const d of m.digests) refs.add(d);
+	}
+	return refs;
+}
+/**
+* Remove one model. Prefer `ollama rm` when the daemon is up; otherwise delete
+* manifest + unreferenced blobs under ~/.ollama/models.
+*/
+async function removeOllamaModel(name) {
+	const hit = (await listOllamaModels()).find((m) => m.name === name);
+	if (!hit) return `unknown model: ${name}`;
+	if (spawnSync("ollama", ["rm", name], {
+		encoding: "utf8",
+		timeout: 6e4
+	}).status === 0) return null;
+	try {
+		const keep = await allReferencedDigests(hit.manifestPath);
+		await rm(hit.manifestPath, { force: true });
+		for (const d of hit.digests) {
+			if (keep.has(d)) continue;
+			try {
+				await rm(blobPath(d), { force: true });
+			} catch {}
+		}
+		return null;
+	} catch (e) {
+		return e instanceof Error ? e.message : String(e);
+	}
+}
+// src/lib/clean-tiers.ts
+const FALLBACK = {
+	quick: [
+		"trash",
+		"temp",
+		"finder",
+		"browser",
+		"user-cache",
+		"home-cache",
+		"user-logs",
+		"homebrew",
+		"launch-orphans",
+		"rebuildable",
+		"apps"
+	],
+	moderate: [
+		"dev",
+		"mail-backups",
+		"app-support-orphans",
+		"container-orphans",
+		"group-container-orphans",
+		"root-orphans"
+	],
+	risky: [
+		"installer",
+		"leftovers",
+		"docker",
+		"large-files",
+		"ios-backups",
+		"mail-attachments",
+		"document-versions",
+		"duplicates",
+		"ml-models"
+	],
+	riskyOrder: [
+		"duplicates",
+		"large-files",
+		"installer",
+		"ios-backups",
+		"ml-models",
+		"leftovers",
+		"mail-attachments",
+		"document-versions"
+	],
+	homeCacheMlSkip: [
+		"huggingface",
+		"torch",
+		"mlx",
+		"llama.cpp",
+		"llama-cpp",
+		"gpt4all",
+		"lm-studio",
+		"lmstudio",
+		"whisper",
+		"huggingface_hub",
+		"transformers",
+		"diffusers"
+	]
+};
+function moduleDirs$1() {
+	const dirs = [];
+	if (process.argv[1]) dirs.push(dirname(process.argv[1]));
+	try {
+		const d = globalThis.__dirname;
+		if (d) dirs.push(d);
+	} catch {}
+	try {
+		const u = import.meta.url;
+		if (u) dirs.push(dirname(fileURLToPath(u)));
+	} catch {}
+	dirs.push(process.cwd());
+	return [...new Set(dirs.filter(Boolean))];
+}
+function loadTiers() {
+	const candidates = [];
+	for (const dir of moduleDirs$1()) candidates.push(join(dir, "clean-tiers.json"), join(dir, "shared", "clean-tiers.json"), join(dir, "../shared", "clean-tiers.json"), join(dir, "../../shared", "clean-tiers.json"));
+	candidates.push(join(process.cwd(), "shared/clean-tiers.json"));
+	for (const p of candidates) try {
+		return JSON.parse(readFileSync(p, "utf8"));
+	} catch {}
+	return FALLBACK;
+}
+const tiers = loadTiers();
+const QUICK_CATEGORIES = tiers.quick;
+const MODERATE_CATEGORIES = tiers.moderate;
+const RISKY_CATEGORIES = tiers.risky;
+tiers.riskyOrder;
+const HOME_CACHE_ML_SKIP_FROM_TIERS = new Set(tiers.homeCacheMlSkip.map((s) => s.toLowerCase()));
+function defaultCategories$1(includeRisky = false) {
+	return includeRisky ? [
+		...QUICK_CATEGORIES,
+		...MODERATE_CATEGORIES,
+		...RISKY_CATEGORIES
+	] : [...QUICK_CATEGORIES, ...MODERATE_CATEGORIES];
+}
+// src/lib/ml-stores.ts
+/** ~/.cache names that belong to ML weights — never Quick Clean via home-cache. */
+const HOME_CACHE_ML_SKIP = HOME_CACHE_ML_SKIP_FROM_TIERS;
+function expandHome(p) {
+	if (p.startsWith("~/")) return join(HOME, p.slice(2));
+	if (p === "~") return HOME;
+	return p;
+}
+function moduleDirs() {
+	const dirs = [];
+	if (process.argv[1]) dirs.push(dirname(process.argv[1]));
+	try {
+		const d = globalThis.__dirname;
+		if (d) dirs.push(d);
+	} catch {}
+	try {
+		const u = import.meta.url;
+		if (u) dirs.push(dirname(fileURLToPath(u)));
+	} catch {}
+	dirs.push(process.cwd());
+	return [...new Set(dirs.filter(Boolean))];
+}
+function loadMlRoots() {
+	const candidates = [];
+	for (const dir of moduleDirs()) candidates.push(join(dir, "ml-path-roots.json"), join(dir, "shared", "ml-path-roots.json"), join(dir, "../shared", "ml-path-roots.json"), join(dir, "../../shared", "ml-path-roots.json"));
+	candidates.push(join(process.cwd(), "shared/ml-path-roots.json"));
+	for (const p of candidates) try {
+		return JSON.parse(readFileSync(p, "utf8"));
+	} catch {}
+	return {
+		dirChildren: [],
+		wholeDirs: [],
+		huggingfaceHub: "~/.cache/huggingface/hub",
+		exts: [
+			".gguf",
+			".bin",
+			".safetensors",
+			".mlx"
+		]
+	};
+}
+async function dirSizeIfExists(path, minBytes = 1048576) {
+	if (!await exists(path)) return 0;
+	try {
+		const size = await getSize(path);
+		return size >= minBytes ? size : 0;
+	} catch {
+		return 0;
+	}
+}
+/** HuggingFace hub repos: ~/.cache/huggingface/hub/models--org--name */
+async function listHuggingFaceHub(hubRel) {
+	const hub = expandHome(hubRel);
+	if (!await exists(hub)) return [];
+	const out = [];
+	let names = [];
+	try {
+		names = await readdir(hub);
+	} catch {
+		return [];
+	}
+	for (const name of names) {
+		if (!name.startsWith("models--")) continue;
+		const path = join(hub, name);
+		try {
+			if (!(await stat(path)).isDirectory()) continue;
+		} catch {
+			continue;
+		}
+		const size = await dirSizeIfExists(path, 1048576);
+		if (!size) continue;
+		const pretty = name.replace(/^models--/, "").replace(/--/g, "/");
+		out.push({
+			id: path,
+			label: `HuggingFace · ${pretty}`,
+			path,
+			size
+		});
+	}
+	return out;
+}
+async function listUnderRoot(root, labelPrefix, exts) {
+	if (!await exists(root)) return [];
+	const out = [];
+	let names = [];
+	try {
+		names = await readdir(root);
+	} catch {
+		return [];
+	}
+	for (const name of names) {
+		if (name.startsWith(".")) continue;
+		const path = join(root, name);
+		try {
+			const s = await stat(path);
+			if (s.isDirectory()) {
+				const size = await dirSizeIfExists(path, 8388608);
+				if (!size) continue;
+				out.push({
+					id: path,
+					label: `${labelPrefix} · ${name}`,
+					path,
+					size
+				});
+			} else if (s.isFile()) {
+				const lower = name.toLowerCase();
+				if (!exts.some((e) => lower.endsWith(e))) continue;
+				if (s.size < 8388608) continue;
+				out.push({
+					id: path,
+					label: `${labelPrefix} · ${name}`,
+					path,
+					size: s.size
+				});
+			}
+		} catch {}
+	}
+	return out;
+}
+async function wholeDir(path, label, minBytes = 8388608) {
+	const size = await dirSizeIfExists(path, minBytes);
+	if (!size) return [];
+	return [{
+		id: path,
+		label,
+		path,
+		size
+	}];
+}
+/**
+* All local LLM / weight stores we know about.
+* Opt-in only (risk: risky) — never Quick Clean.
+*/
+async function listAllMlTargets() {
+	const cfg = loadMlRoots();
+	const chunks = [];
+	const ollama = await listOllamaModels();
+	chunks.push(ollama.filter((m) => m.size >= 1048576).map((m) => ({
+		id: `ollama:${m.name}`,
+		label: `Ollama · ${m.name}`,
+		path: `ollama:${m.name}`,
+		size: m.size
+	})));
+	chunks.push(await listHuggingFaceHub(cfg.huggingfaceHub));
+	for (const group of cfg.dirChildren) for (const root of group.roots) chunks.push(await listUnderRoot(expandHome(root), group.prefix, cfg.exts));
+	for (const w of cfg.wholeDirs) chunks.push(await wholeDir(expandHome(w.path), w.label, w.minBytes ?? 8388608));
+	const seen = /* @__PURE__ */ new Set();
+	const out = [];
+	for (const list of chunks) for (const t of list) {
+		if (seen.has(t.path)) continue;
+		seen.add(t.path);
+		out.push(t);
+	}
+	return out.filter((t) => t.size >= 1048576).sort((a, b) => b.size - a.size);
+}
+async function mlTargetsAsCleanableItems() {
+	return (await listAllMlTargets()).map((t) => ({
+		path: t.path,
+		size: t.size,
+		name: t.label,
+		isDirectory: !t.path.startsWith("ollama:") && !/\.(gguf|bin|safetensors)$/i.test(t.path),
+		risk: "risky",
+		category: "ml-models",
+		rebuildable: true,
+		note: "默认不勾选；删后需重新下载模型"
+	}));
+}
 // src/lib/i18n.ts
 const en = {
 	"cli.description": "macOS cleaner (Intel / Apple Silicon) — scan, select, then clean",
@@ -521,8 +1018,17 @@ const en = {
 	"cat.large-files": "Large files",
 	"cat.ios-backups": "iOS backups",
 	"cat.mail-attachments": "Mail attachments",
+	"cat.document-versions": "Document versions",
 	"cat.duplicates": "Duplicates",
 	"cat.launch-orphans": "Orphan launch agents",
+	"cat.app-support-orphans": "Uninstalled app data",
+	"cat.container-orphans": "Orphan app containers",
+	"cat.group-container-orphans": "Orphan group containers",
+	"cat.root-orphans": "Root-owned leftovers",
+	"cat.home-cache": "Home ~/.cache",
+	"cat.mail-backups": "Mail backups",
+	"cat.rebuildable": "Rebuildable system data",
+	"cat.ml-models": "Local LLM models",
 	"desc.trash": "~/.Trash",
 	"desc.temp": "/tmp and user temp",
 	"desc.user-cache": "~/Library/Caches (excluding browser/dev)",
@@ -532,14 +1038,23 @@ const en = {
 	"desc.apps": "WeChat/QQ/WPS/Office/Adobe/Steam/Teams/Discord/Spotify…",
 	"desc.finder": "QuickLook, font caches, .DS_Store",
 	"desc.installer": "Older DMG/PKG/ZIP in Downloads",
-	"desc.leftovers": "Prefs/Caches/Containers/LaunchAgents left after uninstall",
+	"desc.leftovers": "Orphan Preferences + Saved Application State after uninstall",
 	"desc.homebrew": "brew download cache (Intel + Apple Silicon prefixes)",
 	"desc.docker": "Preview only; never touch Volumes",
 	"desc.large-files": "Large files under user folders",
 	"desc.ios-backups": "MobileSync local backups (user data)",
-	"desc.mail-attachments": "Mail Downloads",
+	"desc.mail-attachments": "Mail Downloads (container + legacy)",
+	"desc.document-versions": "Document version stores (user + volume if readable)",
 	"desc.duplicates": "Same name+size candidates in Downloads",
-	"desc.launch-orphans": "LaunchAgents pointing at missing apps"
+	"desc.launch-orphans": "LaunchAgents pointing at missing apps",
+	"desc.app-support-orphans": "Application Support folders with no matching installed app",
+	"desc.container-orphans": "Library/Containers sandboxes with no matching installed app",
+	"desc.group-container-orphans": "Group Containers with no matching installed app",
+	"desc.root-orphans": "Leftovers owned by root/other uid (administrator delete)",
+	"desc.home-cache": "~/.cache (codex-runtimes, uv, pip helpers, …)",
+	"desc.mail-backups": "~/Library/Mail.backup* migration leftovers",
+	"desc.rebuildable": "Photos analysis / media artwork caches that rebuild",
+	"desc.ml-models": "Local LLM weights (Ollama/HF/LM Studio/…; opt-in per item)"
 };
 const zh = {
 	"cli.description": "macOS 清理工具（Intel / Apple Silicon）— 先扫描，勾选后再清理",
@@ -619,8 +1134,17 @@ const zh = {
 	"cat.large-files": "大文件",
 	"cat.ios-backups": "iOS 备份",
 	"cat.mail-attachments": "邮件附件",
+	"cat.document-versions": "文档版本",
 	"cat.duplicates": "重复文件",
 	"cat.launch-orphans": "孤儿启动项",
+	"cat.app-support-orphans": "已卸载应用数据",
+	"cat.container-orphans": "残留应用容器",
+	"cat.group-container-orphans": "残留 Group Containers",
+	"cat.root-orphans": "Root 属主残留",
+	"cat.home-cache": "用户 ~/.cache",
+	"cat.mail-backups": "邮件备份残留",
+	"cat.rebuildable": "可重建系统数据",
+	"cat.ml-models": "本地 LLM 模型",
 	"desc.trash": "~/.Trash",
 	"desc.temp": "/tmp 与用户临时目录",
 	"desc.user-cache": "~/Library/Caches（排除浏览器与开发缓存）",
@@ -630,14 +1154,23 @@ const zh = {
 	"desc.apps": "微信/QQ/WPS/Office/Adobe/Steam/Teams/Discord/Spotify…",
 	"desc.finder": "QuickLook、字体缓存、.DS_Store",
 	"desc.installer": "Downloads 中较旧的 DMG/PKG/ZIP",
-	"desc.leftovers": "已卸载应用留下的 Preferences/Caches/Containers/LaunchAgents",
+	"desc.leftovers": "已卸载应用留下的 Preferences 与 Saved Application State",
 	"desc.homebrew": "brew 下载缓存（Intel 与 Apple Silicon 双前缀）",
 	"desc.docker": "仅预览，不触碰 Volume",
 	"desc.large-files": "用户目录下超过阈值的大文件预览",
 	"desc.ios-backups": "MobileSync 本地备份（用户数据）",
-	"desc.mail-attachments": "Mail Downloads",
+	"desc.mail-attachments": "Mail Downloads（容器 + 旧路径）",
+	"desc.document-versions": "文档版本库（用户目录 + 可读的卷级路径）",
 	"desc.duplicates": "Downloads 同名同大小候选（需人工确认）",
-	"desc.launch-orphans": "指向不存在 App 的 LaunchAgents"
+	"desc.launch-orphans": "指向不存在 App 的 LaunchAgents",
+	"desc.app-support-orphans": "Application Support 下已无对应已安装 App 的目录",
+	"desc.container-orphans": "Library/Containers 中无对应已安装 App 的沙盒",
+	"desc.group-container-orphans": "Group Containers 中无对应已安装 App 的目录",
+	"desc.root-orphans": "属主为 root/其他用户的残留（需管理员删除）",
+	"desc.home-cache": "~/.cache（codex-runtimes、uv 等）",
+	"desc.mail-backups": "~/Library/Mail.backup* 迁移备份残留",
+	"desc.rebuildable": "照片分析 / 媒体封面等可重建缓存",
+	"desc.ml-models": "本地 LLM 权重（按项勾选；不进 Quick）"
 };
 /** Thin overlays on English for common system languages. */
 function overlay(base, extra) {
@@ -809,29 +1342,8 @@ function groupName(group) {
 }
 // src/scanners/index.ts
 var scanners_exports = /* @__PURE__ */ __exportAll({ scanCategory: () => scanCategory });
-const DEFAULT_SAFE = [
-	"trash",
-	"temp",
-	"finder",
-	"browser",
-	"user-cache",
-	"user-logs",
-	"dev",
-	"apps",
-	"homebrew",
-	"launch-orphans"
-];
-const RISKY = [
-	"installer",
-	"leftovers",
-	"docker",
-	"large-files",
-	"ios-backups",
-	"mail-attachments",
-	"duplicates"
-];
 function defaultCategories(includeRisky = false) {
-	return includeRisky ? [...DEFAULT_SAFE, ...RISKY] : [...DEFAULT_SAFE];
+	return defaultCategories$1(includeRisky);
 }
 async function scanAll(options = {}) {
 	return (await mapPool(options.categories?.length ? options.categories : defaultCategories(options.includeRisky), 4, async (id) => {
@@ -1203,6 +1715,38 @@ async function scanCategory(id, options = {}) {
 					rebuildable: true
 				},
 				{
+					name: "Lark sdk_storage",
+					path: P.larkSdkStorage,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
+					name: "Lark aha",
+					path: P.larkAha,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
+					name: "Lark CodeCache",
+					path: P.larkCodeCache,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
+					name: "Lark sandbox_runtime",
+					path: P.larkSandboxRuntime,
+					category: id,
+					risk: "moderate",
+					rebuildable: true,
+					emptyOnly: true
+				},
+				{
 					name: "Discord Cache",
 					path: P.discord,
 					category: id,
@@ -1271,6 +1815,7 @@ async function scanCategory(id, options = {}) {
 					category: id,
 					risk: "moderate",
 					rebuildable: false,
+					emptyOnly: true,
 					note: "may include media cache"
 				}
 			]);
@@ -1278,6 +1823,7 @@ async function scanCategory(id, options = {}) {
 			const seen = new Set(known.map((i) => i.path));
 			return [...known, ...support.filter((i) => !seen.has(i.path))];
 		}
+		case "ml-models": return mlTargetsAsCleanableItems();
 		case "finder": return scanFinder();
 		case "installer": return scanInstallers(options.installerDays ?? 30);
 		case "leftovers": return scanLeftovers();
@@ -1291,10 +1837,57 @@ async function scanCategory(id, options = {}) {
 			category: id,
 			risk: "risky",
 			rebuildable: false,
+			emptyOnly: true,
 			note: "用户附件，勿当垃圾"
+		}, {
+			name: "Mail Downloads (legacy)",
+			path: P.mailDownloadsLegacy,
+			category: id,
+			risk: "risky",
+			rebuildable: false,
+			emptyOnly: true,
+			note: "用户附件，勿当垃圾"
+		}]);
+		case "document-versions": return named([{
+			name: "Document Revisions",
+			path: P.documentRevisions,
+			category: id,
+			risk: "risky",
+			rebuildable: false,
+			emptyOnly: true
+		}, {
+			name: "Document Revisions (volume)",
+			path: P.documentRevisionsVolume,
+			category: id,
+			risk: "risky",
+			rebuildable: false,
+			emptyOnly: true,
+			note: "may need FDA / root"
 		}]);
 		case "duplicates": return scanDuplicates();
 		case "launch-orphans": return scanLaunchOrphans();
+		case "app-support-orphans": return scanAppSupportOrphans();
+		case "container-orphans": return scanContainerOrphans();
+		case "group-container-orphans": return scanGroupContainerOrphans();
+		case "root-orphans": return scanRootOrphans();
+		case "home-cache": return scanHomeCache();
+		case "mail-backups": return scanMailBackups();
+		case "rebuildable": return named([{
+			name: "Photos media analysis",
+			path: P.mediaAnalysis,
+			category: id,
+			risk: "moderate",
+			rebuildable: true,
+			emptyOnly: true,
+			note: "regenerates when Photos opens"
+		}, {
+			name: "Apple Media artwork cache",
+			path: P.ampArtwork,
+			category: id,
+			risk: "moderate",
+			rebuildable: true,
+			emptyOnly: true
+		}]);
 		default: return [];
 	}
 }
@@ -1671,6 +2264,226 @@ async function scanLaunchOrphans() {
 	}
 	return out;
 }
+/** Application Support folders with no matching installed .app — moderate, safe to remove. */
+function isForeignOwner(uid) {
+	const me = typeof process.getuid === "function" ? process.getuid() : void 0;
+	if (me === void 0 || uid === void 0) return false;
+	return uid !== me;
+}
+async function scanAppSupportOrphans() {
+	if (!await exists(P.appSupport)) return [];
+	const installed = await installedAppNames();
+	const out = [];
+	try {
+		for (const name of await readdir(P.appSupport)) {
+			if (name.startsWith(".")) continue;
+			if (appSupportFolderHasApp(name, installed)) continue;
+			const path = join(P.appSupport, name);
+			try {
+				const s = await stat(path);
+				if (!s.isDirectory()) continue;
+				if (isForeignOwner(s.uid)) continue;
+			} catch {
+				continue;
+			}
+			const size = await getSize(path);
+			if (size < 1048576) continue;
+			out.push({
+				path,
+				size,
+				name: `Uninstalled · ${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "app-support-orphans",
+				rebuildable: false,
+				note: "对应 App 已不在 /Applications"
+			});
+		}
+	} catch {
+		return [];
+	}
+	return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+/** Root/other-uid leftovers under Application Support / Containers (need admin). */
+async function scanRootOrphans() {
+	const installed = await installedAppNames();
+	const bundles = await installedBundleIds();
+	const out = [];
+	const me = typeof process.getuid === "function" ? process.getuid() : -1;
+	const consider = async (path, name, kind) => {
+		try {
+			const s = await stat(path);
+			if (!s.isDirectory()) return;
+			if (!isForeignOwner(s.uid)) return;
+			const size = await getSize(path);
+			if (size < 65536) return;
+			out.push({
+				path,
+				size,
+				name: `Root leftover · ${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "root-orphans",
+				rebuildable: false,
+				note: `${kind}; uid=${s.uid} (you=${me}) — needs administrator`
+			});
+		} catch {}
+	};
+	if (await exists(P.appSupport)) try {
+		for (const name of await readdir(P.appSupport)) {
+			if (name.startsWith(".")) continue;
+			if (appSupportFolderHasApp(name, installed)) continue;
+			await consider(join(P.appSupport, name), name, "Application Support");
+		}
+	} catch {}
+	if (await exists(P.containers)) try {
+		for (const name of await readdir(P.containers)) {
+			if (name.startsWith(".") || name.startsWith("com.apple.")) continue;
+			if (bundles.has(name)) continue;
+			if ([...bundles].some((id) => name === id || name.startsWith(id + "."))) continue;
+			await consider(join(P.containers, name), name, "Containers");
+		}
+	} catch {}
+	return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+/** ~/Library/Containers without a matching installed bundle id (skip most com.apple.*). */
+async function scanContainerOrphans() {
+	if (!await exists(P.containers)) return [];
+	const bundles = await installedBundleIds();
+	const out = [];
+	try {
+		for (const name of await readdir(P.containers)) {
+			if (name.startsWith(".")) continue;
+			if (name.startsWith("com.apple.")) continue;
+			if (bundles.has(name)) continue;
+			if ([...bundles].some((id) => name === id || name.startsWith(id + "."))) continue;
+			const path = join(P.containers, name);
+			try {
+				const s = await stat(path);
+				if (!s.isDirectory()) continue;
+				if (typeof s.uid === "number" && s.uid !== process.getuid?.()) continue;
+			} catch {
+				continue;
+			}
+			const size = await getSize(path);
+			if (size < 5242880) continue;
+			out.push({
+				path,
+				size,
+				name: `Orphan container · ${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "container-orphans",
+				rebuildable: false,
+				note: "无对应已安装 App 的 sandbox"
+			});
+		}
+	} catch {
+		return [];
+	}
+	return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+/** Group Containers without matching installed app (skip group.com.apple.*). */
+async function scanGroupContainerOrphans() {
+	if (!await exists(P.groupContainers)) return [];
+	const bundles = await installedBundleIds();
+	const installed = await installedAppNames();
+	const out = [];
+	try {
+		for (const name of await readdir(P.groupContainers)) {
+			if (name.startsWith(".")) continue;
+			if (name.startsWith("group.com.apple.") || name.startsWith("com.apple.")) continue;
+			const tail = name.includes(".") ? name.split(".").slice(-2).join(".") : name;
+			if (bundles.has(name) || bundles.has(tail)) continue;
+			if ([...bundles].some((id) => name.endsWith(id) || name.includes(id))) continue;
+			const lower = name.toLowerCase();
+			if ([...installed].some((a) => a.length >= 4 && lower.includes(a))) continue;
+			const path = join(P.groupContainers, name);
+			try {
+				const s = await stat(path);
+				if (!s.isDirectory()) continue;
+				if (isForeignOwner(s.uid)) continue;
+			} catch {
+				continue;
+			}
+			const size = await getSize(path);
+			if (size < 5242880) continue;
+			out.push({
+				path,
+				size,
+				name: `Orphan group · ${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "group-container-orphans",
+				rebuildable: false,
+				note: "Group Containers 无对应已安装 App"
+			});
+		}
+	} catch {
+		return [];
+	}
+	return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+/** ~/.cache/* — pip/uv/codex-runtimes/etc. (not Library/Caches). */
+async function scanHomeCache() {
+	if (!await exists(P.homeCache)) return [];
+	const out = [];
+	try {
+		for (const name of await readdir(P.homeCache)) {
+			if (name.startsWith(".")) continue;
+			if (HOME_CACHE_ML_SKIP.has(name.toLowerCase())) continue;
+			const path = join(P.homeCache, name);
+			try {
+				const s = await stat(path);
+				if (!s.isDirectory() && !s.isFile()) continue;
+			} catch {
+				continue;
+			}
+			const size = await getSize(path);
+			if (size < 1048576) continue;
+			out.push({
+				path,
+				size,
+				name: `~/.cache/${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "home-cache",
+				rebuildable: true,
+				emptyOnly: false
+			});
+		}
+	} catch {
+		return [];
+	}
+	return out.sort((a, b) => b.size - a.size).slice(0, 30);
+}
+/** ~/Library/Mail.backup* and similar Mail migration leftovers. */
+async function scanMailBackups() {
+	if (!await exists(P.library)) return [];
+	const out = [];
+	try {
+		for (const name of await readdir(P.library)) {
+			if (!/^Mail\.backup/i.test(name) && name !== "Mail Downloads") continue;
+			if (name === "Mail Downloads") continue;
+			const path = join(P.library, name);
+			const size = await getSize(path);
+			if (size < 1048576) continue;
+			out.push({
+				path,
+				size,
+				name: `Mail backup · ${name}`,
+				isDirectory: true,
+				risk: "moderate",
+				category: "mail-backups",
+				rebuildable: false,
+				note: "Mail 迁移/备份残留；确认 Mail 正常后可删"
+			});
+		}
+	} catch {
+		return [];
+	}
+	return out;
+}
 function summarize(items) {
 	const byCat = /* @__PURE__ */ new Map();
 	for (const item of items) {
@@ -1819,6 +2632,22 @@ function listCategories() {
 	}
 	console.log(chalk.dim(`\n${t("categories.legend")}\n`));
 }
+// src/lib/admin-rm.ts
+/**
+* Remove a path with macOS administrator privileges (GUI password prompt).
+* Never silent — always goes through osascript authorization.
+*/
+function adminRemovePath(path) {
+	if (!path || path === "/" || path === "/Users" || path.includes("\0")) return "invalid path for admin remove";
+	if (!existsSync(path)) return null;
+	const script = `do shell script "rm -rf '${path.replace(/'/g, `'\"'\"'`)}'" with administrator privileges`;
+	const r = spawnSync("osascript", ["-e", script], {
+		encoding: "utf8",
+		timeout: 3e5
+	});
+	if (r.status === 0) return null;
+	return (r.stderr || r.stdout || "admin remove failed").trim() || "admin remove failed";
+}
 // src/lib/history.ts
 const DIR = join(HOME, ".macctl");
 const FILE = join(DIR, "history.jsonl");
@@ -1896,34 +2725,53 @@ async function runClean(opts) {
 		arr.push(item);
 		byCat.set(item.category, arr);
 	}
-	let selectedIds;
-	if (opts.all || !!opts.category || !!opts.categories?.length) selectedIds = [...byCat.keys()];
-	else if (!interactive) {
+	let selectedVals;
+	if (opts.all || !!opts.category || !!opts.categories?.length) {
+		selectedVals = [];
+		for (const [id, catItems] of byCat) if (id === "ml-models") for (const i of catItems) selectedVals.push(`item:${i.path}`);
+		else selectedVals.push(id);
+	} else if (!interactive) {
 		console.log(chalk.yellow(t("clean.noneSelected")));
 		console.log(chalk.dim("Use -a -y for non-interactive clean.\n"));
 		return;
 	} else {
 		console.log(chalk.bold(t("clean.selectTitle")));
-		const rows = [...byCat.entries()].map(([id, catItems]) => {
+		const rows = [];
+		for (const [id, catItems] of byCat) {
+			if (id === "ml-models") {
+				for (const i of catItems) {
+					const label = i.name.length > 36 ? `${i.name.slice(0, 34)}…` : i.name;
+					rows.push({
+						name: `${chalk.red("●")} ${label.padEnd(36)} ${chalk.yellow(formatSize(i.size).padStart(10))}`,
+						value: `item:${i.path}`,
+						checked: false
+					});
+				}
+				continue;
+			}
 			const size = catItems.reduce((s, i) => s + i.size, 0);
 			const risk = catItems[0]?.risk ?? "moderate";
-			return {
-				name: `${risk === "safe" ? chalk.green("●") : risk === "moderate" ? chalk.yellow("●") : chalk.red("●")} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t("clean.itemMeta", { count: catItems.length }))}`,
+			const icon = risk === "safe" ? chalk.green("●") : risk === "moderate" ? chalk.yellow("●") : chalk.red("●");
+			rows.push({
+				name: `${icon} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t("clean.itemMeta", { count: catItems.length }))}`,
 				value: id,
 				checked: risk !== "risky"
-			};
-		});
-		selectedIds = await checkbox({
+			});
+		}
+		selectedVals = await checkbox({
 			message: t("clean.selectMessage"),
 			choices: rows,
-			pageSize: Math.min(16, rows.length + 2)
+			pageSize: Math.min(20, rows.length + 2)
 		});
 	}
-	if (selectedIds.length === 0) {
+	if (selectedVals.length === 0) {
 		console.log(chalk.yellow(t("clean.noneSelected")));
 		return;
 	}
-	const selected = actionable.filter((i) => selectedIds.includes(i.category));
+	const itemPaths = new Set(selectedVals.filter((v) => v.startsWith("item:")).map((v) => v.slice(5)));
+	const selectedCats = new Set(selectedVals.filter((v) => !v.startsWith("item:")));
+	const selected = actionable.filter((i) => selectedCats.has(i.category) || itemPaths.has(i.path));
+	const selectedIds = [...new Set(selected.map((i) => i.category))];
 	const totalBytes = selected.reduce((s, i) => s + i.size, 0);
 	if (dryRun) {
 		console.log(chalk.yellow(t("clean.dryRun")));
@@ -1964,7 +2812,10 @@ async function runClean(opts) {
 	const errors = [];
 	for (const item of selected) {
 		if (delSpinner) delSpinner.text = t("clean.deletingPath", { path: shortPath(item.path) });
-		const err = await removePath(item.path, { emptyOnly: item.emptyOnly });
+		let err;
+		if (item.path.startsWith("ollama:")) err = await removeOllamaModel(item.path.slice(7));
+		else if (item.category === "root-orphans") err = adminRemovePath(item.path);
+		else err = await removePath(item.path, { emptyOnly: item.emptyOnly });
 		if (err) errors.push(`${shortPath(item.path)}: ${err}`);
 		else {
 			freed += item.size;
@@ -2131,6 +2982,95 @@ async function runAnalyze(opts = {}) {
 	console.log(`  ${chalk.bold(formatSize(payload.totalHotspotBytes).padStart(10))}  已跟踪热点合计`);
 	console.log(chalk.dim("\n说明: 以上为逻辑大小估算；APFS 克隆/稀疏文件会导致“可释放”小于显示值。\n"));
 }
+// src/lib/appsupport-block.ts
+/** Default App Support folder names that refill multi‑GB client data (not safe junk). */
+const DEFAULT_APPSUPPORT_BLOCK = ["LarkShell", "Steam"];
+const CONFIG_DIR = join(HOME, ".config", "macctl");
+const CONFIG_FILE = join(CONFIG_DIR, "appsupport-block.txt");
+const APP_SUPPORT = join(HOME, "Library", "Application Support");
+async function loadAppSupportBlockList() {
+	const set = new Set(DEFAULT_APPSUPPORT_BLOCK);
+	try {
+		const text = await readFile(CONFIG_FILE, "utf8");
+		for (const line of text.split("\n")) {
+			const name = line.trim();
+			if (!name || name.startsWith("#")) continue;
+			set.add(name);
+		}
+	} catch {}
+	return [...set].sort((a, b) => a.localeCompare(b));
+}
+function chflags(path, flag) {
+	const r = spawnSync("/usr/bin/chflags", [flag, path], { encoding: "utf8" });
+	return {
+		ok: r.status === 0,
+		out: (r.stderr || r.stdout || "").trim()
+	};
+}
+/**
+* Empty each blocked Application Support folder and set uchg so the app cannot refill it.
+* Steam / Lark will fail to store data until: chflags nouchg <dir>
+*/
+async function pinAppSupportBlocks(names) {
+	const list = names?.length ? names : await loadAppSupportBlockList();
+	const out = [];
+	for (const name of list) {
+		if (name.includes("/") || name.includes("..") || name.startsWith(".")) {
+			out.push({
+				name,
+				ok: false,
+				detail: "invalid name"
+			});
+			continue;
+		}
+		const path = join(APP_SUPPORT, name);
+		try {
+			if (existsSync(path)) {
+				chflags(path, "nouchg");
+				await rm(path, {
+					recursive: true,
+					force: true
+				});
+			}
+			await mkdir(path, { recursive: true });
+			const lock = chflags(path, "uchg");
+			out.push({
+				name,
+				ok: lock.ok,
+				detail: lock.ok ? `pinned empty + uchg → ${path}` : `mkdir ok, uchg failed: ${lock.out}`
+			});
+		} catch (e) {
+			out.push({
+				name,
+				ok: false,
+				detail: e instanceof Error ? e.message : String(e)
+			});
+		}
+	}
+	return out;
+}
+async function unpinAppSupportBlocks(names) {
+	const list = names?.length ? names : await loadAppSupportBlockList();
+	const out = [];
+	for (const name of list) {
+		const path = join(APP_SUPPORT, name);
+		if (!existsSync(path)) {
+			out.push({
+				name,
+				ok: true,
+				detail: "absent"
+			});
+			continue;
+		}
+		const r = chflags(path, "nouchg");
+		out.push({
+			name,
+			ok: r.ok,
+			detail: r.ok ? `uchg cleared → ${path}` : r.out || "chflags failed"
+		});
+	}
+	return out;
+}
 // src/commands/system.ts
 function run(cmd, args, sudo = false) {
 	return new Promise((resolve) => {
@@ -2230,8 +3170,28 @@ async function runSystem(opts) {
 			};
 		}
 	});
+	if (opts.blockAppsupport) tasks.push({
+		name: "Block App Support refill (empty + uchg)",
+		run: async () => {
+			const rows = await pinAppSupportBlocks();
+			return {
+				ok: rows.every((r) => r.ok),
+				out: rows.map((r) => `${r.ok ? "✓" : "✗"} ${r.name}: ${r.detail}`).join("\n")
+			};
+		}
+	});
+	if (opts.unblockAppsupport) tasks.push({
+		name: "Unblock App Support (clear uchg)",
+		run: async () => {
+			const rows = await unpinAppSupportBlocks();
+			return {
+				ok: rows.every((r) => r.ok),
+				out: rows.map((r) => `${r.ok ? "✓" : "✗"} ${r.name}: ${r.detail}`).join("\n")
+			};
+		}
+	});
 	if (!tasks.length) {
-		console.log(chalk.yellow("\nNo tasks. Use: --dns --purgeable --memory --quicklook --spotlight --login-cache\n"));
+		console.log(chalk.yellow("\nNo tasks. Use: --dns --purgeable --memory --quicklook --spotlight --login-cache --block-appsupport --unblock-appsupport\n"));
 		return;
 	}
 	console.log();
@@ -2849,7 +3809,7 @@ function runUpdate() {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.2.7");
+program.name("macctl").description(t("cli.description")).version("0.2.24");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -2874,8 +3834,12 @@ program.command("status").alias("monitor").description(t("cmd.status")).option("
 program.command("uninstall").description(t("cmd.uninstall")).option("--leftovers-only", "leftovers only").option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).action(async (opts) => {
 	await runUninstall(opts);
 });
-program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
-	await runSystem(opts);
+program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("--block-appsupport", "empty + uchg-lock heavy App Support (LarkShell, Steam, …)").option("--unblock-appsupport", "clear uchg so blocked App Support dirs can refill").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
+	await runSystem({
+		...opts,
+		blockAppsupport: opts.blockAppsupport,
+		unblockAppsupport: opts.unblockAppsupport
+	});
 });
 program.command("history").description(t("cmd.history")).option("--clear", "clear").option("--json", t("opt.json")).action(async (opts) => {
 	await runHistory(opts);

@@ -6,6 +6,7 @@ import type { CategoryId, CleanableItem } from '../types.js';
 import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
 import { removePath } from '../lib/fs.js';
 import { removeOllamaModel } from '../lib/ollama.js';
+import { adminRemovePath } from '../lib/admin-rm.js';
 import { formatSize } from '../lib/size.js';
 import { appendHistory } from '../lib/history.js';
 import { getPlatformInfo } from '../platform.js';
@@ -199,6 +200,8 @@ export async function runClean(opts: {
     let err: string | null;
     if (item.path.startsWith('ollama:')) {
       err = await removeOllamaModel(item.path.slice('ollama:'.length));
+    } else if (item.category === 'root-orphans') {
+      err = adminRemovePath(item.path);
     } else {
       err = await removePath(item.path, { emptyOnly: item.emptyOnly });
     }

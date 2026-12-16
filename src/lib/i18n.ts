@@ -89,6 +89,8 @@ const en: Dict = {
   'cat.launch-orphans': 'Orphan launch agents',
   'cat.app-support-orphans': 'Uninstalled app data',
   'cat.container-orphans': 'Orphan app containers',
+  'cat.group-container-orphans': 'Orphan group containers',
+  'cat.root-orphans': 'Root-owned leftovers',
   'cat.home-cache': 'Home ~/.cache',
   'cat.mail-backups': 'Mail backups',
   'cat.rebuildable': 'Rebuildable system data',
@@ -113,10 +115,12 @@ const en: Dict = {
   'desc.launch-orphans': 'LaunchAgents pointing at missing apps',
   'desc.app-support-orphans': 'Application Support folders with no matching installed app',
   'desc.container-orphans': 'Library/Containers sandboxes with no matching installed app',
+  'desc.group-container-orphans': 'Group Containers with no matching installed app',
+  'desc.root-orphans': 'Leftovers owned by root/other uid (administrator delete)',
   'desc.home-cache': '~/.cache (codex-runtimes, uv, pip helpers, …)',
   'desc.mail-backups': '~/Library/Mail.backup* migration leftovers',
   'desc.rebuildable': 'Photos analysis / media artwork caches that rebuild',
-  'desc.ml-models': 'Ollama / HuggingFace / LM Studio / GPT4All / MLX / … (opt-in; never Quick)',
+  'desc.ml-models': 'Local LLM weights (Ollama/HF/LM Studio/…; opt-in per item)',
 };
 
 const zh: Dict = {
@@ -202,6 +206,8 @@ const zh: Dict = {
   'cat.launch-orphans': '孤儿启动项',
   'cat.app-support-orphans': '已卸载应用数据',
   'cat.container-orphans': '残留应用容器',
+  'cat.group-container-orphans': '残留 Group Containers',
+  'cat.root-orphans': 'Root 属主残留',
   'cat.home-cache': '用户 ~/.cache',
   'cat.mail-backups': '邮件备份残留',
   'cat.rebuildable': '可重建系统数据',
@@ -226,10 +232,12 @@ const zh: Dict = {
   'desc.launch-orphans': '指向不存在 App 的 LaunchAgents',
   'desc.app-support-orphans': 'Application Support 下已无对应已安装 App 的目录',
   'desc.container-orphans': 'Library/Containers 中无对应已安装 App 的沙盒',
+  'desc.group-container-orphans': 'Group Containers 中无对应已安装 App 的目录',
+  'desc.root-orphans': '属主为 root/其他用户的残留（需管理员删除）',
   'desc.home-cache': '~/.cache（codex-runtimes、uv 等）',
   'desc.mail-backups': '~/Library/Mail.backup* 迁移备份残留',
   'desc.rebuildable': '照片分析 / 媒体封面等可重建缓存',
-  'desc.ml-models': 'Ollama / HuggingFace / LM Studio / GPT4All / MLX 等（默认不勾；不进 Quick）',
+  'desc.ml-models': '本地 LLM 权重（按项勾选；不进 Quick）',
 };
 
 /** Thin overlays on English for common system languages. */

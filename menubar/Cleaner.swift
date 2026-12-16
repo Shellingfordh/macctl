@@ -82,6 +82,76 @@ private enum ScanLog {
   }
 }
 
+/// Loads `shared/clean-tiers.json` + `shared/ml-path-roots.json` from the app bundle
+/// (same files the CLI uses — single source of truth).
+private enum SharedContracts {
+  static let tiers: [String: Any] = loadJSON("clean-tiers") ?? [:]
+  static let mlRoots: [String: Any] = loadJSON("ml-path-roots") ?? [:]
+
+  static var quick: [String] {
+    (tiers["quick"] as? [String]) ?? [
+      "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs",
+      "homebrew", "launch-orphans", "rebuildable", "apps",
+    ]
+  }
+
+  static var moderate: [String] {
+    (tiers["moderate"] as? [String]) ?? [
+      "dev", "mail-backups", "app-support-orphans", "container-orphans",
+      "group-container-orphans", "root-orphans",
+    ]
+  }
+
+  static var risky: [String] {
+    (tiers["risky"] as? [String]) ?? [
+      "large-files", "duplicates", "installer", "ios-backups",
+      "leftovers", "mail-attachments", "document-versions", "ml-models",
+    ]
+  }
+
+  static var riskyOrder: [String] {
+    (tiers["riskyOrder"] as? [String]) ?? [
+      "duplicates", "large-files", "installer", "ios-backups", "ml-models",
+      "leftovers", "mail-attachments", "document-versions",
+    ]
+  }
+
+  static var homeCacheMlSkip: Set<String> {
+    let arr = (tiers["homeCacheMlSkip"] as? [String]) ?? [
+      "huggingface", "torch", "mlx", "llama.cpp", "llama-cpp", "gpt4all",
+      "lm-studio", "lmstudio", "whisper", "huggingface_hub", "transformers", "diffusers",
+    ]
+    return Set(arr.map { $0.lowercased() })
+  }
+
+  private static func loadJSON(_ name: String) -> [String: Any]? {
+    let fm = FileManager.default
+    var urls: [URL] = []
+    if let u = Bundle.main.url(forResource: name, withExtension: "json", subdirectory: "shared") {
+      urls.append(u)
+    }
+    if let res = Bundle.main.resourceURL {
+      urls.append(res.appendingPathComponent("shared/\(name).json"))
+      urls.append(res.appendingPathComponent("macctl/\(name).json"))
+    }
+    // Dev: run from repo without bundle Resources
+    let home = NSHomeDirectory()
+    let candidates = [
+      "\(home)/Projects/macctl/shared/\(name).json",
+      "\(home)/projects/macctl/shared/\(name).json",
+    ]
+    for c in candidates { urls.append(URL(fileURLWithPath: c)) }
+    for url in urls {
+      guard fm.fileExists(atPath: url.path),
+            let data = try? Data(contentsOf: url),
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+      return obj
+    }
+    ScanLog.write("SharedContracts missing \(name).json — using fallbacks")
+    return nil
+  }
+}
+
 enum AppCleaner {
   private static var cachedUserFiles: [(path: String, name: String, size: Int64, modified: Date, folder: String)]?
   /// Reuse user-folder walk when roots unchanged (avoids redoing Clean scan work).
@@ -113,21 +183,15 @@ enum AppCleaner {
   }
 
   /// Quick Clean (one-click): rebuildable junk only — no backups, orphans, or ML weights.
-  static let quickCategories: [String] = [
-    "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs",
-    "homebrew", "launch-orphans", "rebuildable", "apps",
-  ]
+  static var quickCategories: [String] { SharedContracts.quick }
 
   /// Clean… panel, pre-checked (review once): backups / orphans / dev caches.
-  static let cleanModerateCategories: [String] = [
-    "dev", "mail-backups", "app-support-orphans", "container-orphans",
-  ]
+  static var cleanModerateCategories: [String] { SharedContracts.moderate }
 
-  /// Clean… panel, default unchecked.
-  static let riskyCategories: [String] = [
-    "large-files", "duplicates", "installer", "ios-backups",
-    "leftovers", "mail-attachments", "document-versions", "ml-models",
-  ]
+  /// Clean… panel, default unchecked (from shared contract; path aggregates only below).
+  static var riskyCategories: [String] { SharedContracts.risky }
+
+  static var riskyOrder: [String] { SharedContracts.riskyOrder }
 
   /// Risky categories that are path aggregates (LLM models are per-target rows, not here).
   static let riskyCollectCategories: [String] = [
@@ -135,10 +199,7 @@ enum AppCleaner {
   ]
 
   /// ~/.cache names that are LLM weights — listed under ml-models (opt-in), never Quick.
-  private static let homeCacheMlSkip: Set<String> = [
-    "huggingface", "torch", "mlx", "llama.cpp", "llama-cpp", "gpt4all",
-    "lm-studio", "lmstudio", "whisper", "huggingface_hub", "transformers",
-  ]
+  private static var homeCacheMlSkip: Set<String> { SharedContracts.homeCacheMlSkip }
 
   static func categoryTitle(_ id: String) -> String {
     switch id {
@@ -155,6 +216,8 @@ enum AppCleaner {
     case "launch-orphans": return L("cat.launch-orphans")
     case "app-support-orphans": return L("cat.app-support-orphans")
     case "container-orphans": return L("cat.container-orphans")
+    case "group-container-orphans": return L("cat.group-container-orphans")
+    case "root-orphans": return L("cat.root-orphans")
     case "home-cache": return L("cat.home-cache")
     case "mail-backups": return L("cat.mail-backups")
     case "rebuildable": return L("cat.rebuildable")
@@ -522,7 +585,8 @@ enum AppCleaner {
         risk: row.risk,
         count: row.count,
         size: row.size,
-        selected: row.risk != "risky"
+        selected: row.risk != "risky",
+        subtitle: id == "root-orphans" ? L("root.adminHint") : ""
       )
     }
   }
@@ -566,10 +630,27 @@ enum AppCleaner {
     guard !items.isEmpty else {
       return Result(ok: 0, failed: 0, freed: 0, errors: [])
     }
-    if !parallel || items.count == 1 {
-      return deleteSerial(items)
+    // Admin password prompts must stay serial (never concurrent).
+    let adminItems = items.filter { $0.category == "root-orphans" }
+    let normalItems = items.filter { $0.category != "root-orphans" }
+    let normal: Result
+    if normalItems.isEmpty {
+      normal = Result(ok: 0, failed: 0, freed: 0, errors: [])
+    } else if !parallel || normalItems.count == 1 {
+      normal = deleteSerial(normalItems)
+    } else {
+      normal = deleteParallel(normalItems)
     }
+    let admin = deleteAdminSerial(adminItems)
+    return Result(
+      ok: normal.ok + admin.ok,
+      failed: normal.failed + admin.failed,
+      freed: normal.freed + admin.freed,
+      errors: Array((normal.errors + admin.errors).prefix(8))
+    )
+  }
 
+  private static func deleteParallel(_ items: [Item]) -> Result {
     var oks = [Int](repeating: 0, count: items.count)
     var fails = [Int](repeating: 0, count: items.count)
     var freeds = [Int64](repeating: 0, count: items.count)
@@ -683,6 +764,64 @@ enum AppCleaner {
       }
     }
     return Result(ok: ok, failed: failed, freed: freed, errors: errors)
+  }
+
+  /// Root-owned leftovers — each delete prompts for admin password via osascript.
+  private static func deleteAdminSerial(_ items: [Item]) -> Result {
+    var ok = 0
+    var failed = 0
+    var freed: Int64 = 0
+    var errors: [String] = []
+    for item in items {
+      let path = (item.path as NSString).expandingTildeInPath
+      if isProtected(path) {
+        failed += 1
+        if errors.count < 8 { errors.append("protected: \(path)") }
+        ScanLog.write("admin-rm protected: \(path)")
+        continue
+      }
+      let bytes = item.size > 0 ? item.size : quickSize(path)
+      if let err = adminRemovePath(path) {
+        failed += 1
+        if errors.count < 8 { errors.append("\(path): \(err)") }
+        ScanLog.write("admin-rm FAIL \(path): \(err)")
+      } else {
+        ok += 1
+        freed += max(bytes, 0)
+        ScanLog.write("admin-rm OK \(path)")
+      }
+    }
+    return Result(ok: ok, failed: failed, freed: freed, errors: errors)
+  }
+
+  /// GUI password prompt — never silent.
+  private static func adminRemovePath(_ path: String) -> String? {
+    if path.isEmpty || path == "/" || path == "/Users" { return "invalid path for admin remove" }
+    if !FileManager.default.fileExists(atPath: path) { return nil }
+    let escaped = path
+      .replacingOccurrences(of: "\\", with: "\\\\")
+      .replacingOccurrences(of: "\"", with: "\\\"")
+    let script =
+      "do shell script \"rm -rf \" & quoted form of \"\(escaped)\" with administrator privileges"
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    task.arguments = ["-e", script]
+    let errPipe = Pipe()
+    let outPipe = Pipe()
+    task.standardError = errPipe
+    task.standardOutput = outPipe
+    do {
+      try task.run()
+      task.waitUntilExit()
+    } catch {
+      return error.localizedDescription
+    }
+    if task.terminationStatus == 0 { return nil }
+    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+    let msg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      ?? String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    return (msg?.isEmpty == false ? msg : nil) ?? "admin remove failed"
   }
 
   /// Shallow / capped size — avoids multi-minute `du` on Intel caches.
@@ -961,6 +1100,12 @@ enum AppCleaner {
     if set.contains("container-orphans") {
       raw += containerOrphanItems()
     }
+    if set.contains("group-container-orphans") {
+      raw += groupContainerOrphanItems()
+    }
+    if set.contains("root-orphans") {
+      raw += rootOrphanItems()
+    }
     if set.contains("home-cache") {
       raw += homeCacheItems()
     }
@@ -1018,7 +1163,7 @@ enum AppCleaner {
       kept = kept.filter { !$0.name.hasPrefix("App Support Cache") || top.contains($0.path) }
     }
     // Cap orphan / cache noise (CLI keeps top 40 / 30 by size)
-    for cat in ["leftovers", "app-support-orphans", "container-orphans"] {
+    for cat in ["leftovers", "app-support-orphans", "container-orphans", "group-container-orphans", "root-orphans"] {
       let group = kept.filter { $0.category == cat }
       if group.count > 40 {
         let top = Set(group.sorted { $0.size > $1.size }.prefix(40).map(\.path))
@@ -1080,7 +1225,7 @@ enum AppCleaner {
     return items
   }
 
-  /// Local LLM weights — Ollama / HuggingFace / LM Studio / GPT4All / MLX / … (default unchecked).
+  /// Local LLM weights from shared/ml-path-roots.json (+ Ollama manifests). Default unchecked.
   private static func mlModelRows() -> [CatRow] {
     var rows: [CatRow] = []
     rows += listOllamaModels().filter { $0.size > 0 }.map { model in
@@ -1095,35 +1240,34 @@ enum AppCleaner {
         subtitle: L("ollama.modelHint")
       )
     }
-    rows += huggingFaceHubRows()
-    rows += mlDirChildRows(roots: [
-      p(".lmstudio", "models"),
-      p(".cache", "lm-studio", "models"),
-      p("Library", "Application Support", "LM Studio", "models"),
-    ], prefix: "LM Studio")
-    rows += mlDirChildRows(roots: [
-      p("Library", "Application Support", "nomic.ai", "GPT4All"),
-      p(".local", "share", "nomic.ai", "GPT4All"),
-      p("Library", "Application Support", "GPT4All"),
-    ], prefix: "GPT4All")
-    rows += mlDirChildRows(roots: [
-      p("Library", "Application Support", "Jan", "data", "models"),
-      p(".jan", "models"),
-      p(".local", "share", "localai", "models"),
-    ], prefix: "Local LLM")
-    rows += mlWholeDirRows([
-      (p(".cache", "huggingface", "xet"), "HuggingFace · xet cache"),
-      (p(".cache", "huggingface", "datasets"), "HuggingFace · datasets"),
-      (p(".cache", "llama.cpp"), "llama.cpp · cache"),
-      (p(".cache", "llama-cpp"), "llama.cpp · cache"),
-      (p(".cache", "whisper"), "Whisper · cache"),
-      (p(".cache", "torch", "hub"), "PyTorch · hub"),
-      (p(".open-webui"), "Open WebUI · data"),
-    ])
-    rows += mlDirChildRows(roots: [p(".cache", "mlx")], prefix: "MLX")
-    // Dedupe by id
+    let cfg = SharedContracts.mlRoots
+    let hubRel = (cfg["huggingfaceHub"] as? String) ?? "~/.cache/huggingface/hub"
+    rows += huggingFaceHubRows(root: expandMlHome(hubRel))
+    let exts = (cfg["exts"] as? [String]) ?? [".gguf", ".bin", ".safetensors", ".mlx"]
+    if let groups = cfg["dirChildren"] as? [[String: Any]] {
+      for group in groups {
+        let prefix = group["prefix"] as? String ?? "Model"
+        let roots = (group["roots"] as? [String] ?? []).map(expandMlHome)
+        rows += mlDirChildRows(roots: roots, prefix: prefix, exts: exts)
+      }
+    }
+    if let wholes = cfg["wholeDirs"] as? [[String: Any]] {
+      for w in wholes {
+        guard let label = w["label"] as? String, let pathRel = w["path"] as? String else { continue }
+        let minBytes = (w["minBytes"] as? NSNumber)?.int64Value ?? (8 * 1024 * 1024)
+        rows += mlWholeDirRows([(expandMlHome(pathRel), label)], minBytes: minBytes)
+      }
+    }
     var seen = Set<String>()
     return rows.filter { seen.insert($0.id).inserted }.sorted { $0.size > $1.size }
+  }
+
+  private static func expandMlHome(_ path: String) -> String {
+    if path == "~" { return home }
+    if path.hasPrefix("~/") {
+      return (home as NSString).appendingPathComponent(String(path.dropFirst(2)))
+    }
+    return path
   }
 
   private static func mlRow(id: String, name: String, size: Int64) -> CatRow {
@@ -1139,8 +1283,7 @@ enum AppCleaner {
     )
   }
 
-  private static func huggingFaceHubRows() -> [CatRow] {
-    let hub = p(".cache", "huggingface", "hub")
+  private static func huggingFaceHubRows(root hub: String) -> [CatRow] {
     let fm = FileManager.default
     guard let names = try? fm.contentsOfDirectory(atPath: hub) else { return [] }
     var rows: [CatRow] = []
@@ -1157,10 +1300,9 @@ enum AppCleaner {
     return rows
   }
 
-  private static func mlDirChildRows(roots: [String], prefix: String) -> [CatRow] {
+  private static func mlDirChildRows(roots: [String], prefix: String, exts: [String]) -> [CatRow] {
     let fm = FileManager.default
     var rows: [CatRow] = []
-    let exts = [".gguf", ".bin", ".safetensors", ".mlx"]
     for root in roots {
       guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
       for name in names where !name.hasPrefix(".") {
@@ -1183,11 +1325,11 @@ enum AppCleaner {
     return rows
   }
 
-  private static func mlWholeDirRows(_ items: [(String, String)]) -> [CatRow] {
+  private static func mlWholeDirRows(_ items: [(String, String)], minBytes: Int64 = 8 * 1024 * 1024) -> [CatRow] {
     items.compactMap { path, label in
       guard FileManager.default.fileExists(atPath: path) else { return nil }
       let size = directorySize(path, timeoutSeconds: 2)
-      guard size >= 8 * 1024 * 1024 else { return nil }
+      guard size >= minBytes else { return nil }
       return mlRow(id: "path:\(path)", name: label, size: size)
     }
   }
@@ -1451,6 +1593,90 @@ enum AppCleaner {
       out.append(entry("Orphan container · \(name)", path, "container-orphans", risk: "moderate"))
     }
     return out
+  }
+
+  /// Library/Group Containers without matching app (skip group.com.apple.*).
+  private static func groupContainerOrphanItems() -> [Item] {
+    let root = p("Library", "Group Containers")
+    let bundles = installedBundleIds()
+    let installed = installedAppNames()
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      if name.hasPrefix(".") { continue }
+      if name.hasPrefix("group.com.apple.") || name.hasPrefix("com.apple.") { continue }
+      let parts = name.split(separator: ".")
+      let tail = parts.count >= 2 ? parts.suffix(2).joined(separator: ".") : name
+      if bundles.contains(name) || bundles.contains(tail) { continue }
+      if bundles.contains(where: { name.hasSuffix($0) || name.contains($0) }) { continue }
+      let lower = name.lowercased()
+      if installed.contains(where: { $0.count >= 4 && lower.contains($0) }) { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      guard isUserDeletable(path) else { continue }
+      let size = directorySize(path, timeoutSeconds: 2)
+      guard size >= 5 * 1024 * 1024 else { continue }
+      out.append(entry("Orphan group · \(name)", path, "group-container-orphans", risk: "moderate"))
+    }
+    return out
+  }
+
+  /// Root/other-uid leftovers under Application Support / Containers (admin delete).
+  private static func rootOrphanItems() -> [Item] {
+    let installed = installedAppNames()
+    let bundles = installedBundleIds()
+    let fm = FileManager.default
+    var out: [Item] = []
+
+    let asRoot = p("Library", "Application Support")
+    if let names = try? fm.contentsOfDirectory(atPath: asRoot) {
+      for name in names {
+        if name.hasPrefix(".") { continue }
+        if appSupportFolderHasApp(name, installed: installed) { continue }
+        let path = (asRoot as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+        guard isForeignOwner(path) else { continue }
+        out.append(Item(
+          path: path,
+          size: directorySize(path, timeoutSeconds: 2),
+          category: "root-orphans",
+          name: "Root leftover · \(name)",
+          emptyOnly: false,
+          risk: "moderate"
+        ))
+      }
+    }
+
+    let cRoot = p("Library", "Containers")
+    if let names = try? fm.contentsOfDirectory(atPath: cRoot) {
+      for name in names {
+        if name.hasPrefix(".") || name.hasPrefix("com.apple.") { continue }
+        if bundles.contains(name) { continue }
+        if bundles.contains(where: { name == $0 || name.hasPrefix($0 + ".") }) { continue }
+        let path = (cRoot as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+        guard isForeignOwner(path) else { continue }
+        out.append(Item(
+          path: path,
+          size: directorySize(path, timeoutSeconds: 2),
+          category: "root-orphans",
+          name: "Root leftover · \(name)",
+          emptyOnly: false,
+          risk: "moderate"
+        ))
+      }
+    }
+    return out.sorted { $0.size > $1.size }
+  }
+
+  private static func isForeignOwner(_ path: String) -> Bool {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+          let owner = attrs[.ownerAccountID] as? NSNumber else { return false }
+    return owner.intValue != Int(getuid())
   }
 
   /// ~/.cache/* (codex-runtimes, uv, …) — not the same as Library/Caches.

@@ -1,0 +1,26 @@
+{
+  "dirChildren": [
+    { "prefix": "LM Studio", "roots": ["~/.lmstudio/models", "~/.cache/lm-studio/models", "~/Library/Application Support/LM Studio/models", "~/Library/Application Support/LM Studio/.internal/models"] },
+    { "prefix": "GPT4All", "roots": ["~/Library/Application Support/nomic.ai/GPT4All", "~/.local/share/nomic.ai/GPT4All", "~/Library/Application Support/GPT4All"] },
+    { "prefix": "Local LLM", "roots": ["~/Library/Application Support/Jan/data/models", "~/.jan/models", "~/.local/share/localai/models"] },
+    { "prefix": "ComfyUI", "roots": ["~/ComfyUI/models", "~/Documents/ComfyUI/models", "~/Documents/ComfyUI"] },
+    { "prefix": "Stable Diffusion", "roots": ["~/stable-diffusion-webui/models", "~/Automatic1111/models", "~/webui/models"] },
+    { "prefix": "KoboldCPP", "roots": ["~/KoboldCPP", "~/.koboldcpp"] },
+    { "prefix": "Models", "roots": ["~/Models", "~/.local/share/models"] },
+    { "prefix": "MLX", "roots": ["~/.cache/mlx"] }
+  ],
+  "wholeDirs": [
+    { "label": "HuggingFace · xet cache", "path": "~/.cache/huggingface/xet" },
+    { "label": "HuggingFace · datasets", "path": "~/.cache/huggingface/datasets" },
+    { "label": "HuggingFace · diffusers", "path": "~/.cache/huggingface/diffusers" },
+    { "label": "llama.cpp · cache", "path": "~/.cache/llama.cpp" },
+    { "label": "llama.cpp · cache", "path": "~/.cache/llama-cpp" },
+    { "label": "Whisper · cache", "path": "~/.cache/whisper" },
+    { "label": "PyTorch · hub", "path": "~/.cache/torch/hub" },
+    { "label": "Open WebUI · data", "path": "~/.open-webui", "minBytes": 33554432 },
+    { "label": "SillyTavern · data", "path": "~/SillyTavern", "minBytes": 33554432 },
+    { "label": "Ollama · Application Support", "path": "~/Library/Application Support/Ollama" }
+  ],
+  "huggingfaceHub": "~/.cache/huggingface/hub",
+  "exts": [".gguf", ".bin", ".safetensors", ".mlx"]
+}

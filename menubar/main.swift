@@ -41,10 +41,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   /// Preferred order for risky groups; any other risky `group` is appended automatically.
-  private static let riskyOrder = [
-    "duplicates", "large-files", "installer", "ios-backups",
-    "ml-models", "leftovers", "mail-attachments", "document-versions",
-  ]
+  private static var riskyOrder: [String] { AppCleaner.riskyOrder }
 
   init(rows: [CatRow], onConfirm: @escaping ([String]) -> Void, onCancel: @escaping () -> Void) {
     self.rows = rows
@@ -555,6 +552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("purgeable"), #selector(runPurgeable), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
+    menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
@@ -676,6 +674,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       DispatchQueue.main.async {
         self.setBusy(false)
         self.alert(L("blockAppSupportDone"), r.detail)
+      }
+    }
+  }
+
+  @objc private func runAdminRootClean() {
+    let alert = NSAlert()
+    alert.messageText = L("adminRootClean")
+    alert.informativeText = L("adminRootHint")
+    alert.addButton(withTitle: L("confirm"))
+    alert.addButton(withTitle: L("cancel"))
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    setBusy(true)
+    statusItem.button?.title = " " + L("adminRootRunning")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let items = AppCleaner.items(forCategoryIds: ["root-orphans"], measure: true)
+      if items.isEmpty {
+        DispatchQueue.main.async {
+          self.setBusy(false)
+          self.alert(L("adminRootDone"), L("adminRootNone"))
+        }
+        return
+      }
+      let r = AppCleaner.delete(items, parallel: false)
+      AppCleaner.invalidateScanCache(reason: "after admin root clean")
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        self.alert(L("adminRootDone"), AppCleaner.summaryText(r))
+        self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
   }

@@ -1,0 +1,58 @@
+{
+  "quick": [
+    "trash",
+    "temp",
+    "finder",
+    "browser",
+    "user-cache",
+    "home-cache",
+    "user-logs",
+    "homebrew",
+    "launch-orphans",
+    "rebuildable",
+    "apps"
+  ],
+  "moderate": [
+    "dev",
+    "mail-backups",
+    "app-support-orphans",
+    "container-orphans",
+    "group-container-orphans",
+    "root-orphans"
+  ],
+  "risky": [
+    "installer",
+    "leftovers",
+    "docker",
+    "large-files",
+    "ios-backups",
+    "mail-attachments",
+    "document-versions",
+    "duplicates",
+    "ml-models"
+  ],
+  "riskyOrder": [
+    "duplicates",
+    "large-files",
+    "installer",
+    "ios-backups",
+    "ml-models",
+    "leftovers",
+    "mail-attachments",
+    "document-versions"
+  ],
+  "homeCacheMlSkip": [
+    "huggingface",
+    "torch",
+    "mlx",
+    "llama.cpp",
+    "llama-cpp",
+    "gpt4all",
+    "lm-studio",
+    "lmstudio",
+    "whisper",
+    "huggingface_hub",
+    "transformers",
+    "diffusers"
+  ]
+}
