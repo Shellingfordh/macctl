@@ -114,8 +114,9 @@ enum AppCleaner {
 
   /// Quick Clean only — safe/moderate, fast, no risky / no Desktop-Downloads walk.
   static let quickCategories: [String] = [
-    "trash", "temp", "finder", "browser", "user-cache", "user-logs", "dev", "apps",
-    "homebrew", "launch-orphans", "app-support-orphans",
+    "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs", "dev", "apps",
+    "homebrew", "launch-orphans", "app-support-orphans", "container-orphans", "mail-backups",
+    "rebuildable",
   ]
 
   /// Clean… panel also offers these risky groups (default unchecked).
@@ -143,6 +144,10 @@ enum AppCleaner {
     case "apps": return L("cat.apps")
     case "launch-orphans": return L("cat.launch-orphans")
     case "app-support-orphans": return L("cat.app-support-orphans")
+    case "container-orphans": return L("cat.container-orphans")
+    case "home-cache": return L("cat.home-cache")
+    case "mail-backups": return L("cat.mail-backups")
+    case "rebuildable": return L("cat.rebuildable")
     case "leftovers": return L("cat.leftovers")
     case "mail-attachments": return L("cat.mail-attachments")
     case "document-versions": return L("cat.document-versions")
@@ -898,6 +903,29 @@ enum AppCleaner {
     if set.contains("app-support-orphans") {
       raw += appSupportOrphanItems()
     }
+    if set.contains("container-orphans") {
+      raw += containerOrphanItems()
+    }
+    if set.contains("home-cache") {
+      raw += homeCacheItems()
+    }
+    if set.contains("mail-backups") {
+      raw += mailBackupItems()
+    }
+    if set.contains("rebuildable") {
+      raw += [
+        entry(
+          "Photos media analysis",
+          p("Library", "Containers", "com.apple.mediaanalysisd"),
+          "rebuildable", emptyOnly: true, risk: "moderate"
+        ),
+        entry(
+          "Apple Media artwork cache",
+          p("Library", "Containers", "com.apple.AMPArtworkAgent"),
+          "rebuildable", emptyOnly: true, risk: "moderate"
+        ),
+      ]
+    }
     if set.contains("leftovers") {
       raw += leftoverItems()
     }
@@ -934,13 +962,18 @@ enum AppCleaner {
       let top = Set(support.sorted { $0.size > $1.size }.prefix(25).map(\.path))
       kept = kept.filter { !$0.name.hasPrefix("App Support Cache") || top.contains($0.path) }
     }
-    // Cap leftovers / app-support-orphans noise (CLI keeps top 40 by size)
-    for cat in ["leftovers", "app-support-orphans"] {
+    // Cap orphan / cache noise (CLI keeps top 40 / 30 by size)
+    for cat in ["leftovers", "app-support-orphans", "container-orphans"] {
       let group = kept.filter { $0.category == cat }
       if group.count > 40 {
         let top = Set(group.sorted { $0.size > $1.size }.prefix(40).map(\.path))
         kept = kept.filter { $0.category != cat || top.contains($0.path) }
       }
+    }
+    let homeCaches = kept.filter { $0.category == "home-cache" }
+    if homeCaches.count > 30 {
+      let top = Set(homeCaches.sorted { $0.size > $1.size }.prefix(30).map(\.path))
+      kept = kept.filter { $0.category != "home-cache" || top.contains($0.path) }
     }
     return kept
   }
@@ -984,6 +1017,7 @@ enum AppCleaner {
       entry("Google Drive Cache", p("Library", "Caches", "com.google.drivefs"), "apps", emptyOnly: true, risk: "moderate"),
       // Match CLI: may include media — still under apps; Clean confirms before delete
       entry("Telegram data", p("Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Ollama models", p(".ollama", "models"), "apps", emptyOnly: true, risk: "moderate"),
     ]
     items += appSupportCacheItems()
     return items
@@ -1121,6 +1155,53 @@ enum AppCleaner {
       var isDir: ObjCBool = false
       guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
       out.append(entry("Uninstalled · \(name)", path, "app-support-orphans", risk: "moderate"))
+    }
+    return out
+  }
+
+  /// Library/Containers without matching installed bundle (skip com.apple.*).
+  private static func containerOrphanItems() -> [Item] {
+    let root = p("Library", "Containers")
+    let bundles = installedBundleIds()
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      if name.hasPrefix(".") || name.hasPrefix("com.apple.") { continue }
+      if bundles.contains(name) { continue }
+      if bundles.contains(where: { name == $0 || name.hasPrefix($0 + ".") }) { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      out.append(entry("Orphan container · \(name)", path, "container-orphans", risk: "moderate"))
+    }
+    return out
+  }
+
+  /// ~/.cache/* (codex-runtimes, uv, …) — not the same as Library/Caches.
+  private static func homeCacheItems() -> [Item] {
+    let root = p(".cache")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      if name.hasPrefix(".") { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      out.append(entry("~/.cache/\(name)", path, "home-cache", risk: "moderate"))
+    }
+    return out
+  }
+
+  /// ~/Library/Mail.backup* migration leftovers.
+  private static func mailBackupItems() -> [Item] {
+    let root = p("Library")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      guard name.lowercased().hasPrefix("mail.backup") else { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      out.append(entry("Mail backup · \(name)", path, "mail-backups", risk: "moderate"))
     }
     return out
   }

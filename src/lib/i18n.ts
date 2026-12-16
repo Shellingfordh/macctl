@@ -88,6 +88,10 @@ const en: Dict = {
   'cat.duplicates': 'Duplicates',
   'cat.launch-orphans': 'Orphan launch agents',
   'cat.app-support-orphans': 'Uninstalled app data',
+  'cat.container-orphans': 'Orphan app containers',
+  'cat.home-cache': 'Home ~/.cache',
+  'cat.mail-backups': 'Mail backups',
+  'cat.rebuildable': 'Rebuildable system data',
   'desc.trash': '~/.Trash',
   'desc.temp': '/tmp and user temp',
   'desc.user-cache': '~/Library/Caches (excluding browser/dev)',
@@ -107,6 +111,10 @@ const en: Dict = {
   'desc.duplicates': 'Same name+size candidates in Downloads',
   'desc.launch-orphans': 'LaunchAgents pointing at missing apps',
   'desc.app-support-orphans': 'Application Support folders with no matching installed app',
+  'desc.container-orphans': 'Library/Containers sandboxes with no matching installed app',
+  'desc.home-cache': '~/.cache (codex-runtimes, uv, pip helpers, …)',
+  'desc.mail-backups': '~/Library/Mail.backup* migration leftovers',
+  'desc.rebuildable': 'Photos analysis / media artwork caches that rebuild',
 };
 
 const zh: Dict = {
@@ -191,6 +199,10 @@ const zh: Dict = {
   'cat.duplicates': '重复文件',
   'cat.launch-orphans': '孤儿启动项',
   'cat.app-support-orphans': '已卸载应用数据',
+  'cat.container-orphans': '残留应用容器',
+  'cat.home-cache': '用户 ~/.cache',
+  'cat.mail-backups': '邮件备份残留',
+  'cat.rebuildable': '可重建系统数据',
   'desc.trash': '~/.Trash',
   'desc.temp': '/tmp 与用户临时目录',
   'desc.user-cache': '~/Library/Caches（排除浏览器与开发缓存）',
@@ -210,6 +222,10 @@ const zh: Dict = {
   'desc.duplicates': 'Downloads 同名同大小候选（需人工确认）',
   'desc.launch-orphans': '指向不存在 App 的 LaunchAgents',
   'desc.app-support-orphans': 'Application Support 下已无对应已安装 App 的目录',
+  'desc.container-orphans': 'Library/Containers 中无对应已安装 App 的沙盒',
+  'desc.home-cache': '~/.cache（codex-runtimes、uv 等）',
+  'desc.mail-backups': '~/Library/Mail.backup* 迁移备份残留',
+  'desc.rebuildable': '照片分析 / 媒体封面等可重建缓存',
 };
 
 /** Thin overlays on English for common system languages. */

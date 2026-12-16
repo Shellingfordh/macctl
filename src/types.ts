@@ -19,7 +19,11 @@ export type CategoryId =
   | 'document-versions'
   | 'duplicates'
   | 'launch-orphans'
-  | 'app-support-orphans';
+  | 'app-support-orphans'
+  | 'container-orphans'
+  | 'home-cache'
+  | 'mail-backups'
+  | 'rebuildable';
 
 export interface CategoryMeta {
   id: CategoryId;
@@ -63,4 +67,8 @@ export const CATEGORIES: Record<CategoryId, CategoryMeta> = {
   duplicates: { id: 'duplicates', group: 'Storage', risk: 'risky' },
   'launch-orphans': { id: 'launch-orphans', group: 'Maintenance', risk: 'moderate' },
   'app-support-orphans': { id: 'app-support-orphans', group: 'Apps', risk: 'moderate' },
+  'container-orphans': { id: 'container-orphans', group: 'Apps', risk: 'moderate' },
+  'home-cache': { id: 'home-cache', group: 'System junk', risk: 'moderate' },
+  'mail-backups': { id: 'mail-backups', group: 'Storage', risk: 'moderate' },
+  rebuildable: { id: 'rebuildable', group: 'System junk', risk: 'moderate' },
 };

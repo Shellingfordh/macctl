@@ -18,8 +18,9 @@ export type ScanOptions = {
 };
 
 const DEFAULT_SAFE: CategoryId[] = [
-  'trash', 'temp', 'finder', 'browser', 'user-cache', 'user-logs', 'dev', 'apps', 'homebrew',
-  'launch-orphans', 'app-support-orphans',
+  'trash', 'temp', 'finder', 'browser', 'user-cache', 'home-cache', 'user-logs', 'dev', 'apps',
+  'homebrew', 'launch-orphans', 'app-support-orphans', 'container-orphans', 'mail-backups',
+  'rebuildable',
 ];
 
 const RISKY: CategoryId[] = [
@@ -119,6 +120,7 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'Dropbox Cache', path: P.dropbox, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Google Drive Cache', path: P.gdrive, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, note: 'may include media cache' },
+        { name: 'Ollama models', path: P.ollamaModels, category: id, risk: 'moderate', rebuildable: true, note: 'local LLM weights; re-pull if needed' },
       ]);
       const support = await scanAppSupportCaches();
       const seen = new Set(known.map((i) => i.path));
@@ -154,6 +156,17 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
       return scanLaunchOrphans();
     case 'app-support-orphans':
       return scanAppSupportOrphans();
+    case 'container-orphans':
+      return scanContainerOrphans();
+    case 'home-cache':
+      return scanHomeCache();
+    case 'mail-backups':
+      return scanMailBackups();
+    case 'rebuildable':
+      return named([
+        { name: 'Photos media analysis', path: P.mediaAnalysis, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true, note: 'regenerates when Photos opens' },
+        { name: 'Apple Media artwork cache', path: P.ampArtwork, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+      ]);
     default:
       return [];
   }
@@ -514,6 +527,107 @@ async function scanAppSupportOrphans(): Promise<CleanableItem[]> {
     return [];
   }
   return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+
+/** ~/Library/Containers without a matching installed bundle id (skip most com.apple.*). */
+async function scanContainerOrphans(): Promise<CleanableItem[]> {
+  if (!(await exists(P.containers))) return [];
+  const bundles = await installedBundleIds();
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.containers)) {
+      if (name.startsWith('.')) continue;
+      // Apple system containers handled by `rebuildable` or left alone
+      if (name.startsWith('com.apple.')) continue;
+      if (bundles.has(name)) continue;
+      // Prefix match: com.foo.bar.helper when com.foo.bar installed
+      const hasParent = [...bundles].some((id) => name === id || name.startsWith(id + '.'));
+      if (hasParent) continue;
+      const path = join(P.containers, name);
+      try {
+        const s = await stat(path);
+        if (!s.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const size = await getSize(path);
+      if (size < 5 * 1024 * 1024) continue;
+      out.push({
+        path,
+        size,
+        name: `Orphan container · ${name}`,
+        isDirectory: true,
+        risk: 'moderate',
+        category: 'container-orphans',
+        rebuildable: false,
+        note: '无对应已安装 App 的 sandbox',
+      });
+    }
+  } catch {
+    return [];
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 40);
+}
+
+/** ~/.cache/* — pip/uv/codex-runtimes/etc. (not Library/Caches). */
+async function scanHomeCache(): Promise<CleanableItem[]> {
+  if (!(await exists(P.homeCache))) return [];
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.homeCache)) {
+      if (name.startsWith('.')) continue;
+      const path = join(P.homeCache, name);
+      try {
+        const s = await stat(path);
+        if (!s.isDirectory() && !s.isFile()) continue;
+      } catch {
+        continue;
+      }
+      const size = await getSize(path);
+      if (size < 1024 * 1024) continue;
+      out.push({
+        path,
+        size,
+        name: `~/.cache/${name}`,
+        isDirectory: true,
+        risk: 'moderate',
+        category: 'home-cache',
+        rebuildable: true,
+        emptyOnly: false,
+      });
+    }
+  } catch {
+    return [];
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 30);
+}
+
+/** ~/Library/Mail.backup* and similar Mail migration leftovers. */
+async function scanMailBackups(): Promise<CleanableItem[]> {
+  if (!(await exists(P.library))) return [];
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.library)) {
+      if (!/^Mail\.backup/i.test(name) && name !== 'Mail Downloads') continue;
+      if (name === 'Mail Downloads') continue; // handled by mail-attachments
+      const path = join(P.library, name);
+      const size = await getSize(path);
+      if (size < 1024 * 1024) continue;
+      out.push({
+        path,
+        size,
+        name: `Mail backup · ${name}`,
+        isDirectory: true,
+        risk: 'moderate',
+        category: 'mail-backups',
+        rebuildable: false,
+        note: 'Mail 迁移/备份残留；确认 Mail 正常后可删',
+      });
+    }
+  } catch {
+    return [];
+  }
+  return out;
 }
 
 export function summarize(items: CleanableItem[]) {
