@@ -129,9 +129,15 @@ enum AppCleaner {
     "leftovers", "mail-attachments", "document-versions", "ml-models",
   ]
 
-  /// Risky categories that are path aggregates (Ollama is per-model rows, not here).
+  /// Risky categories that are path aggregates (LLM models are per-target rows, not here).
   static let riskyCollectCategories: [String] = [
     "leftovers", "mail-attachments", "document-versions",
+  ]
+
+  /// ~/.cache names that are LLM weights — listed under ml-models (opt-in), never Quick.
+  private static let homeCacheMlSkip: Set<String> = [
+    "huggingface", "torch", "mlx", "llama.cpp", "llama-cpp", "gpt4all",
+    "lm-studio", "lmstudio", "whisper", "huggingface_hub", "transformers",
   ]
 
   static func categoryTitle(_ id: String) -> String {
@@ -413,7 +419,7 @@ enum AppCleaner {
     rows += scanCategories(quickCategories)
     rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
-    rows += ollamaModelRows() // per-model, default unchecked
+    rows += mlModelRows() // Ollama/HF/LM Studio/… per-target, default unchecked
     let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 60)
     let dupePaths = Set(dupes.compactMap(\.filePath))
     rows += dupes
@@ -1074,9 +1080,10 @@ enum AppCleaner {
     return items
   }
 
-  /// One Clean-panel row per Ollama model (default unchecked).
-  private static func ollamaModelRows() -> [CatRow] {
-    listOllamaModels().filter { $0.size > 0 }.map { model in
+  /// Local LLM weights — Ollama / HuggingFace / LM Studio / GPT4All / MLX / … (default unchecked).
+  private static func mlModelRows() -> [CatRow] {
+    var rows: [CatRow] = []
+    rows += listOllamaModels().filter { $0.size > 0 }.map { model in
       CatRow(
         id: "ollama:\(model.name)",
         name: "Ollama · \(model.name)",
@@ -1087,6 +1094,101 @@ enum AppCleaner {
         selected: false,
         subtitle: L("ollama.modelHint")
       )
+    }
+    rows += huggingFaceHubRows()
+    rows += mlDirChildRows(roots: [
+      p(".lmstudio", "models"),
+      p(".cache", "lm-studio", "models"),
+      p("Library", "Application Support", "LM Studio", "models"),
+    ], prefix: "LM Studio")
+    rows += mlDirChildRows(roots: [
+      p("Library", "Application Support", "nomic.ai", "GPT4All"),
+      p(".local", "share", "nomic.ai", "GPT4All"),
+      p("Library", "Application Support", "GPT4All"),
+    ], prefix: "GPT4All")
+    rows += mlDirChildRows(roots: [
+      p("Library", "Application Support", "Jan", "data", "models"),
+      p(".jan", "models"),
+      p(".local", "share", "localai", "models"),
+    ], prefix: "Local LLM")
+    rows += mlWholeDirRows([
+      (p(".cache", "huggingface", "xet"), "HuggingFace · xet cache"),
+      (p(".cache", "huggingface", "datasets"), "HuggingFace · datasets"),
+      (p(".cache", "llama.cpp"), "llama.cpp · cache"),
+      (p(".cache", "llama-cpp"), "llama.cpp · cache"),
+      (p(".cache", "whisper"), "Whisper · cache"),
+      (p(".cache", "torch", "hub"), "PyTorch · hub"),
+      (p(".open-webui"), "Open WebUI · data"),
+    ])
+    rows += mlDirChildRows(roots: [p(".cache", "mlx")], prefix: "MLX")
+    // Dedupe by id
+    var seen = Set<String>()
+    return rows.filter { seen.insert($0.id).inserted }.sorted { $0.size > $1.size }
+  }
+
+  private static func mlRow(id: String, name: String, size: Int64) -> CatRow {
+    CatRow(
+      id: id,
+      name: name,
+      group: "ml-models",
+      risk: "risky",
+      count: 1,
+      size: size,
+      selected: false,
+      subtitle: L("ollama.modelHint")
+    )
+  }
+
+  private static func huggingFaceHubRows() -> [CatRow] {
+    let hub = p(".cache", "huggingface", "hub")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: hub) else { return [] }
+    var rows: [CatRow] = []
+    for name in names where name.hasPrefix("models--") {
+      let path = (hub as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      let size = directorySize(path, timeoutSeconds: 2)
+      guard size >= 1024 * 1024 else { continue }
+      let pretty = name.replacingOccurrences(of: "models--", with: "")
+        .replacingOccurrences(of: "--", with: "/")
+      rows.append(mlRow(id: "path:\(path)", name: "HuggingFace · \(pretty)", size: size))
+    }
+    return rows
+  }
+
+  private static func mlDirChildRows(roots: [String], prefix: String) -> [CatRow] {
+    let fm = FileManager.default
+    var rows: [CatRow] = []
+    let exts = [".gguf", ".bin", ".safetensors", ".mlx"]
+    for root in roots {
+      guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
+      for name in names where !name.hasPrefix(".") {
+        let path = (root as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+        if isDir.boolValue {
+          let size = directorySize(path, timeoutSeconds: 2)
+          guard size >= 8 * 1024 * 1024 else { continue }
+          rows.append(mlRow(id: "path:\(path)", name: "\(prefix) · \(name)", size: size))
+        } else {
+          let lower = name.lowercased()
+          guard exts.contains(where: { lower.hasSuffix($0) }) else { continue }
+          let size = (try? fm.attributesOfItem(atPath: path)[.size] as? NSNumber)?.int64Value ?? 0
+          guard size >= 8 * 1024 * 1024 else { continue }
+          rows.append(mlRow(id: "path:\(path)", name: "\(prefix) · \(name)", size: size))
+        }
+      }
+    }
+    return rows
+  }
+
+  private static func mlWholeDirRows(_ items: [(String, String)]) -> [CatRow] {
+    items.compactMap { path, label in
+      guard FileManager.default.fileExists(atPath: path) else { return nil }
+      let size = directorySize(path, timeoutSeconds: 2)
+      guard size >= 8 * 1024 * 1024 else { return nil }
+      return mlRow(id: "path:\(path)", name: label, size: size)
     }
   }
 
@@ -1302,7 +1404,8 @@ enum AppCleaner {
     return false
   }
 
-  /// Whole Application Support dirs whose app is gone — moderate (Quick Clean / pre-checked).
+  /// Whole Application Support dirs whose app is gone — moderate (Clean pre-checked).
+  /// Skip root-owned / non-deletable paths (e.g. ape-party) so they don’t fail default cleans.
   private static func appSupportOrphanItems() -> [Item] {
     let root = p("Library", "Application Support")
     let installed = installedAppNames()
@@ -1315,9 +1418,19 @@ enum AppCleaner {
       let path = (root as NSString).appendingPathComponent(name)
       var isDir: ObjCBool = false
       guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      guard isUserDeletable(path) else { continue }
       out.append(entry("Uninstalled · \(name)", path, "app-support-orphans", risk: "moderate"))
     }
     return out
+  }
+
+  /// True if current user owns the path (and typical children aren’t root-only).
+  private static func isUserDeletable(_ path: String) -> Bool {
+    let fm = FileManager.default
+    guard fm.isDeletableFile(atPath: path) else { return false }
+    guard let attrs = try? fm.attributesOfItem(atPath: path),
+          let owner = attrs[.ownerAccountID] as? NSNumber else { return false }
+    return owner.intValue == getuid()
   }
 
   /// Library/Containers without matching installed bundle (skip com.apple.*).
@@ -1334,6 +1447,7 @@ enum AppCleaner {
       let path = (root as NSString).appendingPathComponent(name)
       var isDir: ObjCBool = false
       guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      guard isUserDeletable(path) else { continue }
       out.append(entry("Orphan container · \(name)", path, "container-orphans", risk: "moderate"))
     }
     return out
@@ -1347,6 +1461,7 @@ enum AppCleaner {
     var out: [Item] = []
     for name in names {
       if name.hasPrefix(".") { continue }
+      if homeCacheMlSkip.contains(name.lowercased()) { continue }
       let path = (root as NSString).appendingPathComponent(name)
       out.append(entry("~/.cache/\(name)", path, "home-cache", risk: "moderate"))
     }

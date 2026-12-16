@@ -112,10 +112,11 @@ export async function runClean(opts: {
     const rows: { name: string; value: ChoiceVal; checked: boolean }[] = [];
     for (const [id, catItems] of byCat) {
       if (id === 'ml-models') {
-        // Per-model opt-in — never pre-check
+        // Per-target opt-in (Ollama / HF / LM Studio / …) — never pre-check
         for (const i of catItems) {
+          const label = i.name.length > 36 ? `${i.name.slice(0, 34)}…` : i.name;
           rows.push({
-            name: `${chalk.red('●')} ${i.name.padEnd(28)} ${chalk.yellow(formatSize(i.size).padStart(10))}`,
+            name: `${chalk.red('●')} ${label.padEnd(36)} ${chalk.yellow(formatSize(i.size).padStart(10))}`,
             value: `item:${i.path}`,
             checked: false,
           });

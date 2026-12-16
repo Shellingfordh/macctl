@@ -7,7 +7,7 @@ import { named } from '../lib/collect.js';
 import { exists, getSize, mapPool } from '../lib/fs.js';
 import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
 import { appSupportFolderHasApp, installedAppNames } from '../lib/app-match.js';
-import { listOllamaModels } from '../lib/ollama.js';
+import { HOME_CACHE_ML_SKIP, mlTargetsAsCleanableItems } from '../lib/ml-stores.js';
 import { categoryName, groupName } from '../lib/i18n.js';
 
 export type ScanOptions = {
@@ -135,7 +135,7 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
       return [...known, ...support.filter((i) => !seen.has(i.path))];
     }
     case 'ml-models':
-      return scanOllamaModels();
+      return mlTargetsAsCleanableItems();
     case 'finder':
       return scanFinder();
     case 'installer':
@@ -520,6 +520,13 @@ async function scanAppSupportOrphans(): Promise<CleanableItem[]> {
       } catch {
         continue;
       }
+      try {
+        const s = await stat(path);
+        // Skip root-owned leftovers (e.g. ape-party) — user clean will fail without sudo
+        if (typeof s.uid === 'number' && s.uid !== process.getuid?.()) continue;
+      } catch {
+        continue;
+      }
       const size = await getSize(path);
       if (size < 1024 * 1024) continue;
       out.push({
@@ -557,6 +564,7 @@ async function scanContainerOrphans(): Promise<CleanableItem[]> {
       try {
         const s = await stat(path);
         if (!s.isDirectory()) continue;
+        if (typeof s.uid === 'number' && s.uid !== process.getuid?.()) continue;
       } catch {
         continue;
       }
@@ -586,6 +594,8 @@ async function scanHomeCache(): Promise<CleanableItem[]> {
   try {
     for (const name of await readdir(P.homeCache)) {
       if (name.startsWith('.')) continue;
+      // LLM weights live under ml-models (opt-in), not Quick home-cache
+      if (HOME_CACHE_ML_SKIP.has(name.toLowerCase())) continue;
       const path = join(P.homeCache, name);
       try {
         const s = await stat(path);
@@ -610,22 +620,6 @@ async function scanHomeCache(): Promise<CleanableItem[]> {
     return [];
   }
   return out.sort((a, b) => b.size - a.size).slice(0, 30);
-}
-
-/** One row per Ollama model — risky / opt-in (`ollama:name` path for delete). */
-async function scanOllamaModels(): Promise<CleanableItem[]> {
-  const models = await listOllamaModels();
-  // Skip 0-byte cloud stubs (no local weights)
-  return models.filter((m) => m.size > 0).map((m) => ({
-    path: `ollama:${m.name}`,
-    size: m.size,
-    name: `Ollama · ${m.name}`,
-    isDirectory: false,
-    risk: 'risky' as const,
-    category: 'ml-models' as const,
-    rebuildable: true,
-    note: '勾选要删的模型；可用 ollama pull 再下',
-  }));
 }
 
 /** ~/Library/Mail.backup* and similar Mail migration leftovers. */
