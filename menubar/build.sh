@@ -60,7 +60,14 @@ bash "$ROOT/bundle-cli.sh" "$OUT"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.3.0" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
-# Stable ad-hoc signature so Files & Folders TCC sticks better across launches
-codesign --force --deep --sign - "$OUT" 2>/dev/null || true
+# Ad-hoc sign AFTER every Resource write (bundle-cli). Touching files later
+# invalidates the seal → Gatekeeper "is damaged" on Intel / download.
+xattr -cr "$OUT" 2>/dev/null || true
+codesign --force --deep --options runtime --sign - "$OUT"
+if ! codesign --verify --deep --strict "$OUT" 2>/dev/null; then
+  echo "✗ codesign verify failed — refuse to ship a broken seal" >&2
+  codesign --verify --deep --strict --verbose=2 "$OUT" >&2 || true
+  exit 1
+fi
 echo "✓ $OUT (slim zip — Node downloaded once per Mac if needed)"
 du -sh "$OUT" | sed 's/^/  size: /'
