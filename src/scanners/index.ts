@@ -17,11 +17,19 @@ export type ScanOptions = {
   onProgress?: (label: string) => void;
 };
 
-const DEFAULT_SAFE: CategoryId[] = [
-  'trash', 'temp', 'finder', 'browser', 'user-cache', 'home-cache', 'user-logs', 'dev', 'apps',
-  'homebrew', 'launch-orphans', 'app-support-orphans', 'container-orphans', 'mail-backups',
-  'rebuildable',
+/** Matches menubar Quick Clean — rebuildable junk only. */
+const QUICK: CategoryId[] = [
+  'trash', 'temp', 'finder', 'browser', 'user-cache', 'home-cache', 'user-logs',
+  'homebrew', 'launch-orphans', 'rebuildable', 'apps',
 ];
+
+/** Matches menubar Clean pre-checked moderate (review once). */
+const MODERATE: CategoryId[] = [
+  'dev', 'mail-backups', 'app-support-orphans', 'container-orphans', 'ml-models',
+];
+
+/** Default CLI scan without --risky = Quick + Moderate. */
+const DEFAULT_SAFE: CategoryId[] = [...QUICK, ...MODERATE];
 
 const RISKY: CategoryId[] = [
   'installer', 'leftovers', 'docker', 'large-files', 'ios-backups',
@@ -119,13 +127,16 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'Obsidian Cache', path: P.obsidian, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Dropbox Cache', path: P.dropbox, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Google Drive Cache', path: P.gdrive, category: id, risk: 'moderate', rebuildable: true },
-        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, note: 'may include media cache' },
-        { name: 'Ollama models', path: P.ollamaModels, category: id, risk: 'moderate', rebuildable: true, note: 'local LLM weights; re-pull if needed' },
       ]);
       const support = await scanAppSupportCaches();
       const seen = new Set(known.map((i) => i.path));
       return [...known, ...support.filter((i) => !seen.has(i.path))];
     }
+    case 'ml-models':
+      return named([
+        { name: 'Ollama models', path: P.ollamaModels, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true, note: 'local LLM weights; re-pull if needed' },
+        { name: 'Telegram data', path: P.telegram, category: id, risk: 'moderate', rebuildable: false, emptyOnly: true, note: 'may include media cache' },
+      ]);
     case 'finder':
       return scanFinder();
     case 'installer':

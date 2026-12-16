@@ -112,14 +112,18 @@ enum AppCleaner {
     ([home] + parts).joined(separator: "/")
   }
 
-  /// Quick Clean only — safe/moderate, fast, no risky / no Desktop-Downloads walk.
+  /// Quick Clean (one-click): only rebuildable junk — no backups, sandboxes, ML weights, or deep heuristics.
   static let quickCategories: [String] = [
-    "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs", "dev", "apps",
-    "homebrew", "launch-orphans", "app-support-orphans", "container-orphans", "mail-backups",
-    "rebuildable",
+    "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs",
+    "homebrew", "launch-orphans", "rebuildable", "apps",
   ]
 
-  /// Clean… panel also offers these risky groups (default unchecked).
+  /// Clean… panel, pre-checked: review once — backups / orphans / dev / models.
+  static let cleanModerateCategories: [String] = [
+    "dev", "mail-backups", "app-support-orphans", "container-orphans", "ml-models",
+  ]
+
+  /// Clean… panel, default unchecked (Downloads walk / user data).
   /// File-walk groups (large/dupes/installer/ios) are built separately; the rest via `collect`.
   static let riskyCategories: [String] = [
     "large-files", "duplicates", "installer", "ios-backups",
@@ -142,6 +146,7 @@ enum AppCleaner {
     case "homebrew": return L("cat.homebrew")
     case "dev": return L("cat.dev")
     case "apps": return L("cat.apps")
+    case "ml-models": return L("cat.ml-models")
     case "launch-orphans": return L("cat.launch-orphans")
     case "app-support-orphans": return L("cat.app-support-orphans")
     case "container-orphans": return L("cat.container-orphans")
@@ -407,6 +412,7 @@ enum AppCleaner {
   ) -> [CatRow] {
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
+    rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
     let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 60)
     let dupePaths = Set(dupes.compactMap(\.filePath))
@@ -897,6 +903,16 @@ enum AppCleaner {
     if set.contains("apps") {
       raw += applicationCacheItems()
     }
+    if set.contains("ml-models") {
+      raw += [
+        entry("Ollama models", p(".ollama", "models"), "ml-models", emptyOnly: true, risk: "moderate"),
+        entry(
+          "Telegram data",
+          p("Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"),
+          "ml-models", emptyOnly: true, risk: "moderate"
+        ),
+      ]
+    }
     if set.contains("launch-orphans") {
       raw += launchOrphanItems()
     }
@@ -1015,9 +1031,6 @@ enum AppCleaner {
       entry("Obsidian Cache", p("Library", "Application Support", "obsidian", "Cache"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Dropbox Cache", p("Library", "Caches", "Dropbox"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Google Drive Cache", p("Library", "Caches", "com.google.drivefs"), "apps", emptyOnly: true, risk: "moderate"),
-      // Match CLI: may include media — still under apps; Clean confirms before delete
-      entry("Telegram data", p("Library", "Group Containers", "6N38VWS5BX.ru.keepcoder.Telegram"), "apps", emptyOnly: true, risk: "moderate"),
-      entry("Ollama models", p(".ollama", "models"), "apps", emptyOnly: true, risk: "moderate"),
     ]
     items += appSupportCacheItems()
     return items
