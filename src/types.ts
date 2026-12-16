@@ -18,7 +18,8 @@ export type CategoryId =
   | 'mail-attachments'
   | 'document-versions'
   | 'duplicates'
-  | 'launch-orphans';
+  | 'launch-orphans'
+  | 'app-support-orphans';
 
 export interface CategoryMeta {
   id: CategoryId;
@@ -61,4 +62,5 @@ export const CATEGORIES: Record<CategoryId, CategoryMeta> = {
   'document-versions': { id: 'document-versions', group: 'Storage', risk: 'risky' },
   duplicates: { id: 'duplicates', group: 'Storage', risk: 'risky' },
   'launch-orphans': { id: 'launch-orphans', group: 'Maintenance', risk: 'moderate' },
+  'app-support-orphans': { id: 'app-support-orphans', group: 'Apps', risk: 'moderate' },
 };

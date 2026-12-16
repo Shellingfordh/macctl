@@ -530,6 +530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(item(L("purgeable"), #selector(runPurgeable), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
+    menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
+    menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
@@ -622,6 +624,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc private func quit() { NSApp.terminate(nil) }
+
+  @objc private func runBlockAppSupport() {
+    let alert = NSAlert()
+    alert.messageText = L("blockAppSupportDone")
+    alert.informativeText = L("blockAppSupportHint")
+    alert.addButton(withTitle: L("confirm"))
+    alert.addButton(withTitle: L("cancel"))
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    setBusy(true)
+    statusItem.button?.title = " " + L("blockAppSupportRunning")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let r = AppCleaner.pinAppSupportBlocks()
+      AppCleaner.invalidateScanCache(reason: "after appsupport pin")
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        self.alert(L("blockAppSupportDone"), r.detail)
+        self.refreshMetricsAsync(heavy: false, force: true)
+      }
+    }
+  }
+
+  @objc private func runUnblockAppSupport() {
+    setBusy(true)
+    statusItem.button?.title = " " + L("unblockAppSupportRunning")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let r = AppCleaner.unpinAppSupportBlocks()
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        self.alert(L("blockAppSupportDone"), r.detail)
+      }
+    }
+  }
 
   /// Thin local Time Machine snapshots / reclaim purgeable space.
   @objc private func runPurgeable() {

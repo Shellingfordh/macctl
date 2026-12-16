@@ -76,6 +76,11 @@ export const P = {
   adobePremiere: join(HOME, 'Library', 'Caches', 'Adobe', 'Premiere Pro'),
   adobeAfterEffects: join(HOME, 'Library', 'Caches', 'Adobe', 'After Effects'),
   steam: join(HOME, 'Library', 'Application Support', 'Steam', 'appcache'),
+  /** Lark / Feishu regenerable bulk (not the whole LarkShell tree). */
+  larkSdkStorage: join(HOME, 'Library', 'Application Support', 'LarkShell', 'sdk_storage'),
+  larkAha: join(HOME, 'Library', 'Application Support', 'LarkShell', 'aha'),
+  larkCodeCache: join(HOME, 'Library', 'Application Support', 'LarkShell', 'CodeCache'),
+  larkSandboxRuntime: join(HOME, 'Library', 'Application Support', 'LarkShell', 'sandbox_runtime'),
   discord: join(HOME, 'Library', 'Application Support', 'discord', 'Cache'),
   spotify: join(HOME, 'Library', 'Caches', 'com.spotify.client'),
   slack: join(HOME, 'Library', 'Containers', 'com.tinyspeck.slackmacgap', 'Data', 'Library', 'Caches'),

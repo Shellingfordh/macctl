@@ -87,9 +87,17 @@ program
   .option('--quicklook', 'Quick Look')
   .option('--spotlight', 'Spotlight')
   .option('--login-cache', 'login items cache')
+  .option('--block-appsupport', 'empty + uchg-lock heavy App Support (LarkShell, Steam, …)')
+  .option('--unblock-appsupport', 'clear uchg so blocked App Support dirs can refill')
   .option('-d, --dry-run', t('opt.dryRun'))
   .option('-y, --yes', t('opt.yes'))
-  .action(async (opts) => { await runSystem(opts); });
+  .action(async (opts) => {
+    await runSystem({
+      ...opts,
+      blockAppsupport: opts.blockAppsupport,
+      unblockAppsupport: opts.unblockAppsupport,
+    });
+  });
 
 program
   .command('history')

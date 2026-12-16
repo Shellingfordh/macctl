@@ -115,7 +115,7 @@ enum AppCleaner {
   /// Quick Clean only — safe/moderate, fast, no risky / no Desktop-Downloads walk.
   static let quickCategories: [String] = [
     "trash", "temp", "finder", "browser", "user-cache", "user-logs", "dev", "apps",
-    "homebrew", "launch-orphans",
+    "homebrew", "launch-orphans", "app-support-orphans",
   ]
 
   /// Clean… panel also offers these risky groups (default unchecked).
@@ -142,6 +142,7 @@ enum AppCleaner {
     case "dev": return L("cat.dev")
     case "apps": return L("cat.apps")
     case "launch-orphans": return L("cat.launch-orphans")
+    case "app-support-orphans": return L("cat.app-support-orphans")
     case "leftovers": return L("cat.leftovers")
     case "mail-attachments": return L("cat.mail-attachments")
     case "document-versions": return L("cat.document-versions")
@@ -154,10 +155,16 @@ enum AppCleaner {
   }
 
   /// Fast path for menu Quick Clean: no recursive `du`; report freed via disk free delta.
+  /// After delete, re-pins default heavy App Support names (LarkShell/Steam) with uchg.
   static func runQuickClean() -> Result {
     let before = volumeFreeBytes()
     let items = collect(ids: quickCategories, measure: false)
     var r = delete(items, parallel: true)
+    // Prevent known multi‑GB clients from immediately refilling Application Support
+    let pin = pinAppSupportBlocks()
+    if !pin.ok, r.errors.count < 8 {
+      r.errors.append(pin.detail)
+    }
     let after = volumeFreeBytes()
     if after > before {
       r.freed = Int64(after - before)
@@ -178,6 +185,97 @@ enum AppCleaner {
       p("Movies"),
       p("Pictures"),
     ].filter { FileManager.default.fileExists(atPath: $0) }
+  }
+
+  /// Default Application Support names to empty + uchg-lock (cannot refill).
+  static let defaultAppSupportBlock: [String] = ["LarkShell", "Steam"]
+
+  private static var blockListFile: String {
+    p(".config", "macctl", "appsupport-block.txt")
+  }
+
+  static func loadAppSupportBlockList() -> [String] {
+    var set = Set(defaultAppSupportBlock)
+    if let text = try? String(contentsOfFile: blockListFile, encoding: .utf8) {
+      for line in text.split(separator: "\n") {
+        let name = line.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty || name.hasPrefix("#") { continue }
+        set.insert(name)
+      }
+    }
+    return set.sorted()
+  }
+
+  /// Empty blocked App Support folders and set uchg so apps cannot refill multi‑GB data.
+  static func pinAppSupportBlocks() -> (ok: Bool, detail: String) {
+    let fm = FileManager.default
+    let root = p("Library", "Application Support")
+    var lines: [String] = []
+    var allOk = true
+    for name in loadAppSupportBlockList() {
+      if name.contains("/") || name.contains("..") || name.hasPrefix(".") {
+        lines.append("✗ \(name): invalid")
+        allOk = false
+        continue
+      }
+      let path = (root as NSString).appendingPathComponent(name)
+      _ = runChflags("nouchg", path)
+      try? fm.removeItem(atPath: path)
+      do {
+        try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+      } catch {
+        lines.append("✗ \(name): \(error.localizedDescription)")
+        allOk = false
+        continue
+      }
+      let lock = runChflags("uchg", path)
+      if lock.ok {
+        lines.append("✓ \(name): pinned empty + uchg")
+      } else {
+        lines.append("✗ \(name): uchg failed — \(lock.detail)")
+        allOk = false
+      }
+    }
+    return (allOk, lines.joined(separator: "\n"))
+  }
+
+  static func unpinAppSupportBlocks() -> (ok: Bool, detail: String) {
+    let root = p("Library", "Application Support")
+    var lines: [String] = []
+    var allOk = true
+    for name in loadAppSupportBlockList() {
+      let path = (root as NSString).appendingPathComponent(name)
+      if !FileManager.default.fileExists(atPath: path) {
+        lines.append("✓ \(name): absent")
+        continue
+      }
+      let r = runChflags("nouchg", path)
+      if r.ok {
+        lines.append("✓ \(name): uchg cleared")
+      } else {
+        lines.append("✗ \(name): \(r.detail)")
+        allOk = false
+      }
+    }
+    return (allOk, lines.joined(separator: "\n"))
+  }
+
+  private static func runChflags(_ flag: String, _ path: String) -> (ok: Bool, detail: String) {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/chflags")
+    proc.arguments = [flag, path]
+    let err = Pipe()
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = err
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+    } catch {
+      return (false, error.localizedDescription)
+    }
+    let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return (proc.terminationStatus == 0, msg)
   }
 
   /// Free APFS purgeable / local TM snapshots (same idea as CLI `system --purgeable`).
@@ -316,14 +414,19 @@ enum AppCleaner {
     return rows.filter { seen.insert($0.id).inserted }
   }
 
-  /// Top-level Application Support children ≥ minBytes (Space Lens–lite; default unchecked).
+  /// Top-level Application Support ≥ minBytes for **still-installed** apps only (orphans go elsewhere).
   private static func scanLargeAppSupportFolders(minBytes: Int64, limit: Int) -> [CatRow] {
     let root = p("Library", "Application Support")
+    let blocked = Set(loadAppSupportBlockList())
+    let installed = installedAppNames()
     let fm = FileManager.default
     guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
     var rows: [CatRow] = []
     for name in names {
       if name.hasPrefix(".") || name == "MobileSync" { continue }
+      if blocked.contains(name) { continue }
+      // Uninstalled → app-support-orphans (moderate), not risky large-files
+      if !appSupportFolderHasApp(name, installed: installed) { continue }
       let path = (root as NSString).appendingPathComponent(name)
       var isDir: ObjCBool = false
       guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
@@ -792,6 +895,9 @@ enum AppCleaner {
     if set.contains("launch-orphans") {
       raw += launchOrphanItems()
     }
+    if set.contains("app-support-orphans") {
+      raw += appSupportOrphanItems()
+    }
     if set.contains("leftovers") {
       raw += leftoverItems()
     }
@@ -828,11 +934,13 @@ enum AppCleaner {
       let top = Set(support.sorted { $0.size > $1.size }.prefix(25).map(\.path))
       kept = kept.filter { !$0.name.hasPrefix("App Support Cache") || top.contains($0.path) }
     }
-    // Cap leftovers noise (CLI keeps top 40 by size)
-    let left = kept.filter { $0.category == "leftovers" }
-    if left.count > 40 {
-      let top = Set(left.sorted { $0.size > $1.size }.prefix(40).map(\.path))
-      kept = kept.filter { $0.category != "leftovers" || top.contains($0.path) }
+    // Cap leftovers / app-support-orphans noise (CLI keeps top 40 by size)
+    for cat in ["leftovers", "app-support-orphans"] {
+      let group = kept.filter { $0.category == cat }
+      if group.count > 40 {
+        let top = Set(group.sorted { $0.size > $1.size }.prefix(40).map(\.path))
+        kept = kept.filter { $0.category != cat || top.contains($0.path) }
+      }
     }
     return kept
   }
@@ -861,6 +969,10 @@ enum AppCleaner {
       entry("Office File Cache", p("Library", "Group Containers", "UBF8T346G9.Office", "OfficeFileCache"), "apps", emptyOnly: true, risk: "moderate"),
       entry("CrashReporter", p("Library", "Application Support", "CrashReporter"), "apps", emptyOnly: true, risk: "safe"),
       entry("Steam appcache", p("Library", "Application Support", "Steam", "appcache"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Lark sdk_storage", p("Library", "Application Support", "LarkShell", "sdk_storage"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Lark aha", p("Library", "Application Support", "LarkShell", "aha"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Lark CodeCache", p("Library", "Application Support", "LarkShell", "CodeCache"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Lark sandbox_runtime", p("Library", "Application Support", "LarkShell", "sandbox_runtime"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Discord Cache", p("Library", "Application Support", "discord", "Cache"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Spotify Cache", p("Library", "Caches", "com.spotify.client"), "apps", emptyOnly: true, risk: "moderate"),
       entry("Slack Cache", p("Library", "Containers", "com.tinyspeck.slackmacgap", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
@@ -932,6 +1044,85 @@ enum AppCleaner {
       }
     }
     return nil
+  }
+
+  private static let protectedAppSupport: Set<String> = [
+    "MobileSync", "CallHistoryDB", "CallHistoryTransactions", "Knowledge",
+    "AddressBook", "Apple", "iCloud", "CloudDocs", "SyncServices",
+    "com.apple.sharedfilelist", "CrashReporter",
+  ]
+
+  /// Folder → alternate tokens that mean the app is still installed.
+  private static let appSupportAliases: [String: [String]] = [
+    "larkshell": ["lark", "feishu", "飞书", "larkshell", "bytedance"],
+    "steam": ["steam"],
+    "discord": ["discord"],
+    "spotify": ["spotify"],
+    "telegram": ["telegram"],
+    "slack": ["slack"],
+    "zoom": ["zoom"],
+    "obsidian": ["obsidian"],
+    "docker": ["docker"],
+  ]
+
+  private static func installedAppNames() -> Set<String> {
+    var names = Set<String>()
+    let fm = FileManager.default
+    for root in ["/Applications", p("Applications")] {
+      guard let appNames = try? fm.contentsOfDirectory(atPath: root) else { continue }
+      for name in appNames where name.hasSuffix(".app") {
+        let base = String(name.dropLast(4)).lowercased()
+        names.insert(base)
+        let plist = (
+          ((root as NSString).appendingPathComponent(name) as NSString)
+            .appendingPathComponent("Contents") as NSString
+        ).appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: plist)) else { continue }
+        if let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] {
+          for key in ["CFBundleName", "CFBundleDisplayName", "CFBundleExecutable"] {
+            if let s = dict[key] as? String { names.insert(s.lowercased()) }
+          }
+        }
+      }
+    }
+    return names
+  }
+
+  private static func appSupportFolderHasApp(_ folder: String, installed: Set<String>) -> Bool {
+    let n = folder.lowercased()
+    if protectedAppSupport.contains(folder) || n.hasPrefix("com.apple.") { return true }
+    if installed.contains(n) { return true }
+    if let aliases = appSupportAliases[n] {
+      for a in aliases {
+        if installed.contains(a) { return true }
+        guard a.count >= 4 else { continue }
+        if installed.contains(where: { $0.count >= 4 && ($0.contains(a) || a.contains($0)) }) {
+          return true
+        }
+      }
+    }
+    for a in installed where a.count >= 4 {
+      if n.contains(a) || a.contains(n) { return true }
+    }
+    return false
+  }
+
+  /// Whole Application Support dirs whose app is gone — moderate (Quick Clean / pre-checked).
+  private static func appSupportOrphanItems() -> [Item] {
+    let root = p("Library", "Application Support")
+    let installed = installedAppNames()
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      if name.hasPrefix(".") { continue }
+      if appSupportFolderHasApp(name, installed: installed) { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      out.append(entry("Uninstalled · \(name)", path, "app-support-orphans", risk: "moderate"))
+    }
+    return out
   }
 
   /// Uninstall leftovers: orphan prefs + Saved Application State (CLI `leftovers`).

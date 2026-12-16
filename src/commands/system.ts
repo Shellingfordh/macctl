@@ -2,6 +2,7 @@ import { spawn } from 'child_process';
 import chalk from 'chalk';
 import { appendHistory } from '../lib/history.js';
 import { getPlatformInfo } from '../platform.js';
+import { pinAppSupportBlocks, unpinAppSupportBlocks } from '../lib/appsupport-block.js';
 
 function run(cmd: string, args: string[], sudo = false): Promise<{ ok: boolean; out: string }> {
   return new Promise((resolve) => {
@@ -23,6 +24,10 @@ export async function runSystem(opts: {
   quicklook?: boolean;
   spotlight?: boolean;
   loginCache?: boolean;
+  /** Empty + uchg-lock heavy Application Support dirs (LarkShell, Steam, …). */
+  blockAppsupport?: boolean;
+  /** Clear uchg so those apps can write again. */
+  unblockAppsupport?: boolean;
   dryRun?: boolean;
   yes?: boolean;
 }): Promise<void> {
@@ -92,9 +97,31 @@ export async function runSystem(opts: {
       },
     });
   }
+  if (opts.blockAppsupport) {
+    tasks.push({
+      name: 'Block App Support refill (empty + uchg)',
+      run: async () => {
+        const rows = await pinAppSupportBlocks();
+        const ok = rows.every((r) => r.ok);
+        return { ok, out: rows.map((r) => `${r.ok ? '✓' : '✗'} ${r.name}: ${r.detail}`).join('\n') };
+      },
+    });
+  }
+  if (opts.unblockAppsupport) {
+    tasks.push({
+      name: 'Unblock App Support (clear uchg)',
+      run: async () => {
+        const rows = await unpinAppSupportBlocks();
+        const ok = rows.every((r) => r.ok);
+        return { ok, out: rows.map((r) => `${r.ok ? '✓' : '✗'} ${r.name}: ${r.detail}`).join('\n') };
+      },
+    });
+  }
 
   if (!tasks.length) {
-    console.log(chalk.yellow('\nNo tasks. Use: --dns --purgeable --memory --quicklook --spotlight --login-cache\n'));
+    console.log(chalk.yellow(
+      '\nNo tasks. Use: --dns --purgeable --memory --quicklook --spotlight --login-cache --block-appsupport --unblock-appsupport\n',
+    ));
     return;
   }
 

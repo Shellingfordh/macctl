@@ -87,6 +87,7 @@ const en: Dict = {
   'cat.document-versions': 'Document versions',
   'cat.duplicates': 'Duplicates',
   'cat.launch-orphans': 'Orphan launch agents',
+  'cat.app-support-orphans': 'Uninstalled app data',
   'desc.trash': '~/.Trash',
   'desc.temp': '/tmp and user temp',
   'desc.user-cache': '~/Library/Caches (excluding browser/dev)',
@@ -105,6 +106,7 @@ const en: Dict = {
   'desc.document-versions': 'Document version stores (user + volume if readable)',
   'desc.duplicates': 'Same name+size candidates in Downloads',
   'desc.launch-orphans': 'LaunchAgents pointing at missing apps',
+  'desc.app-support-orphans': 'Application Support folders with no matching installed app',
 };
 
 const zh: Dict = {
@@ -188,6 +190,7 @@ const zh: Dict = {
   'cat.document-versions': '文档版本',
   'cat.duplicates': '重复文件',
   'cat.launch-orphans': '孤儿启动项',
+  'cat.app-support-orphans': '已卸载应用数据',
   'desc.trash': '~/.Trash',
   'desc.temp': '/tmp 与用户临时目录',
   'desc.user-cache': '~/Library/Caches（排除浏览器与开发缓存）',
@@ -206,6 +209,7 @@ const zh: Dict = {
   'desc.document-versions': '文档版本库（用户目录 + 可读的卷级路径）',
   'desc.duplicates': 'Downloads 同名同大小候选（需人工确认）',
   'desc.launch-orphans': '指向不存在 App 的 LaunchAgents',
+  'desc.app-support-orphans': 'Application Support 下已无对应已安装 App 的目录',
 };
 
 /** Thin overlays on English for common system languages. */

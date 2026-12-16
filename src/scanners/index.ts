@@ -6,6 +6,7 @@ import { CATEGORIES } from '../types.js';
 import { named } from '../lib/collect.js';
 import { exists, getSize, mapPool } from '../lib/fs.js';
 import { HOME, P, RESERVED_CACHE_NAMES, homebrewPrefixes } from '../lib/paths.js';
+import { appSupportFolderHasApp, installedAppNames } from '../lib/app-match.js';
 import { categoryName, groupName } from '../lib/i18n.js';
 
 export type ScanOptions = {
@@ -17,7 +18,8 @@ export type ScanOptions = {
 };
 
 const DEFAULT_SAFE: CategoryId[] = [
-  'trash', 'temp', 'finder', 'browser', 'user-cache', 'user-logs', 'dev', 'apps', 'homebrew', 'launch-orphans',
+  'trash', 'temp', 'finder', 'browser', 'user-cache', 'user-logs', 'dev', 'apps', 'homebrew',
+  'launch-orphans', 'app-support-orphans',
 ];
 
 const RISKY: CategoryId[] = [
@@ -103,6 +105,10 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
         { name: 'Office File Cache', path: P.officeFileCache, category: id, risk: 'moderate', rebuildable: true },
         { name: 'CrashReporter', path: P.crashReporter, category: id, risk: 'safe', rebuildable: true },
         { name: 'Steam appcache', path: P.steam, category: id, risk: 'moderate', rebuildable: true },
+        { name: 'Lark sdk_storage', path: P.larkSdkStorage, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+        { name: 'Lark aha', path: P.larkAha, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+        { name: 'Lark CodeCache', path: P.larkCodeCache, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
+        { name: 'Lark sandbox_runtime', path: P.larkSandboxRuntime, category: id, risk: 'moderate', rebuildable: true, emptyOnly: true },
         { name: 'Discord Cache', path: P.discord, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Spotify Cache', path: P.spotify, category: id, risk: 'moderate', rebuildable: true },
         { name: 'Slack Cache', path: P.slack, category: id, risk: 'moderate', rebuildable: true },
@@ -146,6 +152,8 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
       return scanDuplicates();
     case 'launch-orphans':
       return scanLaunchOrphans();
+    case 'app-support-orphans':
+      return scanAppSupportOrphans();
     default:
       return [];
   }
@@ -471,6 +479,41 @@ async function scanLaunchOrphans(): Promise<CleanableItem[]> {
     }
   }
   return out;
+}
+
+/** Application Support folders with no matching installed .app — moderate, safe to remove. */
+async function scanAppSupportOrphans(): Promise<CleanableItem[]> {
+  if (!(await exists(P.appSupport))) return [];
+  const installed = await installedAppNames();
+  const out: CleanableItem[] = [];
+  try {
+    for (const name of await readdir(P.appSupport)) {
+      if (name.startsWith('.')) continue;
+      if (appSupportFolderHasApp(name, installed)) continue;
+      const path = join(P.appSupport, name);
+      try {
+        const s = await stat(path);
+        if (!s.isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      const size = await getSize(path);
+      if (size < 1024 * 1024) continue;
+      out.push({
+        path,
+        size,
+        name: `Uninstalled · ${name}`,
+        isDirectory: true,
+        risk: 'moderate',
+        category: 'app-support-orphans',
+        rebuildable: false,
+        note: '对应 App 已不在 /Applications',
+      });
+    }
+  } catch {
+    return [];
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 40);
 }
 
 export function summarize(items: CleanableItem[]) {
