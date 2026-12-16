@@ -114,7 +114,7 @@ enum AppCleaner {
 
   /// Quick Clean only — safe/moderate, fast, no risky / no Desktop-Downloads walk.
   static let quickCategories: [String] = [
-    "trash", "temp", "finder", "browser", "user-cache", "user-logs", "homebrew",
+    "trash", "temp", "finder", "browser", "user-cache", "user-logs", "dev", "homebrew",
   ]
 
   /// Clean… panel also offers these risky groups (default unchecked).
@@ -131,6 +131,7 @@ enum AppCleaner {
     case "user-cache": return L("cat.user-cache")
     case "user-logs": return L("cat.user-logs")
     case "homebrew": return L("cat.homebrew")
+    case "dev": return L("cat.dev")
     case "large-files": return L("cat.large-files")
     case "duplicates": return L("cat.duplicates")
     case "installer": return L("cat.installer")
@@ -701,6 +702,9 @@ enum AppCleaner {
     if set.contains("user-cache") {
       raw += listUserCacheTargets()
     }
+    if set.contains("dev") {
+      raw += developmentCacheItems()
+    }
     if set.contains("homebrew") {
       for prefix in ["/opt/homebrew", "/usr/local"] {
         raw.append(entry("Homebrew cache", "\(prefix)/var/homebrew/cache", "homebrew", risk: "moderate"))
@@ -725,7 +729,42 @@ enum AppCleaner {
     "com.operasoftware.Opera", "Vivaldi", "TorBrowser-Data", "com.apple.WebKit.WebContent",
     "Yarn", "CocoaPods", "JetBrains", "Homebrew", "Adobe", "Dropbox", "com.google.drivefs",
     "com.spotify.client", "us.zoom.xos", "com.apple.QuickLook.thumbnailcache", "com.apple.ATS",
+    "go-build", "typescript", "node-gyp",
   ]
+
+  /// Development Cache (MacCleanCLI-style): npm/yarn/pnpm, pip, Cargo, Go, Xcode, Android, JetBrains…
+  /// Skips Xcode Archives (often worth keeping) — those stay CLI `--risky` / manual.
+  private static func developmentCacheItems() -> [Item] {
+    let targets: [(String, String)] = [
+      ("npm cache", p(".npm", "_cacache")),
+      ("Yarn cache", p("Library", "Caches", "Yarn")),
+      ("pnpm store", p("Library", "pnpm", "store")),
+      ("Bun cache", p(".bun", "install", "cache")),
+      ("pip cache", p(".cache", "pip")),
+      ("Poetry cache", p("Library", "Caches", "pypoetry")),
+      ("pipenv cache", p(".cache", "pipenv")),
+      ("Cargo registry", p(".cargo", "registry")),
+      ("Cargo git", p(".cargo", "git")),
+      ("Go build cache", p("Library", "Caches", "go-build")),
+      ("Go modules", p("go", "pkg", "mod")),
+      ("Gradle caches", p(".gradle", "caches")),
+      ("CocoaPods", p("Library", "Caches", "CocoaPods")),
+      ("NuGet packages", p(".nuget", "packages")),
+      ("Composer cache", p(".composer", "cache")),
+      ("Xcode DerivedData", p("Library", "Developer", "Xcode", "DerivedData")),
+      ("Xcode Simulator Caches", p("Library", "Developer", "CoreSimulator", "Caches")),
+      ("Xcode DeviceSupport", p("Library", "Developer", "Xcode", "iOS DeviceSupport")),
+      ("Android cache", p(".android", "cache")),
+      ("Android SDK downloads", p("Library", "Android", "sdk", ".downloadIntermediates")),
+      ("JetBrains caches", p("Library", "Caches", "JetBrains")),
+      ("JetBrains logs", p("Library", "Logs", "JetBrains")),
+      ("TypeScript cache", p("Library", "Caches", "typescript")),
+      ("node-gyp cache", p("Library", "Caches", "node-gyp")),
+    ]
+    return targets.map { name, path in
+      entry(name, path, "dev", emptyOnly: true, risk: "moderate")
+    }
+  }
 
   /// Chromium-family: wipe Cache / Code Cache / GPUCache under each profile (keeps cookies/logins).
   private static func chromiumProfileCacheItems(supportRoot: String, label: String) -> [Item] {
