@@ -114,12 +114,20 @@ enum AppCleaner {
 
   /// Quick Clean only — safe/moderate, fast, no risky / no Desktop-Downloads walk.
   static let quickCategories: [String] = [
-    "trash", "temp", "finder", "browser", "user-cache", "user-logs", "dev", "homebrew",
+    "trash", "temp", "finder", "browser", "user-cache", "user-logs", "dev", "apps",
+    "homebrew", "launch-orphans",
   ]
 
   /// Clean… panel also offers these risky groups (default unchecked).
+  /// File-walk groups (large/dupes/installer/ios) are built separately; the rest via `collect`.
   static let riskyCategories: [String] = [
     "large-files", "duplicates", "installer", "ios-backups",
+    "leftovers", "mail-attachments", "document-versions",
+  ]
+
+  /// Risky categories that are path aggregates (not per-file walk rows).
+  static let riskyCollectCategories: [String] = [
+    "leftovers", "mail-attachments", "document-versions",
   ]
 
   static func categoryTitle(_ id: String) -> String {
@@ -132,6 +140,11 @@ enum AppCleaner {
     case "user-logs": return L("cat.user-logs")
     case "homebrew": return L("cat.homebrew")
     case "dev": return L("cat.dev")
+    case "apps": return L("cat.apps")
+    case "launch-orphans": return L("cat.launch-orphans")
+    case "leftovers": return L("cat.leftovers")
+    case "mail-attachments": return L("cat.mail-attachments")
+    case "document-versions": return L("cat.document-versions")
     case "large-files": return L("cat.large-files")
     case "duplicates": return L("cat.duplicates")
     case "installer": return L("cat.installer")
@@ -155,11 +168,42 @@ enum AppCleaner {
     return r
   }
 
-  /// Home folders used for risky Clean scans.
+  /// Home folders used for risky Clean file walks (large files / dupes / installers).
+  /// Application Support is handled separately as top-level large folders only.
   static func userFolderRoots() -> [String] {
-    ["Downloads", "Desktop", "Documents", "Movies"]
-      .map { p($0) }
-      .filter { FileManager.default.fileExists(atPath: $0) }
+    [
+      p("Downloads"),
+      p("Desktop"),
+      p("Documents"),
+      p("Movies"),
+      p("Pictures"),
+    ].filter { FileManager.default.fileExists(atPath: $0) }
+  }
+
+  /// Free APFS purgeable / local TM snapshots (same idea as CLI `system --purgeable`).
+  static func freePurgeableSpace() -> (ok: Bool, detail: String) {
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/tmutil")
+    proc.arguments = ["thinlocalsnapshots", "/", "10000000000", "4"]
+    let out = Pipe()
+    let err = Pipe()
+    proc.standardOutput = out
+    proc.standardError = err
+    do {
+      try proc.run()
+      proc.waitUntilExit()
+    } catch {
+      return (false, error.localizedDescription)
+    }
+    let stdout = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let stderr = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let combined = [stdout, stderr].filter { !$0.isEmpty }.joined(separator: "\n")
+    if proc.terminationStatus == 0 {
+      return (true, combined.isEmpty ? L("purgeableOk") : combined)
+    }
+    return (false, combined.isEmpty ? L("purgeableFail") : combined)
   }
 
   private static func formatDay(_ date: Date) -> String {
@@ -260,14 +304,45 @@ enum AppCleaner {
   ) -> [CatRow] {
     var rows: [CatRow] = []
     rows += scanCategories(quickCategories)
+    rows += scanCategories(riskyCollectCategories)
     let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 60)
     let dupePaths = Set(dupes.compactMap(\.filePath))
     rows += dupes
     rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: dupePaths)
+    rows += scanLargeAppSupportFolders(minBytes: 500 * 1024 * 1024, limit: 25)
     rows += scanInstallerRows(from: files, olderThanDays: 30, limit: 40)
     rows += scanIosBackupRows()
     var seen = Set<String>()
     return rows.filter { seen.insert($0.id).inserted }
+  }
+
+  /// Top-level Application Support children ≥ minBytes (Space Lens–lite; default unchecked).
+  private static func scanLargeAppSupportFolders(minBytes: Int64, limit: Int) -> [CatRow] {
+    let root = p("Library", "Application Support")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var rows: [CatRow] = []
+    for name in names {
+      if name.hasPrefix(".") || name == "MobileSync" { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      let size = directorySize(path, timeoutSeconds: 2)
+      guard size >= minBytes else { continue }
+      let mtime = (try? fm.attributesOfItem(atPath: path)[.modificationDate] as? Date)
+      rows.append(CatRow(
+        id: "path:\(path)",
+        name: name,
+        group: "large-files",
+        risk: "risky",
+        count: 1,
+        size: size,
+        selected: false,
+        subtitle: mtime.map { "Application Support · \(formatDay($0))" } ?? "Application Support",
+        modified: mtime
+      ))
+    }
+    return Array(rows.sorted { $0.size > $1.size }.prefix(limit))
   }
 
   /// Shallow walk of user folders (depth 0 = root files, 1 = one subfolder, …).
@@ -711,6 +786,32 @@ enum AppCleaner {
       }
       raw.append(entry("Homebrew Caches", p("Library", "Caches", "Homebrew"), "homebrew", risk: "moderate"))
     }
+    if set.contains("apps") {
+      raw += applicationCacheItems()
+    }
+    if set.contains("launch-orphans") {
+      raw += launchOrphanItems()
+    }
+    if set.contains("leftovers") {
+      raw += leftoverItems()
+    }
+    if set.contains("mail-attachments") {
+      raw += [
+        entry(
+          "Mail Downloads",
+          p("Library", "Containers", "com.apple.mail", "Data", "Library", "Mail Downloads"),
+          "mail-attachments", emptyOnly: true, risk: "risky"
+        ),
+        entry(
+          "Mail Downloads (legacy)",
+          p("Library", "Mail Downloads"),
+          "mail-attachments", emptyOnly: true, risk: "risky"
+        ),
+      ]
+    }
+    if set.contains("document-versions") {
+      raw += documentVersionItems()
+    }
 
     let existing = raw.filter { FileManager.default.fileExists(atPath: $0.path) }
     guard measure else { return existing }
@@ -720,7 +821,20 @@ enum AppCleaner {
     DispatchQueue.concurrentPerform(iterations: sizedItems.count) { i in
       sizedItems[i].size = directorySize(sizedItems[i].path, timeoutSeconds: 2)
     }
-    return sizedItems.filter { $0.size > 0 || $0.emptyOnly }
+    var kept = sizedItems.filter { $0.size > 0 || $0.emptyOnly }
+    // Cap App Support Cache noise (CLI keeps top 25 by size)
+    let support = kept.filter { $0.name.hasPrefix("App Support Cache") }
+    if support.count > 25 {
+      let top = Set(support.sorted { $0.size > $1.size }.prefix(25).map(\.path))
+      kept = kept.filter { !$0.name.hasPrefix("App Support Cache") || top.contains($0.path) }
+    }
+    // Cap leftovers noise (CLI keeps top 40 by size)
+    let left = kept.filter { $0.category == "leftovers" }
+    if left.count > 40 {
+      let top = Set(left.sorted { $0.size > $1.size }.prefix(40).map(\.path))
+      kept = kept.filter { $0.category != "leftovers" || top.contains($0.path) }
+    }
+    return kept
   }
 
   private static let reservedCaches: Set<String> = [
@@ -731,6 +845,176 @@ enum AppCleaner {
     "com.spotify.client", "us.zoom.xos", "com.apple.QuickLook.thumbnailcache", "com.apple.ATS",
     "go-build", "typescript", "node-gyp",
   ]
+
+  /// Known app caches (CLI `apps`) — Telegram omitted (may include media; use CLI if needed).
+  private static func applicationCacheItems() -> [Item] {
+    var items: [Item] = [
+      entry("Adobe Media Cache", p("Library", "Application Support", "Adobe", "Common", "Media Cache Files"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Adobe Cache", p("Library", "Caches", "Adobe"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Adobe Photoshop Cache", p("Library", "Caches", "Adobe", "Photoshop"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Adobe Premiere Cache", p("Library", "Caches", "Adobe", "Premiere Pro"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Adobe After Effects Cache", p("Library", "Caches", "Adobe", "After Effects"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("WeChat Cache", p("Library", "Containers", "com.tencent.xinWeChat", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("WeChat Logs", p("Library", "Containers", "com.tencent.xinWeChat", "Data", "Library", "Logs"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("QQ Cache", p("Library", "Containers", "com.tencent.qq", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("WPS Cache", p("Library", "Containers", "com.kingsoft.wpsoffice.mac", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Office File Cache", p("Library", "Group Containers", "UBF8T346G9.Office", "OfficeFileCache"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("CrashReporter", p("Library", "Application Support", "CrashReporter"), "apps", emptyOnly: true, risk: "safe"),
+      entry("Steam appcache", p("Library", "Application Support", "Steam", "appcache"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Discord Cache", p("Library", "Application Support", "discord", "Cache"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Spotify Cache", p("Library", "Caches", "com.spotify.client"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Slack Cache", p("Library", "Containers", "com.tinyspeck.slackmacgap", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Zoom Cache", p("Library", "Caches", "us.zoom.xos"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Teams Cache", p("Library", "Containers", "com.microsoft.teams2", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("WhatsApp Cache", p("Library", "Containers", "net.whatsapp.WhatsApp", "Data", "Library", "Caches"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Obsidian Cache", p("Library", "Application Support", "obsidian", "Cache"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Dropbox Cache", p("Library", "Caches", "Dropbox"), "apps", emptyOnly: true, risk: "moderate"),
+      entry("Google Drive Cache", p("Library", "Caches", "com.google.drivefs"), "apps", emptyOnly: true, risk: "moderate"),
+    ]
+    items += appSupportCacheItems()
+    return items
+  }
+
+  /// Shallow Application Support/*/Cache dirs (CLI keeps top 25 after measure).
+  private static func appSupportCacheItems() -> [Item] {
+    let root = p("Library", "Application Support")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      if name.hasPrefix(".") || name == "MobileSync" || name == "CrashReporter" { continue }
+      let path = ((root as NSString).appendingPathComponent(name) as NSString).appendingPathComponent("Cache")
+      var isDir: ObjCBool = false
+      guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+      out.append(entry("App Support Cache · \(name)", path, "apps", emptyOnly: true, risk: "moderate"))
+    }
+    return out
+  }
+
+  private static func launchOrphanItems() -> [Item] {
+    let root = p("Library", "LaunchAgents")
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: root) else { return [] }
+    var out: [Item] = []
+    for name in names {
+      guard name.hasSuffix(".plist") else { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      guard let xml = try? String(contentsOfFile: path, encoding: .utf8) else { continue }
+      guard let target = launchAgentProgram(from: xml) else { continue }
+      if fm.fileExists(atPath: target) { continue }
+      out.append(entry("Orphan LaunchAgent · \(name)", path, "launch-orphans", risk: "moderate"))
+    }
+    return out
+  }
+
+  private static func launchAgentProgram(from xml: String) -> String? {
+    // Prefer ProgramArguments first string, else Program
+    if let r = try? NSRegularExpression(
+      pattern: #"<key>ProgramArguments</key>\s*<array>\s*<string>([^<]+)</string>"#,
+      options: [.dotMatchesLineSeparators]
+    ) {
+      let range = NSRange(xml.startIndex..<xml.endIndex, in: xml)
+      if let m = r.firstMatch(in: xml, options: [], range: range), m.numberOfRanges > 1,
+         let rr = Range(m.range(at: 1), in: xml) {
+        return String(xml[rr])
+      }
+    }
+    if let r = try? NSRegularExpression(
+      pattern: #"<key>Program</key>\s*<string>([^<]+)</string>"#,
+      options: []
+    ) {
+      let range = NSRange(xml.startIndex..<xml.endIndex, in: xml)
+      if let m = r.firstMatch(in: xml, options: [], range: range), m.numberOfRanges > 1,
+         let rr = Range(m.range(at: 1), in: xml) {
+        return String(xml[rr])
+      }
+    }
+    return nil
+  }
+
+  /// Uninstall leftovers: orphan prefs + Saved Application State (CLI `leftovers`).
+  private static func leftoverItems() -> [Item] {
+    let installed = installedBundleIds()
+    let fm = FileManager.default
+    var out: [Item] = []
+
+    let prefs = p("Library", "Preferences")
+    if let names = try? fm.contentsOfDirectory(atPath: prefs) {
+      for name in names {
+        guard name.hasSuffix(".plist") else { continue }
+        if name.hasPrefix("com.apple.") || name.hasPrefix(".Global") { continue }
+        let id = String(name.dropLast(6)) // .plist
+        guard id.contains(".") else { continue }
+        if installed.contains(id) { continue }
+        let path = (prefs as NSString).appendingPathComponent(name)
+        guard let attrs = try? fm.attributesOfItem(atPath: path),
+              let size = (attrs[.size] as? NSNumber)?.int64Value, size >= 64 else { continue }
+        out.append(Item(
+          path: path, size: size, category: "leftovers",
+          name: "Orphan preference · \(id)", emptyOnly: false, risk: "risky"
+        ))
+      }
+    }
+
+    let saved = p("Library", "Saved Application State")
+    if let names = try? fm.contentsOfDirectory(atPath: saved) {
+      for name in names {
+        let id = name.replacingOccurrences(of: ".savedState", with: "")
+        if installed.contains(id) || id.hasPrefix("com.apple.") { continue }
+        let path = (saved as NSString).appendingPathComponent(name)
+        out.append(entry("Saved state · \(id)", path, "leftovers", risk: "risky"))
+      }
+    }
+
+    // Cap noise: prefer larger items (size 0 until measure — keep all prefs with known size, all states)
+    return out
+  }
+
+  private static func installedBundleIds() -> Set<String> {
+    var ids = Set<String>()
+    let roots = ["/Applications", p("Applications")]
+    let fm = FileManager.default
+    for root in roots {
+      guard let names = try? fm.contentsOfDirectory(atPath: root) else { continue }
+      for name in names where name.hasSuffix(".app") {
+        let plist = (
+          ((root as NSString).appendingPathComponent(name) as NSString)
+            .appendingPathComponent("Contents") as NSString
+        ).appendingPathComponent("Info.plist")
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: plist)) else { continue }
+        if let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let bid = dict["CFBundleIdentifier"] as? String {
+          ids.insert(bid)
+          continue
+        }
+        // Fallback: text plist
+        if let xml = String(data: data, encoding: .utf8),
+           let r = try? NSRegularExpression(
+             pattern: #"<key>CFBundleIdentifier</key>\s*<string>([^<]+)</string>"#, options: []
+           ) {
+          let range = NSRange(xml.startIndex..<xml.endIndex, in: xml)
+          if let m = r.firstMatch(in: xml, options: [], range: range), m.numberOfRanges > 1,
+             let rr = Range(m.range(at: 1), in: xml) {
+            ids.insert(String(xml[rr]))
+          }
+        }
+      }
+    }
+    return ids
+  }
+
+  private static func documentVersionItems() -> [Item] {
+    var items: [Item] = []
+    let userRev = p("Library", "DocumentRevisions")
+    items.append(entry("Document Revisions", userRev, "document-versions", emptyOnly: true, risk: "risky"))
+    // Volume store (often needs FDA / may be unreadable — skip if missing)
+    let vol = "/.DocumentRevisions-V100"
+    if FileManager.default.isReadableFile(atPath: vol)
+      || FileManager.default.fileExists(atPath: vol) {
+      items.append(entry("Document Revisions (volume)", vol, "document-versions", emptyOnly: true, risk: "risky"))
+    }
+    return items
+  }
 
   /// Development Cache (MacCleanCLI-style): npm/yarn/pnpm, pip, Cargo, Go, Xcode, Android, JetBrains…
   /// Skips Xcode Archives (often worth keeping) — those stay CLI `--risky` / manual.

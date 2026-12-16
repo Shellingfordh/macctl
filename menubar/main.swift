@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import ServiceManagement
 
@@ -528,6 +529,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Clean… = pick incl. risky (large files / dupes). Quick = safe defaults, no prompt.
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
+    menu.addItem(item(L("purgeable"), #selector(runPurgeable), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
@@ -620,6 +622,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   @objc private func quit() { NSApp.terminate(nil) }
+
+  /// Thin local Time Machine snapshots / reclaim purgeable space.
+  @objc private func runPurgeable() {
+    setBusy(true)
+    statusItem.button?.title = " " + L("purgeableRunning")
+    statusItem.button?.toolTip = L("purgeableRunning")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let before = {
+        var s = statfs()
+        guard statfs(NSHomeDirectory(), &s) == 0 else { return UInt64(0) }
+        return UInt64(s.f_bavail) * UInt64(s.f_bsize)
+      }()
+      let r = AppCleaner.freePurgeableSpace()
+      let after = {
+        var s = statfs()
+        guard statfs(NSHomeDirectory(), &s) == 0 else { return UInt64(0) }
+        return UInt64(s.f_bavail) * UInt64(s.f_bsize)
+      }()
+      var detail = r.detail
+      if after > before {
+        detail += "\n\n+ \(MetricsSampler.formatBytes(after - before))"
+      }
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        self.statusItem.button?.toolTip = "macctl"
+        self.alert(L("purgeableDone"), detail)
+        self.refreshMetricsAsync(heavy: false, force: true)
+      }
+    }
+  }
 
   /// Quick clean: native, no `du` (Intel was stalling for minutes), parallel delete.
   @objc private func runQuickClean() {
