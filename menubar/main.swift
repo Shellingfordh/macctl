@@ -558,29 +558,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
     menu.addItem(.separator())
-    chromeLimitItem = item(
-      String(format: L("chromeLimit.toggleFmt"), ChromeMemoryLimit.rendererLimit),
-      #selector(toggleChromeLimit),
-      enabled: true,
-      symbol: "memorychip"
+    // One row: hover/pull right → enable + size choices + open
+    chromeLimitItem = NSMenuItem(
+      title: String(format: L("chromeLimit.toggleFmt"), ChromeMemoryLimit.rendererLimit),
+      action: nil,
+      keyEquivalent: ""
     )
-    applyChromeLimitCheckmark()
-    menu.addItem(chromeLimitItem)
-    let sizeMenu = NSMenu()
+    chromeLimitItem.image = NSImage(systemSymbolName: "memorychip", accessibilityDescription: nil)
+    chromeLimitItem.image?.isTemplate = true
+    let chromeSub = NSMenu()
+    let enableItem = NSMenuItem(
+      title: L("chromeLimit.enable"),
+      action: #selector(toggleChromeLimit),
+      keyEquivalent: ""
+    )
+    enableItem.target = self
+    enableItem.state = ChromeMemoryLimit.isEnabled ? .on : .off
+    chromeSub.addItem(enableItem)
+    chromeSub.addItem(.separator())
     for n in ChromeMemoryLimit.rendererChoices {
-      let title = String(format: L("chromeLimit.rendererItem"), n)
-      let mi = NSMenuItem(title: title, action: #selector(setChromeRendererLimit(_:)), keyEquivalent: "")
+      let mi = NSMenuItem(
+        title: String(format: L("chromeLimit.rendererItem"), n),
+        action: #selector(setChromeRendererLimit(_:)),
+        keyEquivalent: ""
+      )
       mi.target = self
       mi.tag = n
       mi.state = (n == ChromeMemoryLimit.rendererLimit) ? .on : .off
       mi.isEnabled = ChromeMemoryLimit.isEnabled
-      sizeMenu.addItem(mi)
+      chromeSub.addItem(mi)
     }
-    let sizeItem = NSMenuItem(title: L("chromeLimit.rendererMenu"), action: nil, keyEquivalent: "")
-    sizeItem.submenu = sizeMenu
-    sizeItem.isEnabled = ChromeMemoryLimit.isEnabled
-    menu.addItem(sizeItem)
-    menu.addItem(item(L("chromeLimit.open"), #selector(runOpenChromeLimited), enabled: !busy && ChromeMemoryLimit.isEnabled, symbol: "globe"))
+    chromeSub.addItem(.separator())
+    let openItem = NSMenuItem(
+      title: L("chromeLimit.open"),
+      action: #selector(runOpenChromeLimited),
+      keyEquivalent: ""
+    )
+    openItem.target = self
+    openItem.isEnabled = !busy && ChromeMemoryLimit.isEnabled
+    chromeSub.addItem(openItem)
+    chromeLimitItem.submenu = chromeSub
+    chromeLimitItem.state = ChromeMemoryLimit.isEnabled ? .on : .off
+    menu.addItem(chromeLimitItem)
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
