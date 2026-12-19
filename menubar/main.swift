@@ -641,29 +641,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Clean… = pick incl. risky (large files / dupes). Quick = safe defaults, no prompt.
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
-    // Free purgeable… ▶ disk snapshots + force RAM reclaim
-    let purgeRoot = NSMenuItem(title: L("purgeable"), action: nil, keyEquivalent: "")
-    purgeRoot.image = NSImage(systemSymbolName: "externaldrive.badge.timemachine", accessibilityDescription: nil)
-    purgeRoot.image?.isTemplate = true
-    let purgeSub = NSMenu()
-    let diskItem = NSMenuItem(
-      title: L("purgeableDisk"),
-      action: #selector(runPurgeable),
-      keyEquivalent: ""
-    )
-    diskItem.target = self
-    diskItem.isEnabled = !busy
-    purgeSub.addItem(diskItem)
-    let ramItem = NSMenuItem(
-      title: L("reclaimMemory"),
-      action: #selector(runReclaimMemory),
-      keyEquivalent: ""
-    )
-    ramItem.target = self
-    ramItem.isEnabled = !busy
-    purgeSub.addItem(ramItem)
-    purgeRoot.submenu = purgeSub
-    menu.addItem(purgeRoot)
+    // One tap: thin purgeable disk + soft-reclaim RAM
+    menu.addItem(item(L("purgeable"), #selector(runPurgeableAndReclaim), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
@@ -943,55 +922,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  /// Thin local Time Machine snapshots / reclaim purgeable space.
-  @objc private func runPurgeable() {
+  /// One tap: thin purgeable disk (TM snapshots) + soft-reclaim RAM cache.
+  @objc private func runPurgeableAndReclaim() {
     setBusy(true)
     statusItem.button?.title = " " + L("purgeableRunning")
     statusItem.button?.toolTip = L("purgeableRunning")
     DispatchQueue.global(qos: .userInitiated).async {
-      let before = {
+      let diskBefore: UInt64 = {
         var s = statfs()
-        guard statfs(NSHomeDirectory(), &s) == 0 else { return UInt64(0) }
+        guard statfs(NSHomeDirectory(), &s) == 0 else { return 0 }
         return UInt64(s.f_bavail) * UInt64(s.f_bsize)
       }()
-      let r = AppCleaner.freePurgeableSpace()
-      let after = {
+      let disk = AppCleaner.freePurgeableSpace()
+      let diskAfter: UInt64 = {
         var s = statfs()
-        guard statfs(NSHomeDirectory(), &s) == 0 else { return UInt64(0) }
+        guard statfs(NSHomeDirectory(), &s) == 0 else { return 0 }
         return UInt64(s.f_bavail) * UInt64(s.f_bsize)
       }()
-      var detail = r.detail
-      if after > before {
-        detail += "\n\n+ \(MetricsSampler.formatBytes(after - before))"
+      var diskLine = disk.detail
+      if diskAfter > diskBefore {
+        diskLine += "\n+ \(MetricsSampler.formatBytes(diskAfter - diskBefore))"
       }
+
+      let ramBefore = MetricsSampler.sample(force: true, heavy: false)
+      _ = MetricsSampler.softReclaimCache(seconds: 2)
+      Thread.sleep(forTimeInterval: 0.3)
+      let ramAfter = MetricsSampler.sample(force: true, heavy: false)
+      let ramGained = ramAfter.ramAvailable > ramBefore.ramAvailable
+        ? ramAfter.ramAvailable - ramBefore.ramAvailable
+        : 0
+      let ramLine = String(
+        format: L("reclaimMemoryDone"),
+        MetricsSampler.formatBytes(ramGained),
+        MetricsSampler.formatBytes(ramAfter.ramAvailable)
+      )
+
+      let detail = diskLine + "\n\n" + ramLine
       DispatchQueue.main.async {
         self.setBusy(false)
         self.statusItem.button?.toolTip = "macctl"
         self.alert(L("purgeableDone"), detail)
-        self.refreshMetricsAsync(heavy: false, force: true)
-      }
-    }
-  }
-
-  @objc private func runReclaimMemory() {
-    setBusy(true)
-    statusItem.button?.title = " " + L("reclaimMemoryRunning")
-    DispatchQueue.global(qos: .userInitiated).async {
-      let before = MetricsSampler.sample(force: true, heavy: false)
-      let result = MetricsSampler.softReclaimCache(seconds: 3)
-      Thread.sleep(forTimeInterval: 0.4)
-      let after = MetricsSampler.sample(force: true, heavy: false)
-      let gained = after.ramAvailable > before.ramAvailable
-        ? after.ramAvailable - before.ramAvailable
-        : 0
-      DispatchQueue.main.async {
-        self.setBusy(false)
-        let line = String(
-          format: L("reclaimMemoryDone"),
-          MetricsSampler.formatBytes(gained),
-          MetricsSampler.formatBytes(after.ramAvailable)
-        )
-        self.alert(L("reclaimMemory"), result == "ok" || result.hasPrefix("status") ? line : "\(line)\n\(result)")
         self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
