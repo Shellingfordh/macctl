@@ -465,6 +465,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var statusItem: NSStatusItem!
   private var busy = false
+  /// Bumps on each setBusy(true); stale timeouts must not clear a newer job.
+  private var busyGeneration = 0
   private var startAtLoginItem: NSMenuItem!
   private var chromeLimitItem: NSMenuItem!
   private var cleanPanel: CleanPanelController?
@@ -528,6 +530,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   func menuDidClose(_ menu: NSMenu) {
     menuIsOpen = false
+    // Refresh in case busy cleared while the menu was open (items would stay gray otherwise).
+    rebuildMenu(force: true)
     applyMetricsToMenu(updateBar: true)
   }
 
@@ -543,9 +547,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     barTimer = t
   }
 
-  private func rebuildMenu() {
+  private func rebuildMenu(force: Bool = false) {
     // Replacing statusItem.menu while open freezes / blanks the dropdown.
-    if menuIsOpen { return }
+    // Clearing busy must always refresh, or Clean stays gray forever.
+    if menuIsOpen && !force { return }
     let menu = NSMenu()
     menu.delegate = self
     menu.autoenablesItems = false
@@ -1093,9 +1098,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   // MARK: - UI helpers
 
   private func setBusy(_ on: Bool) {
+    if on {
+      busyGeneration += 1
+      let gen = busyGeneration
+      // Safety net: never leave Clean/Quick gray forever if a job hangs (was 120s — too long).
+      DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+        guard let self, self.busy, self.busyGeneration == gen else { return }
+        self.busy = false
+        self.menuIsOpen = false
+        self.statusItem.button?.toolTip = "macctl"
+        self.rebuildMenu(force: true)
+        self.refreshMetricsAsync(heavy: false, force: true)
+        self.alert(L("busyTimeoutTitle"), L("busyTimeoutHint"))
+      }
+    }
     busy = on
     statusItem.button?.toolTip = on ? L("working") : "macctl"
-    rebuildMenu()
+    // Always force rebuild when clearing busy (gray items). When setting busy, force only if menu closed.
+    rebuildMenu(force: !on || !menuIsOpen)
   }
 
   private func alert(_ title: String, _ message: String) {

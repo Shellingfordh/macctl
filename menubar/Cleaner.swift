@@ -294,6 +294,7 @@ enum AppCleaner {
   }
 
   /// Empty blocked App Support folders and set uchg so apps cannot refill multi‑GB data.
+  /// Never unbounded `removeItem` on huge trees (that froze Quick Clean / grayed the menu).
   static func pinAppSupportBlocks() -> (ok: Bool, detail: String) {
     let fm = FileManager.default
     let root = p("Library", "Application Support")
@@ -307,23 +308,52 @@ enum AppCleaner {
       }
       let path = (root as NSString).appendingPathComponent(name)
       _ = runChflags("nouchg", path)
-      try? fm.removeItem(atPath: path)
-      do {
-        try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
-      } catch {
-        lines.append("✗ \(name): \(error.localizedDescription)")
-        allOk = false
-        continue
+      if !fm.fileExists(atPath: path) {
+        do {
+          try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+        } catch {
+          lines.append("✗ \(name): \(error.localizedDescription)")
+          allOk = false
+          continue
+        }
       }
+      let cleared = clearDirectoryContents(path, seconds: 12)
       let lock = runChflags("uchg", path)
       if lock.ok {
-        lines.append("✓ \(name): pinned empty + uchg")
+        lines.append("✓ \(name): pinned + uchg (\(cleared))")
       } else {
         lines.append("✗ \(name): uchg failed — \(lock.detail)")
         allOk = false
       }
     }
     return (allOk, lines.joined(separator: "\n"))
+  }
+
+  /// Delete children with a hard timebox — never hang the menu on multi‑GB Steam/Lark trees.
+  @discardableResult
+  private static func clearDirectoryContents(_ dir: String, seconds: TimeInterval) -> String {
+    let fm = FileManager.default
+    guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return "empty/unreadable" }
+    let deadline = Date().addingTimeInterval(seconds)
+    var removed = 0
+    var skipped = 0
+    for name in names {
+      if Date() >= deadline {
+        skipped += names.count - removed - skipped
+        break
+      }
+      let child = (dir as NSString).appendingPathComponent(name)
+      do {
+        try fm.removeItem(atPath: child)
+        removed += 1
+      } catch {
+        skipped += 1
+      }
+    }
+    if skipped > 0 {
+      return "cleared \(removed), left \(skipped) (timebox)"
+    }
+    return "cleared \(removed)"
   }
 
   static func unpinAppSupportBlocks() -> (ok: Bool, detail: String) {
@@ -356,9 +386,18 @@ enum AppCleaner {
     proc.standardError = err
     do {
       try proc.run()
-      proc.waitUntilExit()
     } catch {
       return (false, error.localizedDescription)
+    }
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .utility).async {
+      proc.waitUntilExit()
+      group.leave()
+    }
+    if group.wait(timeout: .now() + 3) == .timedOut {
+      proc.terminate()
+      return (false, "chflags timeout")
     }
     let msg = String(data: err.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
       .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -456,7 +495,8 @@ enum AppCleaner {
 
     ScanLog.write("scan MISS — full walk roots=\(roots.count)")
     let t0 = Date()
-    let files = enumerateUserFiles(in: roots, maxDepth: 2)
+    // Depth 1 for most folders; Movies is often huge — top-level files only.
+    let files = enumerateUserFiles(in: roots, maxDepth: 1, shallowFolders: ["Movies"])
     cachedUserFiles = files
     scanFingerprint = fp
     scanCachedAt = Date()
@@ -475,7 +515,9 @@ enum AppCleaner {
       ScanLog.write("rebuild HIT keep=\(keepDuplicates.rawValue)")
       return cached
     }
-    let files = cachedUserFiles ?? enumerateUserFiles(in: userFolderRoots(), maxDepth: 2)
+    let files = cachedUserFiles ?? enumerateUserFiles(
+      in: userFolderRoots(), maxDepth: 1, shallowFolders: ["Movies"]
+    )
     cachedUserFiles = files
     ScanLog.write("rebuild from files keep=\(keepDuplicates.rawValue) n=\(files.count)")
     let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
@@ -538,18 +580,26 @@ enum AppCleaner {
   }
 
   /// Shallow walk of user folders (depth 0 = root files, 1 = one subfolder, …).
-  private static func enumerateUserFiles(in roots: [String], maxDepth: Int) -> [(path: String, name: String, size: Int64, modified: Date, folder: String)] {
+  /// `shallowFolders` (by last path component) stay at depth 0 so huge trees like Movies don't hang Clean.
+  private static func enumerateUserFiles(
+    in roots: [String],
+    maxDepth: Int,
+    shallowFolders: Set<String> = []
+  ) -> [(path: String, name: String, size: Int64, modified: Date, folder: String)] {
     var out: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
     let fm = FileManager.default
-    func walk(_ dir: String, folder: String, depth: Int) {
+    let deadline = Date().addingTimeInterval(45) // hard cap so Clean never spins forever
+    func walk(_ dir: String, folder: String, depth: Int, cap: Int) {
+      guard Date() < deadline else { return }
       guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
       for name in names {
+        if Date() >= deadline { return }
         if name.hasPrefix(".") { continue }
         let path = (dir as NSString).appendingPathComponent(name)
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
         if isDir.boolValue {
-          if depth < maxDepth { walk(path, folder: folder, depth: depth + 1) }
+          if depth < cap { walk(path, folder: folder, depth: depth + 1, cap: cap) }
           continue
         }
         guard let attrs = try? fm.attributesOfItem(atPath: path),
@@ -559,7 +609,12 @@ enum AppCleaner {
       }
     }
     for root in roots {
-      walk(root, folder: folderLabel(root), depth: 0)
+      let base = (root as NSString).lastPathComponent
+      let cap = shallowFolders.contains(base) ? 0 : maxDepth
+      walk(root, folder: folderLabel(root), depth: 0, cap: cap)
+    }
+    if Date() >= deadline {
+      ScanLog.write("scan walk TIMEBOX hit files=\(out.count)")
     }
     return out
   }
