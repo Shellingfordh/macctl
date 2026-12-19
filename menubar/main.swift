@@ -568,22 +568,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  /// Detached relaunch so Privacy Settings “Quit & Reopen” actually brings us back.
+  /// Detached relaunch so Privacy Settings “Quit & Reopen” brings the menu bar back.
+  /// Must survive our process dying (nohup + background) — plain Process children get SIGHUP.
   private static func scheduleRelaunch(bundlePath: String) {
-    let escaped = bundlePath.replacingOccurrences(of: "'", with: "'\\''")
+    let primary = bundlePath.hasSuffix(".app") ? bundlePath : "/Applications/MacctlMenu.app"
+    let fallback = "/Applications/MacctlMenu.app"
+    let p1 = primary.replacingOccurrences(of: "'", with: "'\\''")
+    let p2 = fallback.replacingOccurrences(of: "'", with: "'\\''")
+    // nohup + trailing & so sleep/open outlive MacctlMenu termination
+    let script = """
+    /usr/bin/nohup /bin/bash -c 'sleep 1.6; /usr/bin/open -a "\(p1)" >/dev/null 2>&1; sleep 1.2; /usr/bin/pgrep -x MacctlMenu >/dev/null || /usr/bin/open -a "\(p2)"' >/tmp/macctl-relaunch.log 2>&1 &
+    """
     let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-    // -g: background; -j: hide; LSUIElement apps need open -a after a short delay
-    proc.arguments = [
-      "-c",
-      "sleep 0.9; /usr/bin/open -gj -a '\(escaped)'",
-    ]
+    proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+    proc.arguments = ["-c", script]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
     do {
       try proc.run()
     } catch {
-      // last resort — ignore
+      // ignore
     }
   }
 
@@ -764,17 +768,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     guard updateBar, !menuIsOpen else { return }
     guard let m = MetricsSampler.current else { return }
-    // Status bar = actual available RAM (free+inactive+speculative+purgeable), not "used %".
+    // Bar stays percentage-only for RAM (available%), size for disk — no mixed GB/MB RAM.
     let bar = String(
-      format: " %@ · %@",
-      MetricsSampler.formatBytes(m.ramAvailable),
+      format: " %.0f%% · %@",
+      m.ramAvailablePercent,
       MetricsSampler.formatBytes(m.diskFree)
     )
     statusItem.button?.title = bar
     statusItem.button?.toolTip = String(
       format: L("barTooltip"),
-      MetricsSampler.formatBytes(m.ramAvailable),
       fmt1(m.ramAvailablePercent),
+      MetricsSampler.formatBytes(m.ramAvailable),
       MetricsSampler.formatBytes(m.diskFree)
     )
     statusItem.button?.imagePosition = .imageLeading
