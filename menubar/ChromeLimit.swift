@@ -2,21 +2,17 @@ import AppKit
 import Foundation
 
 /**
- Chrome Memory Limit — owned by MacctlMenu, default ON.
+ Chrome Memory Limit — owned by MacctlMenu only (default ON).
 
- - Renderer process cap on cold start
- - RAM Limiter helper lives under Macctl Application Support (not a login item)
- - Watchdog: if Chrome is opened from Dock without flags, relaunch with limits
-
- Third-party extension: https://github.com/rekanator/ram-limiter
+ No third-party menu-bar icon. Caps Chrome via:
+ 1. `--renderer-process-limit` on cold start
+ 2. Chrome Memory Saver (Local State) at Maximum
+ 3. Watchdog: Dock launches without flags get relaunched with the cap
  */
 enum ChromeMemoryLimit {
   private static let enabledKey = "macctl.chromeMemoryLimit.enabled"
   private static let limitGBKey = "macctl.chromeMemoryLimit.limitGB"
   private static let rendererKey = "macctl.chromeMemoryLimit.rendererLimit"
-  private static let ramLimiterBundleId = "local.opera-ram-limiter"
-  private static let ramLimiterRelease =
-    "https://github.com/rekanator/ram-limiter/releases/download/v2.2/RAM-Limiter-2.2.zip"
 
   private static var watchdog: Timer?
   private static var lastEnforceAt: Date?
@@ -54,44 +50,19 @@ enum ChromeMemoryLimit {
     set { UserDefaults.standard.set(max(1, min(8, newValue)), forKey: rendererKey) }
   }
 
-  private static var supportRoot: String {
-    NSHomeDirectory() + "/Library/Application Support/com.shellingfordh.macctl.menubar/ram-limiter"
-  }
-
-  static var extensionPath: String { supportRoot + "/extension" }
-
-  private static var bundledRamLimiterApp: String { supportRoot + "/RAM Limiter.app" }
-
   private static var chromeApp: String { "/Applications/Google Chrome.app" }
-
-  static var ramLimiterPath: String? {
-    let fm = FileManager.default
-    if fm.fileExists(atPath: bundledRamLimiterApp) { return bundledRamLimiterApp }
-    // Legacy locations (migrated away from login-item installs)
-    let legacy = [
-      NSHomeDirectory() + "/Applications/RAM Limiter.app",
-      "/Applications/RAM Limiter.app",
-    ]
-    return legacy.first { fm.fileExists(atPath: $0) }
-  }
 
   /// Call on menubar launch when feature is enabled (default).
   static func applyOnLaunchIfEnabled() {
     registerDefaults()
     removeStandaloneExtras()
+    stopRamLimiter() // never keep the purple helper icon
     guard isEnabled else {
       stopWatchdog()
-      stopRamLimiter()
       return
     }
     DispatchQueue.global(qos: .utility).async {
-      _ = ensureInstalled()
-      applyRamLimiterPrefs(loginAtStartup: false)
-      startRamLimiter()
-      DispatchQueue.main.async {
-        startWatchdog()
-      }
-      // If Chrome already up without flags, pull it under the cap once.
+      DispatchQueue.main.async { startWatchdog() }
       if isChromeRunning() && !chromeHasLimitFlags() {
         _ = openChromeLimited()
       }
@@ -109,7 +80,7 @@ enum ChromeMemoryLimit {
     }
   }
 
-  /// Delete Dock helper / CLI shim / login item — MacctlMenu owns this now.
+  /// Remove legacy RAM Limiter / Dock helper / login item / purple icon process.
   static func removeStandaloneExtras() {
     let fm = FileManager.default
     let home = NSHomeDirectory()
@@ -117,112 +88,18 @@ enum ChromeMemoryLimit {
       home + "/Applications/Google Chrome (Memory Limit).app",
       home + "/.local/bin/chrome-limited",
       home + "/.local/share/ram-limiter/README-macctl.txt",
+      home + "/Applications/RAM Limiter.app",
+      "/Applications/RAM Limiter.app",
+      home + "/Library/Application Support/com.shellingfordh.macctl.menubar/ram-limiter/RAM Limiter.app",
     ] {
       try? fm.removeItem(atPath: path)
     }
-    // Prefer helper under Application Support; drop login-item copies in ~/Applications
-    if fm.fileExists(atPath: bundledRamLimiterApp),
-       fm.fileExists(atPath: home + "/Applications/RAM Limiter.app") {
-      try? fm.removeItem(atPath: home + "/Applications/RAM Limiter.app")
-    }
-    _ = run("/usr/bin/defaults", ["write", ramLimiterBundleId, "loginEnabled", "-bool", "false"])
+    _ = run("/usr/bin/defaults", ["write", "local.opera-ram-limiter", "loginEnabled", "-bool", "false"], timeout: 5)
     _ = run("/usr/bin/osascript", [
       "-e",
       "tell application \"System Events\" to delete (every login item whose name is \"RAM Limiter\")",
-    ])
-  }
-
-  @discardableResult
-  static func ensureInstalled() -> String? {
-    let fm = FileManager.default
-    try? fm.createDirectory(atPath: supportRoot, withIntermediateDirectories: true)
-
-    let dest = extensionPath
-    if let bundled = Bundle.main.resourceURL?
-      .appendingPathComponent("ram-limiter-extension").path,
-      fm.fileExists(atPath: bundled) {
-      try? fm.removeItem(atPath: dest)
-      try? fm.copyItem(atPath: bundled, toPath: dest)
-    } else if !fm.fileExists(atPath: dest) {
-      for legacy in [
-        NSHomeDirectory() + "/.local/share/ram-limiter/extension",
-        Bundle.main.bundlePath + "/Contents/Resources/ram-limiter-extension",
-      ] where fm.fileExists(atPath: legacy) {
-        try? fm.copyItem(atPath: legacy, toPath: dest)
-        break
-      }
-    }
-
-    // Migrate or download helper app into Application Support
-    if !fm.fileExists(atPath: bundledRamLimiterApp) {
-      let legacyHome = NSHomeDirectory() + "/Applications/RAM Limiter.app"
-      if fm.fileExists(atPath: legacyHome) {
-        try? fm.copyItem(atPath: legacyHome, toPath: bundledRamLimiterApp)
-      } else {
-        _ = downloadRamLimiterApp(to: bundledRamLimiterApp)
-      }
-    }
-    _ = run("/usr/bin/xattr", ["-cr", bundledRamLimiterApp])
-    return fm.fileExists(atPath: dest) ? dest : nil
-  }
-
-  private static func downloadRamLimiterApp(to dest: String) -> Bool {
-    let fm = FileManager.default
-    let tmp = NSTemporaryDirectory() + "macctl-ram-limiter-\(UUID().uuidString)"
-    defer { try? fm.removeItem(atPath: tmp) }
-    try? fm.createDirectory(atPath: tmp, withIntermediateDirectories: true)
-    let zip = tmp + "/RAM-Limiter.zip"
-    let curl = run("/usr/bin/curl", ["-fsSL", "--max-time", "60", "-o", zip, ramLimiterRelease], timeout: 70)
-    guard curl.status == 0 else { return false }
-    let unzip = run("/usr/bin/unzip", ["-qo", zip, "-d", tmp], timeout: 30)
-    guard unzip.status == 0 else { return false }
-    let found = (try? fm.subpathsOfDirectory(atPath: tmp))?
-      .first { $0.hasSuffix("RAM Limiter.app") }
-    let appSrc: String
-    if let found {
-      appSrc = (tmp as NSString).appendingPathComponent(found)
-    } else {
-      let guess = tmp + "/RAM Limiter/RAM Limiter.app"
-      guard fm.fileExists(atPath: guess) else { return false }
-      appSrc = guess
-    }
-    try? fm.removeItem(atPath: dest)
-    do {
-      try fm.copyItem(atPath: appSrc, toPath: dest)
-    } catch {
-      return false
-    }
-    return fm.fileExists(atPath: dest)
-  }
-
-  static func applyRamLimiterPrefs(loginAtStartup: Bool) {
-    let gb = limitGB
-    _ = run("/usr/bin/defaults", ["write", ramLimiterBundleId, "selected", "-string", "chrome"])
-    _ = run("/usr/bin/defaults", ["write", ramLimiterBundleId, "limitGB", "-int", "\(gb)"])
-    _ = run("/usr/bin/defaults", ["write", ramLimiterBundleId, "chrome.limitGB", "-int", "\(gb)"])
-    _ = run("/usr/bin/defaults", [
-      "write", ramLimiterBundleId, "loginEnabled", "-bool", loginAtStartup ? "true" : "false",
-    ])
-    let py = """
-    import plistlib,subprocess,pathlib
-    subprocess.run(['defaults','export','\(ramLimiterBundleId)','/tmp/macctl-ramlim.plist'],check=False)
-    p=pathlib.Path('/tmp/macctl-ramlim.plist')
-    d={}
-    if p.exists():
-      try: d=plistlib.load(open(p,'rb'))
-      except Exception: d={}
-    b=list(d.get('browsers') or [])
-    if 'chrome' not in b: b.append('chrome')
-    d['browsers']=b
-    d['selected']='chrome'
-    d['limitGB']=\(gb)
-    d['chrome.limitGB']=\(gb)
-    d['loginEnabled']=\(loginAtStartup ? "True" : "False")
-    d['loginConfigured']=True
-    plistlib.dump(d, open(p,'wb'))
-    subprocess.run(['defaults','import','\(ramLimiterBundleId)',str(p)],check=False)
-    """
-    _ = run("/usr/bin/python3", ["-c", py])
+    ], timeout: 8)
+    stopRamLimiter()
   }
 
   static func applyChromeLocalStateTweaks() {
@@ -239,31 +116,20 @@ enum ChromeMemoryLimit {
     p.write_text(json.dumps(d, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
     """
     if !isChromeRunning() {
-      _ = run("/usr/bin/python3", ["-c", py])
+      _ = run("/usr/bin/python3", ["-c", py], timeout: 10)
     }
   }
 
-  static func startRamLimiter() {
-    guard let path = ramLimiterPath else { return }
-    if isRamLimiterRunning() { return }
-    NSWorkspace.shared.open(URL(fileURLWithPath: path))
-  }
-
   static func stopRamLimiter() {
-    _ = run("/usr/bin/killall", ["RAMLimiter"])
-  }
-
-  static func isRamLimiterRunning() -> Bool {
-    run("/usr/bin/pgrep", ["-x", "RAMLimiter"]).status == 0
+    _ = run("/usr/bin/killall", ["RAMLimiter"], timeout: 3)
   }
 
   static func isChromeRunning() -> Bool {
-    run("/usr/bin/pgrep", ["-x", "Google Chrome"]).status == 0
+    run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 3).status == 0
   }
 
-  /// True if the main Chrome process was started with our flags.
   static func chromeHasLimitFlags() -> Bool {
-    let r = run("/bin/ps", ["-axo", "args="])
+    let r = run("/bin/ps", ["-axo", "args="], timeout: 5)
     for line in r.out.split(separator: "\n") {
       let s = String(line)
       if s.contains("Google Chrome.app/Contents/MacOS/Google Chrome"),
@@ -292,8 +158,9 @@ enum ChromeMemoryLimit {
 
   private static func tickWatchdog() {
     guard isEnabled else { return }
-    if !isRamLimiterRunning() {
-      DispatchQueue.global(qos: .utility).async { startRamLimiter() }
+    // Ensure purple helper never comes back
+    if run("/usr/bin/pgrep", ["-x", "RAMLimiter"], timeout: 2).status == 0 {
+      stopRamLimiter()
     }
     guard isChromeRunning() else { return }
     guard !chromeHasLimitFlags() else { return }
@@ -304,12 +171,12 @@ enum ChromeMemoryLimit {
     }
   }
 
-  /// Quit Chrome (if needed) and open with limit flags + extension.
-  /// No AppleScript against Chrome — Automation prompts used to hang the menu forever.
+  /// Quit Chrome (if needed) and open with renderer cap. No AppleScript, no extra icons.
   @discardableResult
   static func openChromeLimited() -> String {
     registerDefaults()
     lastEnforceAt = Date()
+    stopRamLimiter()
     guard isEnabled else {
       NSWorkspace.shared.open(URL(fileURLWithPath: chromeApp))
       return L("chromeLimit.disabledOpened")
@@ -317,12 +184,8 @@ enum ChromeMemoryLimit {
     guard FileManager.default.fileExists(atPath: chromeApp) else {
       return L("chromeLimit.noChrome")
     }
-    _ = ensureInstalled()
-    applyRamLimiterPrefs(loginAtStartup: false)
-    startRamLimiter()
 
     if isChromeRunning() {
-      // Hard quit — avoid osascript (can block on Automation TCC forever)
       _ = run("/usr/bin/killall", ["Google Chrome"], timeout: 5)
       for _ in 0..<20 {
         if !isChromeRunning() { break }
@@ -334,34 +197,26 @@ enum ChromeMemoryLimit {
       }
     }
     applyChromeLocalStateTweaks()
-    let ext = extensionPath
-    guard FileManager.default.fileExists(atPath: ext) else {
-      return L("chromeLimit.noExtension")
-    }
-    // Chrome restores the last session itself; don't drive tabs via AppleScript.
     let r = run(
       "/usr/bin/open",
       [
         "-na", "Google Chrome",
         "--args",
         "--renderer-process-limit=\(rendererLimit)",
-        "--load-extension=\(ext)",
       ],
       timeout: 8
     )
     if r.status != 0 {
       return r.out.isEmpty ? L("chromeLimit.openFailed") : r.out
     }
-    return String(format: L("chromeLimit.opened"), limitGB, rendererLimit)
+    return String(format: L("chromeLimit.opened"), rendererLimit)
   }
 
   static func statusSummary() -> String {
     registerDefaults()
     let on = isEnabled ? L("chromeLimit.on") : L("chromeLimit.off")
-    let lim = ramLimiterPath != nil ? "helper ✓" : "helper ✗"
-    let ext = FileManager.default.fileExists(atPath: extensionPath) ? "ext ✓" : "ext ✗"
     let flags = chromeHasLimitFlags() ? "flags ✓" : (isChromeRunning() ? "flags ✗" : "chrome off")
-    return "\(on) · \(limitGB)GB · \(lim) · \(ext) · \(flags)"
+    return "\(on) · renderers ≤ \(rendererLimit) · \(flags)"
   }
 
   private struct CmdResult {
@@ -391,18 +246,12 @@ enum ChromeMemoryLimit {
     }
     if group.wait(timeout: .now() + timeout) == .timedOut {
       p.terminate()
-      DispatchQueue.global().async {
-        Thread.sleep(forTimeInterval: 0.5)
-        if p.isRunning { p.interrupt() }
-      }
       return CmdResult(status: -1, out: "timeout")
     }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     let errData = err.fileHandleForReading.readDataToEndOfFile()
     var s = String(data: data, encoding: .utf8) ?? ""
-    if s.isEmpty {
-      s = String(data: errData, encoding: .utf8) ?? ""
-    }
+    if s.isEmpty { s = String(data: errData, encoding: .utf8) ?? "" }
     return CmdResult(status: p.terminationStatus, out: s)
   }
 }
