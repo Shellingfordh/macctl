@@ -356,6 +356,87 @@ enum AppCleaner {
     return "cleared \(removed)"
   }
 
+  /// Clear Chrome (etc.) disk caches only when the browser is quit — keeps logins/cookies.
+  /// Chrome often leaves multi‑GB Cache/GPUCache on disk after exit; free space won't return until wiped.
+  @discardableResult
+  static func reclaimBrowserDiskCaches(seconds: TimeInterval = 25) -> (freedHint: Int64, detail: String) {
+    if isProcessRunning("Google Chrome") {
+      return (0, L("chromeCacheSkippedRunning"))
+    }
+    let before = volumeFreeBytes()
+    let deadline = Date().addingTimeInterval(seconds)
+    var cleared = 0
+    var bytesHint: Int64 = 0
+    let targets = chromeDiskCachePaths()
+    for path in targets {
+      if Date() >= deadline { break }
+      guard FileManager.default.fileExists(atPath: path) else { continue }
+      let sizeBefore = quickSize(path)
+      let note = clearDirectoryContents(path, seconds: max(2, deadline.timeIntervalSinceNow))
+      if note.contains("cleared"), !note.hasPrefix("empty") {
+        cleared += 1
+        bytesHint += sizeBefore
+      }
+    }
+    let after = volumeFreeBytes()
+    let gained = after > before ? Int64(after - before) : max(0, bytesHint)
+    if cleared == 0 {
+      return (0, L("chromeCacheNone"))
+    }
+    return (
+      gained,
+      String(format: L("chromeCacheDone"), cleared, AppDelegate.formatBytes(gained))
+    )
+  }
+
+  private static func isProcessRunning(_ name: String) -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    p.arguments = ["-x", name]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return false }
+    let g = DispatchGroup()
+    g.enter()
+    DispatchQueue.global(qos: .utility).async {
+      p.waitUntilExit()
+      g.leave()
+    }
+    if g.wait(timeout: .now() + 1) == .timedOut {
+      p.terminate()
+      return false
+    }
+    return p.terminationStatus == 0
+  }
+
+  /// Safe-to-wipe Chrome cache dirs (not Cookies / Login Data / Local Storage).
+  private static func chromeDiskCachePaths() -> [String] {
+    var paths = [
+      p("Library", "Caches", "Google", "Chrome"),
+      p("Library", "Application Support", "Google", "Chrome", "GrShaderCache"),
+      p("Library", "Application Support", "Google", "Chrome", "GraphiteDawnCache"),
+      p("Library", "Application Support", "Google", "Chrome", "ShaderCache"),
+      p("Library", "Application Support", "Google", "Chrome", "Component Crx Cache"),
+      p("Library", "Application Support", "Google", "Chrome", "Crashpad", "completed"),
+    ]
+    let support = p("Library", "Application Support", "Google", "Chrome")
+    let leaves = [
+      "Cache", "Code Cache", "GPUCache", "DawnCache",
+      "Service Worker/CacheStorage", "Service Worker/ScriptCache",
+    ]
+    if let names = try? FileManager.default.contentsOfDirectory(atPath: support) {
+      for name in names {
+        let looks = name == "Default" || name.hasPrefix("Profile") || name.contains("Profile")
+        guard looks else { continue }
+        let profile = (support as NSString).appendingPathComponent(name)
+        for leaf in leaves {
+          paths.append((profile as NSString).appendingPathComponent(leaf))
+        }
+      }
+    }
+    return paths
+  }
+
   static func unpinAppSupportBlocks() -> (ok: Bool, detail: String) {
     let root = p("Library", "Application Support")
     var lines: [String] = []

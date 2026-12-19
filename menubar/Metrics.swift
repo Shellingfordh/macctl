@@ -354,18 +354,17 @@ enum MemoryReclaimWatcher {
   }
 
   private static func scheduleAfterAppQuit() {
-    // Refresh available-RAM number immediately
+    // Refresh available-RAM / disk numbers immediately
     NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
     pending?.cancel()
     let work = DispatchWorkItem {
-      if let last = lastReclaimAt, Date().timeIntervalSince(last) < reclaimCooldown {
-        DispatchQueue.main.async {
-          NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
-        }
-        return
+      let cooled = lastReclaimAt.map { Date().timeIntervalSince($0) < reclaimCooldown } ?? false
+      if !cooled {
+        lastReclaimAt = Date()
+        _ = MetricsSampler.softReclaimCache(seconds: 2)
       }
-      lastReclaimAt = Date()
-      _ = MetricsSampler.softReclaimCache(seconds: 2)
+      // Chrome disk cache often stays after quit — reclaim only when Chrome is not running
+      _ = AppCleaner.reclaimBrowserDiskCaches(seconds: 20)
       DispatchQueue.main.async {
         NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
       }

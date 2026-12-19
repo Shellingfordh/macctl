@@ -922,7 +922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  /// One tap: thin purgeable disk (TM snapshots) + soft-reclaim RAM cache.
+  /// One tap: TM purgeable + Chrome disk caches (if quit) + soft-reclaim RAM.
   @objc private func runPurgeableAndReclaim() {
     setBusy(true)
     statusItem.button?.title = " " + L("purgeableRunning")
@@ -934,6 +934,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return UInt64(s.f_bavail) * UInt64(s.f_bsize)
       }()
       let disk = AppCleaner.freePurgeableSpace()
+      let chrome = AppCleaner.reclaimBrowserDiskCaches(seconds: 25)
       let diskAfter: UInt64 = {
         var s = statfs()
         guard statfs(NSHomeDirectory(), &s) == 0 else { return 0 }
@@ -943,6 +944,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       if diskAfter > diskBefore {
         diskLine += "\n+ \(MetricsSampler.formatBytes(diskAfter - diskBefore))"
       }
+      diskLine += "\n" + chrome.detail
 
       let ramBefore = MetricsSampler.sample(force: true, heavy: false)
       _ = MetricsSampler.softReclaimCache(seconds: 2)
