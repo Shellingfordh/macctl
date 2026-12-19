@@ -236,7 +236,7 @@ enum MetricsSampler {
 
   // MARK: - Heavy (menu open only)
 
-  private static func run(_ path: String, _ args: [String], timeout: TimeInterval = 2) -> String {
+  private static func run(_ path: String, _ args: [String], timeout: TimeInterval = 1.2) -> String {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args

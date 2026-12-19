@@ -471,6 +471,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var metricItems: [NSMenuItem] = []
   private var barTimer: Timer?
   private var metricsBusy = false
+  /// While the status menu is tracking, never rebuild or rewrite the bar title.
+  private var menuIsOpen = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     ChromeMemoryLimit.registerDefaults()
@@ -515,9 +517,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   func menuWillOpen(_ menu: NSMenu) {
-    applyMetricsToMenu()
-    // Menu open: allow heavy GPU/battery once; TTL still avoids spam
-    refreshMetricsAsync(heavy: true, force: false)
+    menuIsOpen = true
+    // Paint cached lines only — no Process / ioreg / menu rebuild on the open path.
+    applyMetricsToMenu(updateBar: false)
+    // Heavy GPU/battery later, after the menu is already interactive.
+    DispatchQueue.main.async { [weak self] in
+      self?.refreshMetricsAsync(heavy: true, force: false)
+    }
+  }
+
+  func menuDidClose(_ menu: NSMenu) {
+    menuIsOpen = false
+    applyMetricsToMenu(updateBar: true)
   }
 
   /// Slow background refresh for menubar title only — ~2 min, utility QoS.
@@ -527,11 +538,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self?.refreshMetricsAsync(heavy: false, force: false)
     }
     t.tolerance = MetricsSampler.barInterval * 0.25
-    RunLoop.main.add(t, forMode: .common)
+    // .default — do not fire during menu tracking
+    RunLoop.main.add(t, forMode: .default)
     barTimer = t
   }
 
   private func rebuildMenu() {
+    // Replacing statusItem.menu while open freezes / blanks the dropdown.
+    if menuIsOpen { return }
     let menu = NSMenu()
     menu.delegate = self
     menu.autoenablesItems = false
@@ -633,7 +647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(verItem)
     menu.addItem(item(L("quit"), #selector(quit), enabled: true, symbol: "xmark.circle"))
     statusItem.menu = menu
-    applyMetricsToMenu()
+    applyMetricsToMenu(updateBar: true)
   }
 
   private func fmt1(_ n: Double) -> String {
@@ -665,13 +679,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return lines
   }
 
-  private func applyMetricsToMenu() {
+  private func applyMetricsToMenu(updateBar: Bool = true) {
     let lines = metricsMenuLines()
     for (i, mi) in metricItems.enumerated() {
       mi.title = i < lines.count ? lines[i] : " "
       mi.isHidden = i >= max(lines.count, 1)
     }
-    // Compact bar: RAM% · disk free (integers — less visual noise, cheaper redraw)
+    guard updateBar, !menuIsOpen else { return }
     guard let m = MetricsSampler.current else { return }
     let bar = String(format: " %.0f%% · %@", m.ramPercent, MetricsSampler.formatBytes(m.diskFree))
     statusItem.button?.title = bar
@@ -692,7 +706,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       }
       DispatchQueue.main.async {
         self.metricsBusy = false
-        self.applyMetricsToMenu()
+        // Menu items ok; bar title only when dropdown is closed.
+        self.applyMetricsToMenu(updateBar: !self.menuIsOpen)
       }
     }
   }

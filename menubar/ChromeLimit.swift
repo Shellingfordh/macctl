@@ -134,32 +134,35 @@ enum ChromeMemoryLimit {
   }
 
   static func isChromeRunning() -> Bool {
-    run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 3).status == 0
+    run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 2).status == 0
   }
 
+  /// Cheap check: only Chrome PIDs' args (never full-system `ps -ax`).
   static func chromeHasLimitFlags() -> Bool {
-    let r = run("/bin/ps", ["-axo", "args="], timeout: 5)
-    for line in r.out.split(separator: "\n") {
-      let s = String(line)
-      if s.contains("Google Chrome.app/Contents/MacOS/Google Chrome"),
-         s.contains("renderer-process-limit=") {
-        return true
-      }
-    }
-    return false
+    let ids = run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 2)
+    guard ids.status == 0 else { return false }
+    let pids = ids.out.split(whereSeparator: { $0.isNewline || $0.isWhitespace })
+      .map(String.init)
+      .filter { !$0.isEmpty }
+    guard !pids.isEmpty else { return false }
+    let r = run("/bin/ps", ["-o", "args=", "-p", pids.joined(separator: ",")], timeout: 2)
+    return r.out.contains("renderer-process-limit=")
   }
 
-  /// Sum RSS of Google Chrome + helpers (MB). `ps` rss is KB.
+  /// Sum RSS of Google Chrome + helpers (MB). Scoped to matching PIDs only.
   static func chromeTotalRSSMB() -> Int {
-    let r = run("/bin/ps", ["-axo", "rss,comm"], timeout: 5)
+    let ids = run("/usr/bin/pgrep", ["-f", "Google Chrome"], timeout: 2)
+    guard ids.status == 0 else { return 0 }
+    let pids = ids.out.split(whereSeparator: { $0.isNewline || $0.isWhitespace })
+      .map(String.init)
+      .filter { !$0.isEmpty }
+    guard !pids.isEmpty else { return 0 }
+    // Cap PID list length for `ps -p`
+    let slice = pids.prefix(80).joined(separator: ",")
+    let r = run("/bin/ps", ["-o", "rss=", "-p", slice], timeout: 2)
     var kb = 0
     for line in r.out.split(separator: "\n") {
-      let parts = line.split(whereSeparator: { $0.isWhitespace })
-      guard parts.count >= 2, let rss = Int(parts[0]) else { continue }
-      let comm = parts.dropFirst().joined(separator: " ")
-      if comm.contains("Google Chrome") {
-        kb += rss
-      }
+      if let n = Int(line.trimmingCharacters(in: .whitespaces)) { kb += n }
     }
     return kb / 1024
   }
@@ -172,15 +175,18 @@ enum ChromeMemoryLimit {
     return max(256, min(1536, share))
   }
 
+  private static let watchdogQueue = DispatchQueue(label: "macctl.chromeLimit.watchdog", qos: .utility)
+
   private static func startWatchdog() {
     stopWatchdog()
-    let t = Timer(timeInterval: 20, repeats: true) { _ in
-      tickWatchdog()
+    // .default only — never .common (menu tracking would run ps on the UI thread).
+    let t = Timer(timeInterval: 45, repeats: true) { _ in
+      watchdogQueue.async { tickWatchdog() }
     }
-    t.tolerance = 5
-    RunLoop.main.add(t, forMode: .common)
+    t.tolerance = 15
+    RunLoop.main.add(t, forMode: .default)
     watchdog = t
-    tickWatchdog()
+    watchdogQueue.async { tickWatchdog() }
   }
 
   private static func stopWatchdog() {
@@ -188,10 +194,10 @@ enum ChromeMemoryLimit {
     watchdog = nil
   }
 
+  /// Always called off the main thread.
   private static func tickWatchdog() {
     guard isEnabled else { return }
-    // Ensure purple helper never comes back
-    if run("/usr/bin/pgrep", ["-x", "RAMLimiter"], timeout: 2).status == 0 {
+    if run("/usr/bin/pgrep", ["-x", "RAMLimiter"], timeout: 1).status == 0 {
       stopRamLimiter()
     }
     guard isChromeRunning() else { return }
@@ -199,22 +205,17 @@ enum ChromeMemoryLimit {
     if !chromeHasLimitFlags() {
       if let last = lastEnforceAt, Date().timeIntervalSince(last) < enforceCooldown { return }
       lastEnforceAt = Date()
-      DispatchQueue.global(qos: .userInitiated).async {
-        _ = openChromeLimited()
-      }
+      _ = openChromeLimited()
       return
     }
 
-    // Soft GB enforce: sustained overshoot → capped relaunch
     let rss = chromeTotalRSSMB()
     let capMB = limitGB * 1024
     guard rss > Int(Double(capMB) * 1.15) else { return }
     if let last = lastRssEnforceAt, Date().timeIntervalSince(last) < rssEnforceCooldown { return }
     lastRssEnforceAt = Date()
     lastEnforceAt = Date()
-    DispatchQueue.global(qos: .userInitiated).async {
-      _ = openChromeLimited()
-    }
+    _ = openChromeLimited()
   }
 
   /// Quit Chrome (if needed) and open with GB + renderer caps. No AppleScript, no extra icons.
