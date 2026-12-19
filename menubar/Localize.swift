@@ -157,7 +157,7 @@ enum L10n {
       "loginNotFound": "System Login Item API unavailable for this build — using LaunchAgent fallback.",
       "loginFailed": "Could not register Login Item.",
       "loginLegacy": "Start at Login enabled (LaunchAgent).",
-      "loginMoveToApps": "Move MacctlMenu.app into /Applications (the system Applications folder), open it from there, then try again.",
+      "loginMoveToApps": "Could not register a Login Item for this copy. LaunchAgent fallback is used instead — no need to move the app.",
       "loginOpenSettings": "Opening Login Items in System Settings — turn on MacctlMenu there.",
     ],
     "zh": [
@@ -297,7 +297,7 @@ enum L10n {
       "loginNotFound": "系统登录项接口不可用（未公证 App 常见）— 已改用 LaunchAgent。",
       "loginFailed": "无法登记登录项。",
       "loginLegacy": "已开启登录时启动（LaunchAgent）。",
-      "loginMoveToApps": "请把 MacctlMenu.app 放到系统「应用程序」文件夹（/Applications），从那里打开后再试。",
+      "loginMoveToApps": "当前这份 App 无法注册系统登录项，已改用 LaunchAgent，不必搬进「应用程序」。",
       "loginOpenSettings": "正在打开系统设置 → 登录项，请在那里打开 MacctlMenu。",
     ],
     "ja": [

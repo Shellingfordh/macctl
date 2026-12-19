@@ -2,37 +2,37 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<key>CFBundleName</key>
-	<string>MacctlMenu</string>
 	<key>CFBundleDisplayName</key>
 	<string>macctl</string>
-	<key>CFBundleIdentifier</key>
-	<string>com.shellingfordh.macctl.menubar</string>
-	<key>CFBundleVersion</key>
-	<string>0.3.6</string>
-	<key>CFBundleShortVersionString</key>
-	<string>0.3.6</string>
+	<key>CFBundleExecutable</key>
+	<string>MacctlMenu</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIconName</key>
 	<string>AppIcon</string>
-	<key>CFBundleExecutable</key>
+	<key>CFBundleIdentifier</key>
+	<string>com.shellingfordh.macctl.menubar</string>
+	<key>CFBundleName</key>
 	<string>MacctlMenu</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.3.7</string>
+	<key>CFBundleVersion</key>
+	<string>0.3.7</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>LSUIElement</key>
 	<true/>
-	<key>NSHighResolutionCapable</key>
-	<true/>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>macctl may use system services for cleanup inside the app.</string>
-	<key>NSDownloadsFolderUsageDescription</key>
-	<string>Clean scans Downloads for large files, duplicates, and old installers.</string>
 	<key>NSDesktopFolderUsageDescription</key>
 	<string>Clean scans Desktop for large files, duplicates, and old installers.</string>
 	<key>NSDocumentsFolderUsageDescription</key>
 	<string>Clean scans Documents for large files, duplicates, and old installers.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Clean scans Downloads for large files, duplicates, and old installers.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
 </dict>
 </plist>

@@ -3947,7 +3947,7 @@ async function runChromeLimit(opts) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.6");
+program.name("macctl").description(t("cli.description")).version("0.3.7");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -3994,7 +3994,7 @@ program.command("menubar").alias("gui").description(t("cmd.menubar")).option("--
 program.command("update").description(t("cmd.update")).action(() => {
 	runUpdate();
 });
-program.command("chrome-limit").description("Chrome Memory Limit (default ON · adjustable renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--gb <n>", "memory budget GB: 2|3|4|6|8").option("--renderers <n>", "cap renderers: 2|3|4|6|8").option("--limit <n>", "alias for --gb").action(async (opts) => {
+program.command("chrome-limit").description("Chrome Memory Limit (default ON · GB budget + renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--gb <n>", "memory budget GB: 2|3|4|6|8").option("--renderers <n>", "cap renderers: 2|3|4|6|8").option("--limit <n>", "alias for --gb").action(async (opts) => {
 	await runChromeLimit(opts);
 });
 program.command("doctor").description(t("cmd.doctor")).action(() => {

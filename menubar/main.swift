@@ -991,29 +991,70 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   // MARK: - Start at Login → System Settings Login Items (user toggles there)
 
-  /// Open System Settings → Login Items. Register first so MacctlMenu appears in the list.
+  /// Register + open Login Items. Works from any install path (not only /Applications).
   @objc private func openStartAtLoginSettings() {
     let appPath = Bundle.main.bundlePath
-    if !appPath.hasPrefix("/Applications/") {
-      alert(L("error"), L("loginMoveToApps") + "\n\n" + appPath)
-      openLoginItemsSettingsPane()
-      return
-    }
 
     if #available(macOS 13.0, *) {
-      // Ensure the app shows up in Login Items, then open the pane for the user to toggle
       let status = SMAppService.mainApp.status
       if status == .notRegistered || status == .notFound {
-        do { try SMAppService.mainApp.register() } catch {}
+        do {
+          try SMAppService.mainApp.register()
+        } catch {
+          // Unsigned / non-Applications builds often fail here — LaunchAgent works anywhere.
+          enableLaunchAgent(appPath: appPath)
+          alert(L("startAtLogin"), L("loginNotFound") + "\n\n" + appPath)
+          openLoginItemsSettingsPane()
+          rebuildMenu()
+          return
+        }
+      }
+      if SMAppService.mainApp.status == .notFound {
+        enableLaunchAgent(appPath: appPath)
+        alert(L("startAtLogin"), L("loginLegacy") + "\n\n" + appPath)
       }
       SMAppService.openSystemSettingsLoginItems()
     } else {
+      enableLaunchAgent(appPath: appPath)
+      alert(L("startAtLogin"), L("loginLegacy") + "\n\n" + appPath)
       openLoginItemsSettingsPane()
     }
-    // Refresh checkmark after a moment (user may toggle in Settings)
     DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
       self?.rebuildMenu()
     }
+  }
+
+  /// Login-item fallback that does not require /Applications.
+  private func enableLaunchAgent(appPath: String) {
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>\(launchAgentLabel)</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/usr/bin/open</string>
+        <string>-a</string>
+        <string>\(appPath)</string>
+      </array>
+      <key>RunAtLoad</key>
+      <true/>
+    </dict>
+    </plist>
+    """
+    let dir = (launchAgentPath as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? plist.write(toFile: launchAgentPath, atomically: true, encoding: .utf8)
+    let unload = Process()
+    unload.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    unload.arguments = ["unload", launchAgentPath]
+    try? unload.run(); unload.waitUntilExit()
+    let load = Process()
+    load.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    load.arguments = ["load", launchAgentPath]
+    try? load.run(); load.waitUntilExit()
   }
 
   private func openLoginItemsSettingsPane() {

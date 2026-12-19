@@ -142,12 +142,14 @@ enum AutoUpdater {
     return nil
   }
 
-  /// Prefer replacing the running bundle if under /Applications; else system /Applications.
+  /// Replace the running .app wherever it lives; only fall back to /Applications.
   private static func installDestination() -> URL {
     let running = Bundle.main.bundleURL
     let path = running.path
-    // System Applications only (not ~/Applications)
-    if path.hasPrefix("/Applications/") {
+    let parent = running.deletingLastPathComponent().path
+    if path.hasSuffix(".app"),
+       FileManager.default.isWritableFile(atPath: path)
+         || FileManager.default.isWritableFile(atPath: parent) {
       return running
     }
     return URL(fileURLWithPath: "/Applications/MacctlMenu.app")
