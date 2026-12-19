@@ -4,9 +4,8 @@ import Foundation
 /**
  Chrome Memory Limit — MacctlMenu only (default ON).
 
- Stable rule: launch Chrome with `--renderer-process-limit` when the user
- asks (or cold-starts via “Open Chrome limited”). Never kill / restart a
- running Chrome. No RSS watchdog. No Dock-relaunch loop.
+ Stable rule: launch Chrome with `--renderer-process-limit` on cold open only.
+ Never kill / restart a running Chrome. No RSS watchdog. No AppleScript.
  */
 enum ChromeMemoryLimit {
   private static let enabledKey = "macctl.chromeMemoryLimit.enabled"
@@ -50,17 +49,14 @@ enum ChromeMemoryLimit {
 
   private static var chromeApp: String { "/Applications/Google Chrome.app" }
 
-  /// Menubar start: cleanup only. Never touches a running Chrome.
+  /// Menubar start: file cleanup only. No AppleScript, never touches running Chrome.
   static func applyOnLaunchIfEnabled() {
     registerDefaults()
     DispatchQueue.global(qos: .utility).async {
       removeStandaloneExtras()
       stopRamLimiter()
-      guard isEnabled else { return }
-      // Memory Saver prefs only when Chrome is quit (Local State is locked while running)
-      if !isChromeRunning() {
-        applyChromeLocalStateTweaks()
-      }
+      guard isEnabled, !isChromeRunning() else { return }
+      applyChromeLocalStateTweaks()
     }
   }
 
@@ -74,6 +70,7 @@ enum ChromeMemoryLimit {
     }
   }
 
+  /// Delete leftover helper apps/files. Never osascript / System Events (hangs on Automation TCC).
   static func removeStandaloneExtras() {
     let fm = FileManager.default
     let home = NSHomeDirectory()
@@ -87,12 +84,8 @@ enum ChromeMemoryLimit {
     ] {
       try? fm.removeItem(atPath: path)
     }
-    _ = run("/usr/bin/defaults", ["write", "local.opera-ram-limiter", "loginEnabled", "-bool", "false"], timeout: 5)
-    _ = run("/usr/bin/osascript", [
-      "-e",
-      "tell application \"System Events\" to delete (every login item whose name is \"RAM Limiter\")",
-    ], timeout: 8)
-    stopRamLimiter()
+    // defaults only — no AppleScript
+    _ = run("/usr/bin/defaults", ["write", "local.opera-ram-limiter", "loginEnabled", "-bool", "false"], timeout: 2)
   }
 
   static func applyChromeLocalStateTweaks() {
@@ -108,29 +101,29 @@ enum ChromeMemoryLimit {
     d.setdefault('browser', {}).setdefault('hovercard', {})['memory_usage_enabled'] = True
     p.write_text(json.dumps(d, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
     """
-    _ = run("/usr/bin/python3", ["-c", py], timeout: 10)
+    _ = run("/usr/bin/python3", ["-c", py], timeout: 5)
   }
 
   static func stopRamLimiter() {
-    _ = run("/usr/bin/killall", ["RAMLimiter"], timeout: 3)
+    _ = run("/usr/bin/killall", ["RAMLimiter"], timeout: 1)
   }
 
   static func isChromeRunning() -> Bool {
-    run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 2).status == 0
+    run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 1).status == 0
   }
 
   static func chromeHasLimitFlags() -> Bool {
-    let ids = run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 2)
+    let ids = run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 1)
     guard ids.status == 0 else { return false }
     let pids = ids.out.split(whereSeparator: { $0.isNewline || $0.isWhitespace })
       .map(String.init)
       .filter { !$0.isEmpty }
     guard !pids.isEmpty else { return false }
-    let r = run("/bin/ps", ["-o", "args=", "-p", pids.joined(separator: ",")], timeout: 2)
+    let r = run("/bin/ps", ["-o", "args=", "-p", pids.joined(separator: ",")], timeout: 1)
     return r.out.contains("renderer-process-limit=")
   }
 
-  /// Cold-start only. Never killall. If Chrome is already up, leave it alone.
+  /// Cold-start only. Never killall.
   @discardableResult
   static func openChromeLimited() -> String {
     registerDefaults()
@@ -142,21 +135,18 @@ enum ChromeMemoryLimit {
     guard FileManager.default.fileExists(atPath: chromeApp) else {
       return L("chromeLimit.noChrome")
     }
-
     if isChromeRunning() {
       if chromeHasLimitFlags() {
         return String(format: L("chromeLimit.alreadyLimited"), limitGB, rendererLimit)
       }
       return L("chromeLimit.alreadyRunning")
     }
-
     applyChromeLocalStateTweaks()
-    let args = [
-      "-na", "Google Chrome",
-      "--args",
-      "--renderer-process-limit=\(rendererLimit)",
-    ]
-    let r = run("/usr/bin/open", args, timeout: 8)
+    let r = run(
+      "/usr/bin/open",
+      ["-na", "Google Chrome", "--args", "--renderer-process-limit=\(rendererLimit)"],
+      timeout: 5
+    )
     if r.status != 0 {
       return r.out.isEmpty ? L("chromeLimit.openFailed") : r.out
     }
@@ -175,8 +165,9 @@ enum ChromeMemoryLimit {
     var out: String
   }
 
+  /// Hard-bounded process runner — always kills on timeout (no hung osascript leftovers).
   @discardableResult
-  private static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 20) -> CmdResult {
+  private static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 5) -> CmdResult {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
@@ -191,12 +182,18 @@ enum ChromeMemoryLimit {
     }
     let group = DispatchGroup()
     group.enter()
-    DispatchQueue.global(qos: .userInitiated).async {
+    DispatchQueue.global(qos: .utility).async {
       p.waitUntilExit()
       group.leave()
     }
     if group.wait(timeout: .now() + timeout) == .timedOut {
       p.terminate()
+      usleep(100_000)
+      if p.isRunning {
+        kill(p.processIdentifier, SIGKILL)
+      }
+      // Don't block forever on waitUntilExit after kill
+      _ = group.wait(timeout: .now() + 0.5)
       return CmdResult(status: -1, out: "timeout")
     }
     let data = out.fileHandleForReading.readDataToEndOfFile()
