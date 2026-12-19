@@ -577,7 +577,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       }
       return "/Applications/MacctlMenu.app"
     }()
-    let scriptPath = NSTemporaryDirectory() + "macctl-relaunch.sh"
+    // Prefer App Support — /tmp often fails when the disk is nearly full.
+    let support = NSHomeDirectory()
+      + "/Library/Application Support/com.shellingfordh.macctl.menubar"
+    try? FileManager.default.createDirectory(
+      atPath: support,
+      withIntermediateDirectories: true
+    )
+    let scriptPath = support + "/relaunch.sh"
     let body = """
     #!/bin/bash
     sleep 1.6
