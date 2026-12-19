@@ -50,6 +50,9 @@ enum ChromeMemoryLimit {
     set { UserDefaults.standard.set(max(1, min(8, newValue)), forKey: rendererKey) }
   }
 
+  /// Presets shown in the menubar submenu (lower = less RAM, tighter).
+  static let rendererChoices: [Int] = [2, 3, 4, 6, 8]
+
   private static var chromeApp: String { "/Applications/Google Chrome.app" }
 
   /// Call on menubar launch when feature is enabled (default).

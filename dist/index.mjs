@@ -6,7 +6,7 @@ import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import ora from "ora";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
 import { dirname, extname, join, resolve } from "path";
-import { constants, cpSync, existsSync, mkdirSync, readFileSync } from "fs";
+import { constants, existsSync, readFileSync } from "fs";
 import { promisify } from "util";
 import { fileURLToPath } from "url";
 import checkbox from "@inquirer/checkbox";
@@ -3810,18 +3810,14 @@ function runUpdate() {
 // src/commands/chrome-limit.ts
 const PREF_DOMAIN = "com.shellingfordh.macctl.menubar";
 const ENABLED_KEY = "macctl.chromeMemoryLimit.enabled";
-const LIMIT_KEY = "macctl.chromeMemoryLimit.limitGB";
 const RENDERER_KEY = "macctl.chromeMemoryLimit.rendererLimit";
-const RAM_DOMAIN = "local.opera-ram-limiter";
-function supportRoot() {
-	return join(homedir(), "Library/Application Support/com.shellingfordh.macctl.menubar/ram-limiter");
-}
-function supportExt() {
-	return join(supportRoot(), "extension");
-}
-function supportHelper() {
-	return join(supportRoot(), "RAM Limiter.app");
-}
+const CHOICES = [
+	2,
+	3,
+	4,
+	6,
+	8
+];
 function udGetBool(key, fallback) {
 	const r = spawnSync("defaults", [
 		"read",
@@ -3852,125 +3848,49 @@ function udSet(key, value) {
 		"-bool",
 		value ? "true" : "false"
 	]);
-	else if (typeof value === "number") spawnSync("defaults", [
+	else spawnSync("defaults", [
 		"write",
 		PREF_DOMAIN,
 		key,
 		"-int",
 		String(value)
 	]);
-	else spawnSync("defaults", [
-		"write",
-		PREF_DOMAIN,
-		key,
-		"-string",
-		value
-	]);
 }
-function bundledExt() {
-	const here = dirname(fileURLToPath(import.meta.url));
-	return [
-		join(here, "../../shared/ram-limiter-extension"),
-		join(process.cwd(), "shared/ram-limiter-extension"),
-		join(homedir(), ".macctl/app/shared/ram-limiter-extension")
-	].find((p) => existsSync(join(p, "manifest.json"))) ?? null;
-}
-function ensureExtension() {
-	const dest = supportExt();
-	const src = bundledExt();
-	if (src) {
-		mkdirSync(dirname(dest), { recursive: true });
-		cpSync(src, dest, { recursive: true });
-	}
-	return existsSync(join(dest, "manifest.json")) ? dest : null;
-}
-function applyHelperPrefs(gb) {
-	spawnSync("defaults", [
-		"write",
-		RAM_DOMAIN,
-		"selected",
-		"-string",
-		"chrome"
-	]);
-	spawnSync("defaults", [
-		"write",
-		RAM_DOMAIN,
-		"limitGB",
-		"-int",
-		String(gb)
-	]);
-	spawnSync("defaults", [
-		"write",
-		RAM_DOMAIN,
-		"chrome.limitGB",
-		"-int",
-		String(gb)
-	]);
-	spawnSync("defaults", [
-		"write",
-		RAM_DOMAIN,
-		"loginEnabled",
-		"-bool",
-		"false"
-	]);
-}
-function removeExtras() {
-	spawnSync("rm", ["-rf", join(homedir(), "Applications/Google Chrome (Memory Limit).app")]);
-	spawnSync("rm", ["-f", join(homedir(), ".local/bin/chrome-limited")]);
-	spawnSync("defaults", [
-		"write",
-		RAM_DOMAIN,
-		"loginEnabled",
-		"-bool",
-		"false"
-	]);
-	spawnSync("osascript", ["-e", "tell application \"System Events\" to delete (every login item whose name is \"RAM Limiter\")"], { stdio: "ignore" });
-}
-function openLimitedChrome(renderer, ext) {
-	const helper = supportHelper();
-	if (existsSync(helper)) spawnSync("open", [helper], { stdio: "ignore" });
+function openLimitedChrome(renderer) {
 	if (spawnSync("pgrep", ["-x", "Google Chrome"]).status === 0) {
-		spawnSync("osascript", ["-e", "tell application \"Google Chrome\" to quit"], { stdio: "ignore" });
-		for (let i = 0; i < 30; i++) {
+		spawnSync("killall", ["Google Chrome"], { stdio: "ignore" });
+		for (let i = 0; i < 20; i++) {
 			if (spawnSync("pgrep", ["-x", "Google Chrome"]).status !== 0) break;
-			spawnSync("sleep", ["0.4"]);
+			spawnSync("sleep", ["0.25"]);
 		}
 	}
 	spawnSync("open", [
 		"-na",
 		"Google Chrome",
 		"--args",
-		`--renderer-process-limit=${renderer}`,
-		`--load-extension=${ext}`
+		`--renderer-process-limit=${renderer}`
 	], { stdio: "inherit" });
 }
 async function runChromeLimit(opts) {
-	const wantStatus = opts.status || !opts.on && !opts.off && !opts.open && !opts.limit;
-	removeExtras();
-	if (opts.limit) {
-		const n = parseInt(opts.limit, 10);
-		if (!Number.isFinite(n) || n < 2 || n > 12) {
-			console.error(chalk.red("limit must be 2–12 (GB)"));
+	const sizeRaw = opts.renderers ?? opts.limit;
+	const wantStatus = opts.status || !opts.on && !opts.off && !opts.open && !sizeRaw;
+	if (sizeRaw) {
+		const n = parseInt(sizeRaw, 10);
+		if (!CHOICES.includes(n)) {
+			console.error(chalk.red(`renderers must be one of: ${CHOICES.join(", ")}`));
 			process.exitCode = 1;
 			return;
 		}
-		udSet(LIMIT_KEY, n);
-		applyHelperPrefs(n);
-		console.log(chalk.green(`Chrome memory limit → ${n} GB`));
+		udSet(RENDERER_KEY, n);
+		console.log(chalk.green(`Chrome renderer cap → ≤ ${n}`));
 	}
 	if (opts.on) {
 		udSet(ENABLED_KEY, true);
-		udSet(LIMIT_KEY, udGetInt(LIMIT_KEY, 3));
-		udSet(RENDERER_KEY, udGetInt(RENDERER_KEY, 3));
-		ensureExtension();
-		applyHelperPrefs(udGetInt(LIMIT_KEY, 3));
-		const helper = supportHelper();
-		if (existsSync(helper)) spawnSync("open", [helper], { stdio: "ignore" });
-		console.log(chalk.green("Chrome Memory Limit: ON (managed by MacctlMenu, no separate login item)"));
+		if (!udGetInt(RENDERER_KEY, 0)) udSet(RENDERER_KEY, 3);
+		console.log(chalk.green("Chrome Memory Limit: ON"));
 	}
 	if (opts.off) {
 		udSet(ENABLED_KEY, false);
-		spawnSync("killall", ["RAMLimiter"], { stdio: "ignore" });
 		console.log(chalk.yellow("Chrome Memory Limit: OFF"));
 	}
 	if (opts.open) {
@@ -3979,39 +3899,26 @@ async function runChromeLimit(opts) {
 			spawnSync("open", ["-a", "Google Chrome"]);
 			return;
 		}
-		const ext = ensureExtension();
-		if (!ext) {
-			console.error(chalk.red("Extension missing — open MacctlMenu once to install"));
-			process.exitCode = 1;
-			return;
-		}
-		applyHelperPrefs(udGetInt(LIMIT_KEY, 3));
-		openLimitedChrome(udGetInt(RENDERER_KEY, 3), ext);
+		openLimitedChrome(udGetInt(RENDERER_KEY, 3));
 	}
 	if (wantStatus) {
 		const on = udGetBool(ENABLED_KEY, true);
-		const gb = udGetInt(LIMIT_KEY, 3);
 		const rend = udGetInt(RENDERER_KEY, 3);
-		const ext = ensureExtension();
-		const helperOk = existsSync(supportHelper());
 		console.log();
 		console.log(chalk.bold("Chrome Memory Limit"));
 		console.log(chalk.dim("─".repeat(40)));
-		console.log(`Enabled:   ${on ? chalk.green("yes (default)") : chalk.yellow("no")}`);
-		console.log(`Limit:     ${gb} GB`);
-		console.log(`Renderers: ≤ ${rend}`);
-		console.log(`Extension: ${ext ? chalk.green("ok") : chalk.red("missing")}`);
-		console.log(`Helper:    ${helperOk ? chalk.green(supportHelper()) : chalk.red("missing (MacctlMenu will fetch)")}`);
-		console.log(`Login item: ${chalk.dim("disabled — MacctlMenu owns startup")}`);
+		console.log(`Enabled:   ${on ? chalk.green("yes") : chalk.yellow("no")}`);
+		console.log(`Renderers: ≤ ${rend}  (choices: ${CHOICES.join(", ")})`);
 		console.log();
+		console.log(chalk.dim("macctl chrome-limit --renderers 2"));
 		console.log(chalk.dim("macctl chrome-limit --open"));
-		console.log(chalk.dim("MacctlMenu → Chrome Memory Limit (watchdog relaunches Dock Chrome with flags)"));
+		console.log(chalk.dim("MacctlMenu → 渲染进程上限…"));
 		console.log();
 	}
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.3");
+program.name("macctl").description(t("cli.description")).version("0.3.4");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -4058,7 +3965,7 @@ program.command("menubar").alias("gui").description(t("cmd.menubar")).option("--
 program.command("update").description(t("cmd.update")).action(() => {
 	runUpdate();
 });
-program.command("chrome-limit").description("Chrome Memory Limit (default ON · RAM Limiter + renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--limit <gb>", "set RAM Limiter cap in GB (2–12)").action(async (opts) => {
+program.command("chrome-limit").description("Chrome Memory Limit (default ON · adjustable renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--renderers <n>", "cap renderers: 2|3|4|6|8").option("--limit <n>", "alias for --renderers").action(async (opts) => {
 	await runChromeLimit(opts);
 });
 program.command("doctor").description(t("cmd.doctor")).action(() => {
