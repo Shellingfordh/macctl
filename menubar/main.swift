@@ -641,8 +641,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Clean… = pick incl. risky (large files / dupes). Quick = safe defaults, no prompt.
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
-    menu.addItem(item(L("purgeable"), #selector(runPurgeable), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
-    menu.addItem(item(L("reclaimMemory"), #selector(runReclaimMemory), enabled: !busy, symbol: "memorychip"))
+    // Free purgeable… ▶ disk snapshots + force RAM reclaim
+    let purgeRoot = NSMenuItem(title: L("purgeable"), action: nil, keyEquivalent: "")
+    purgeRoot.image = NSImage(systemSymbolName: "externaldrive.badge.timemachine", accessibilityDescription: nil)
+    purgeRoot.image?.isTemplate = true
+    let purgeSub = NSMenu()
+    let diskItem = NSMenuItem(
+      title: L("purgeableDisk"),
+      action: #selector(runPurgeable),
+      keyEquivalent: ""
+    )
+    diskItem.target = self
+    diskItem.isEnabled = !busy
+    purgeSub.addItem(diskItem)
+    let ramItem = NSMenuItem(
+      title: L("reclaimMemory"),
+      action: #selector(runReclaimMemory),
+      keyEquivalent: ""
+    )
+    ramItem.target = self
+    ramItem.isEnabled = !busy
+    purgeSub.addItem(ramItem)
+    purgeRoot.submenu = purgeSub
+    menu.addItem(purgeRoot)
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
