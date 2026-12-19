@@ -7,17 +7,22 @@ import Foundation
  macOS has no API to grant it; we detect + open System Settings once until enabled.
  */
 enum FullDiskAccess {
+  static var bundleId: String {
+    Bundle.main.bundleIdentifier ?? "com.shellingfordh.macctl.menubar"
+  }
+
   /// Live check (not cleared on relaunch). Uses FDA-gated paths under ~/Library.
-  /// Ad-hoc rebuilds change CDHash — System Settings may still show ON while access fails;
-  /// caller should prompt to toggle MacctlMenu off/on (or re-add via +).
+  /// Ad-hoc rebuilds change CDHash — System Settings may still show ON while access fails.
   static func isGranted() -> Bool {
     let home = NSHomeDirectory()
     let probes = [
       home + "/Library/Safari/Bookmarks.plist",
       home + "/Library/Safari/CloudTabs.db",
       home + "/Library/Mail",
+      home + "/Library/Containers",
       home + "/Library/Application Support/Knowledge/knowledgeC.db",
       home + "/Library/PersonalizationPortrait",
+      home + "/Library/Suggestions",
     ]
     let fm = FileManager.default
     var sawProtected = false
@@ -27,15 +32,14 @@ enum FullDiskAccess {
       sawProtected = true
       if isDir.boolValue {
         if (try? fm.contentsOfDirectory(atPath: path)) != nil { return true }
-        continue // try other probes — do not fail on the first gated folder
+        continue
       }
-      if fm.isReadableFile(atPath: path) { return true }
+      // isReadableFile can lie; require a real open
       if (try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])) != nil {
         return true
       }
     }
     if sawProtected { return false }
-    // No probe files on this Mac — treat Downloads+Documents both readable as enough
     let dl = home + "/Downloads"
     let doc = home + "/Documents"
     let dlOK = (try? fm.contentsOfDirectory(atPath: dl)) != nil
@@ -43,14 +47,37 @@ enum FullDiskAccess {
     return dlOK && docOK
   }
 
+  /// Drop stale TCC row so Settings no longer shows a fake ON after ad-hoc re-sign.
+  @discardableResult
+  static func resetGrant() -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+    p.arguments = ["reset", "SystemPolicyAllFiles", bundleId]
+    p.standardOutput = Pipe()
+    p.standardError = Pipe()
+    do {
+      try p.run()
+      p.waitUntilExit()
+      return p.terminationStatus == 0
+    } catch {
+      return false
+    }
+  }
+
   static func openSystemSettings() {
     let candidates = [
-      "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
       "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles",
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
     ]
     for s in candidates {
       if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
     }
+  }
+
+  /// Clear stale grant (if any) and open the FDA pane for a fresh toggle.
+  static func resetAndOpenSettings() {
+    _ = resetGrant()
+    openSystemSettings()
   }
 }
 

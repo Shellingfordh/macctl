@@ -915,14 +915,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let a = NSAlert()
       a.messageText = L("fdaTitle")
       a.informativeText = L("fdaHint")
-      a.alertStyle = .informational
+      a.alertStyle = .warning
+      // Default action: clear stale ON + open Settings (ad-hoc re-sign breaks visual grant)
+      a.addButton(withTitle: L("fdaResetOpen"))
       a.addButton(withTitle: L("fdaOpen"))
       a.addButton(withTitle: L("cancel"))
       NSApp.activate(ignoringOtherApps: true)
-      if a.runModal() == .alertFirstButtonReturn {
+      let resp = a.runModal()
+      if resp == .alertFirstButtonReturn {
+        FullDiskAccess.resetAndOpenSettings()
+      } else if resp == .alertSecondButtonReturn {
         FullDiskAccess.openSystemSettings()
       }
-      // User enables MacctlMenu in the list, then clicks Clean again
       return
     }
 
