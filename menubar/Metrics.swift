@@ -340,7 +340,7 @@ enum MemoryReclaimWatcher {
       let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
       // Ignore ourselves
       if let id = app?.bundleIdentifier, id == Bundle.main.bundleIdentifier { return }
-      scheduleAfterAppQuit()
+      scheduleAfterAppQuit(focusBundleId: app?.bundleIdentifier)
     }
   }
 
@@ -353,18 +353,23 @@ enum MemoryReclaimWatcher {
     }
   }
 
-  private static func scheduleAfterAppQuit() {
+  private static var pendingFocusIds = Set<String>()
+
+  private static func scheduleAfterAppQuit(focusBundleId: String?) {
+    if let id = focusBundleId { pendingFocusIds.insert(id) }
     // Refresh available-RAM / disk numbers immediately
     NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
     pending?.cancel()
     let work = DispatchWorkItem {
+      let focus = Array(pendingFocusIds)
+      pendingFocusIds.removeAll()
       let cooled = lastReclaimAt.map { Date().timeIntervalSince($0) < reclaimCooldown } ?? false
       if !cooled {
         lastReclaimAt = Date()
         _ = MetricsSampler.softReclaimCache(seconds: 2)
       }
-      // Chrome disk cache often stays after quit — reclaim only when Chrome is not running
-      _ = AppCleaner.reclaimBrowserDiskCaches(seconds: 20)
+      // Disk: quit app's own caches + every known heavy app that is currently idle
+      _ = AppCleaner.reclaimBrowserDiskCaches(seconds: 25, focusBundleIds: focus)
       DispatchQueue.main.async {
         NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
       }

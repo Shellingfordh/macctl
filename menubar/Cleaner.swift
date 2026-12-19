@@ -356,22 +356,43 @@ enum AppCleaner {
     return "cleared \(removed)"
   }
 
-  /// Clear Chrome (etc.) disk caches only when the browser is quit — keeps logins/cookies.
-  /// Chrome often leaves multi‑GB Cache/GPUCache on disk after exit; free space won't return until wiped.
+  /// After apps quit: wipe safe disk caches for every known app that is not running,
+  /// plus `~/Library/Caches/<bundleId>` for the app that just quit. Keeps logins/cookies.
   @discardableResult
-  static func reclaimBrowserDiskCaches(seconds: TimeInterval = 25) -> (freedHint: Int64, detail: String) {
-    if isProcessRunning("Google Chrome") {
-      return (0, L("chromeCacheSkippedRunning"))
-    }
+  static func reclaimBrowserDiskCaches(
+    seconds: TimeInterval = 25,
+    focusBundleId: String? = nil,
+    focusBundleIds: [String] = []
+  ) -> (freedHint: Int64, detail: String) {
     let before = volumeFreeBytes()
     let deadline = Date().addingTimeInterval(seconds)
     var cleared = 0
     var bytesHint: Int64 = 0
-    let targets = chromeDiskCachePaths()
+    var targets: [String] = []
+
+    // 1) Apps that just quit → Library/Caches/<bundleId> (+ Containers caches)
+    var focus = focusBundleIds
+    if let id = focusBundleId { focus.append(id) }
+    for id in Set(focus) where !id.isEmpty && !bundleStillRunning(id) {
+      targets.append(p("Library", "Caches", id))
+      targets.append(p("Library", "Containers", id, "Data", "Library", "Caches"))
+      // Don't wipe Logs by default — can be useful for debugging; caches only
+    }
+
+    // 2) All known heavy apps that are currently quit
+    for group in knownQuitCacheGroups where !group.processNames.contains(where: isProcessRunning) {
+      targets.append(contentsOf: group.paths())
+    }
+
+    // Dedupe while preserving order
+    var seen = Set<String>()
+    targets = targets.filter { seen.insert($0).inserted }
+
     for path in targets {
       if Date() >= deadline { break }
       guard FileManager.default.fileExists(atPath: path) else { continue }
       let sizeBefore = quickSize(path)
+      guard sizeBefore > 64 * 1024 else { continue } // skip tiny/empty
       let note = clearDirectoryContents(path, seconds: max(2, deadline.timeIntervalSinceNow))
       if note.contains("cleared"), !note.hasPrefix("empty") {
         cleared += 1
@@ -381,12 +402,77 @@ enum AppCleaner {
     let after = volumeFreeBytes()
     let gained = after > before ? Int64(after - before) : max(0, bytesHint)
     if cleared == 0 {
-      return (0, L("chromeCacheNone"))
+      return (0, L("appCacheNone"))
     }
     return (
       gained,
-      String(format: L("chromeCacheDone"), cleared, AppDelegate.formatBytes(gained))
+      String(format: L("appCacheDone"), cleared, AppDelegate.formatBytes(gained))
     )
+  }
+
+  private struct QuitCacheGroup {
+    let processNames: [String]
+    let paths: () -> [String]
+  }
+
+  /// Browsers + common multi‑GB cache apps. Only cleared when process is not running.
+  private static var knownQuitCacheGroups: [QuitCacheGroup] {
+    [
+      QuitCacheGroup(processNames: ["Google Chrome"], paths: chromeDiskCachePaths),
+      QuitCacheGroup(processNames: ["Microsoft Edge"], paths: {
+        [p("Library", "Caches", "com.microsoft.edgemac"),
+         p("Library", "Caches", "Microsoft Edge")]
+          + chromiumProfileCachePaths(
+            supportRoot: p("Library", "Application Support", "Microsoft Edge")
+          )
+      }),
+      QuitCacheGroup(processNames: ["Brave Browser"], paths: {
+        [p("Library", "Caches", "BraveSoftware", "Brave-Browser")]
+          + chromiumProfileCachePaths(
+            supportRoot: p("Library", "Application Support", "BraveSoftware", "Brave-Browser")
+          )
+      }),
+      QuitCacheGroup(processNames: ["Arc"], paths: {
+        [p("Library", "Caches", "company.thebrowser.Browser")]
+      }),
+      QuitCacheGroup(processNames: ["Firefox"], paths: {
+        [p("Library", "Caches", "Firefox", "Profiles")]
+          + firefoxDiskCachePaths()
+      }),
+      QuitCacheGroup(processNames: ["Safari"], paths: {
+        [
+          p("Library", "Caches", "com.apple.Safari"),
+          p("Library", "Caches", "com.apple.WebKit.WebContent"),
+          p("Library", "Containers", "com.apple.Safari", "Data", "Library", "Caches"),
+        ]
+      }),
+      QuitCacheGroup(processNames: ["Slack"], paths: {
+        [p("Library", "Caches", "com.tinyspeck.slackmacgap"),
+         p("Library", "Application Support", "Slack", "Cache"),
+         p("Library", "Application Support", "Slack", "Code Cache"),
+         p("Library", "Application Support", "Slack", "GPUCache")]
+      }),
+      QuitCacheGroup(processNames: ["Discord"], paths: {
+        [p("Library", "Caches", "com.hnc.Discord"),
+         p("Library", "Application Support", "discord", "Cache"),
+         p("Library", "Application Support", "discord", "Code Cache"),
+         p("Library", "Application Support", "discord", "GPUCache")]
+      }),
+      QuitCacheGroup(processNames: ["Lark", "Feishu", "LarkShell"], paths: {
+        [p("Library", "Caches", "com.electron.lark"),
+         p("Library", "Caches", "com.larksuite.lark"),
+         p("Library", "Application Support", "LarkShell", "Cache"),
+         p("Library", "Application Support", "LarkShell", "Code Cache"),
+         p("Library", "Application Support", "LarkShell", "GPUCache")]
+      }),
+      QuitCacheGroup(processNames: ["WeChat", "微信"], paths: {
+        [p("Library", "Containers", "com.tencent.xinWeChat", "Data", "Library", "Caches")]
+      }),
+      QuitCacheGroup(processNames: ["steam_osx", "Steam"], paths: {
+        [p("Library", "Caches", "com.valvesoftware.steam"),
+         p("Library", "Application Support", "Steam", "appcache")]
+      }),
+    ]
   }
 
   private static func isProcessRunning(_ name: String) -> Bool {
@@ -409,6 +495,10 @@ enum AppCleaner {
     return p.terminationStatus == 0
   }
 
+  private static func bundleStillRunning(_ bundleId: String) -> Bool {
+    !NSRunningApplication.runningApplications(withBundleIdentifier: bundleId).isEmpty
+  }
+
   /// Safe-to-wipe Chrome cache dirs (not Cookies / Login Data / Local Storage).
   private static func chromeDiskCachePaths() -> [String] {
     var paths = [
@@ -419,19 +509,43 @@ enum AppCleaner {
       p("Library", "Application Support", "Google", "Chrome", "Component Crx Cache"),
       p("Library", "Application Support", "Google", "Chrome", "Crashpad", "completed"),
     ]
-    let support = p("Library", "Application Support", "Google", "Chrome")
+    paths += chromiumProfileCachePaths(
+      supportRoot: p("Library", "Application Support", "Google", "Chrome")
+    )
+    return paths
+  }
+
+  private static func chromiumProfileCachePaths(supportRoot: String) -> [String] {
     let leaves = [
       "Cache", "Code Cache", "GPUCache", "DawnCache",
       "Service Worker/CacheStorage", "Service Worker/ScriptCache",
     ]
-    if let names = try? FileManager.default.contentsOfDirectory(atPath: support) {
-      for name in names {
-        let looks = name == "Default" || name.hasPrefix("Profile") || name.contains("Profile")
-        guard looks else { continue }
-        let profile = (support as NSString).appendingPathComponent(name)
-        for leaf in leaves {
-          paths.append((profile as NSString).appendingPathComponent(leaf))
-        }
+    var paths: [String] = []
+    for leaf in ["GrShaderCache", "GraphiteDawnCache", "ShaderCache", "Component Crx Cache"] {
+      paths.append((supportRoot as NSString).appendingPathComponent(leaf))
+    }
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: supportRoot) else {
+      return paths
+    }
+    for name in names {
+      let looks = name == "Default" || name.hasPrefix("Profile") || name.contains("Profile")
+      guard looks else { continue }
+      let profile = (supportRoot as NSString).appendingPathComponent(name)
+      for leaf in leaves {
+        paths.append((profile as NSString).appendingPathComponent(leaf))
+      }
+    }
+    return paths
+  }
+
+  private static func firefoxDiskCachePaths() -> [String] {
+    let root = p("Library", "Application Support", "Firefox", "Profiles")
+    guard let names = try? FileManager.default.contentsOfDirectory(atPath: root) else { return [] }
+    var paths: [String] = []
+    for name in names {
+      let profile = (root as NSString).appendingPathComponent(name)
+      for leaf in ["cache2", "startupCache", "OfflineCache"] {
+        paths.append((profile as NSString).appendingPathComponent(leaf))
       }
     }
     return paths
