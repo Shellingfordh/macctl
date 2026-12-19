@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 
@@ -320,81 +321,57 @@ enum MetricsSampler {
   }
 }
 
-/// After Chrome (etc.) quits, wait a bit then soft-reclaim inactive/compressed cache.
+/// After any app quits, wait briefly then soft-reclaim inactive/compressed cache.
 enum MemoryReclaimWatcher {
-  private static var timer: Timer?
-  private static var chromeWasRunning = false
-  private static var chromeQuitAt: Date?
+  private static var observer: NSObjectProtocol?
+  private static var pending: DispatchWorkItem?
   private static var lastReclaimAt: Date?
-  /// Wait after Chrome exits before reclaiming.
-  private static let quitGrace: TimeInterval = 45
-  private static let reclaimCooldown: TimeInterval = 180
+  /// Debounce: reclaim once, 15s after the latest app quit.
+  private static let quitGrace: TimeInterval = 15
+  private static let reclaimCooldown: TimeInterval = 60
 
   static func start() {
     stop()
-    let t = Timer(timeInterval: 20, repeats: true) { _ in
-      DispatchQueue.global(qos: .utility).async { tick() }
+    observer = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didTerminateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { note in
+      let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      // Ignore ourselves
+      if let id = app?.bundleIdentifier, id == Bundle.main.bundleIdentifier { return }
+      scheduleAfterAppQuit()
     }
-    t.tolerance = 8
-    RunLoop.main.add(t, forMode: .default)
-    timer = t
-    DispatchQueue.global(qos: .utility).async { tick() }
   }
 
   static func stop() {
-    timer?.invalidate()
-    timer = nil
+    pending?.cancel()
+    pending = nil
+    if let observer {
+      NSWorkspace.shared.notificationCenter.removeObserver(observer)
+      self.observer = nil
+    }
   }
 
-  private static func chromeRunning() -> Bool {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-    p.arguments = ["-x", "Google Chrome"]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    do {
-      try p.run()
-    } catch {
-      return false
-    }
-    let g = DispatchGroup()
-    g.enter()
-    DispatchQueue.global(qos: .utility).async {
-      p.waitUntilExit()
-      g.leave()
-    }
-    if g.wait(timeout: .now() + 1) == .timedOut {
-      p.terminate()
-      return false
-    }
-    return p.terminationStatus == 0
-  }
-
-  private static func tick() {
-    let running = chromeRunning()
-    if running {
-      chromeWasRunning = true
-      chromeQuitAt = nil
-      return
-    }
-    guard chromeWasRunning else { return }
-    if chromeQuitAt == nil {
-      chromeQuitAt = Date()
-      // Immediate display refresh so available RAM updates as soon as Chrome is gone
+  private static func scheduleAfterAppQuit() {
+    // Refresh available-RAM number immediately
+    NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
+    pending?.cancel()
+    let work = DispatchWorkItem {
+      if let last = lastReclaimAt, Date().timeIntervalSince(last) < reclaimCooldown {
+        DispatchQueue.main.async {
+          NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
+        }
+        return
+      }
+      lastReclaimAt = Date()
+      _ = MetricsSampler.softReclaimCache(seconds: 2)
       DispatchQueue.main.async {
         NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
       }
-      return
     }
-    guard let quitAt = chromeQuitAt, Date().timeIntervalSince(quitAt) >= quitGrace else { return }
-    if let last = lastReclaimAt, Date().timeIntervalSince(last) < reclaimCooldown { return }
-    chromeWasRunning = false
-    chromeQuitAt = nil
-    lastReclaimAt = Date()
-    _ = MetricsSampler.softReclaimCache(seconds: 2)
-    DispatchQueue.main.async {
-      NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
-    }
+    pending = work
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + quitGrace, execute: work)
   }
 }
 
