@@ -569,26 +569,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   /// Detached relaunch so Privacy Settings “Quit & Reopen” brings the menu bar back.
-  /// Must survive our process dying (nohup + background) — plain Process children get SIGHUP.
+  /// Write a temp script + nohup so children survive our SIGHUP on terminate.
   private static func scheduleRelaunch(bundlePath: String) {
-    let primary = bundlePath.hasSuffix(".app") ? bundlePath : "/Applications/MacctlMenu.app"
-    let fallback = "/Applications/MacctlMenu.app"
-    let p1 = primary.replacingOccurrences(of: "'", with: "'\\''")
-    let p2 = fallback.replacingOccurrences(of: "'", with: "'\\''")
-    // nohup + trailing & so sleep/open outlive MacctlMenu termination
-    let script = """
-    /usr/bin/nohup /bin/bash -c 'sleep 1.6; /usr/bin/open -a "\(p1)" >/dev/null 2>&1; sleep 1.2; /usr/bin/pgrep -x MacctlMenu >/dev/null || /usr/bin/open -a "\(p2)"' >/tmp/macctl-relaunch.log 2>&1 &
+    let app: String = {
+      if bundlePath.hasSuffix(".app"), FileManager.default.fileExists(atPath: bundlePath) {
+        return bundlePath
+      }
+      return "/Applications/MacctlMenu.app"
+    }()
+    let scriptPath = NSTemporaryDirectory() + "macctl-relaunch.sh"
+    let body = """
+    #!/bin/bash
+    sleep 1.6
+    /usr/bin/open -a "\(app)"
+    sleep 1.5
+    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+      /usr/bin/open -a "/Applications/MacctlMenu.app"
+    fi
     """
+    try? body.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes(
+      [.posixPermissions: 0o755],
+      ofItemAtPath: scriptPath
+    )
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-    proc.arguments = ["-c", script]
+    proc.arguments = [
+      "-c",
+      "/usr/bin/nohup /bin/bash \(shellEscape(scriptPath)) >/tmp/macctl-relaunch.log 2>&1 &",
+    ]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
-    do {
-      try proc.run()
-    } catch {
-      // ignore
-    }
+    try? proc.run()
+  }
+
+  private static func shellEscape(_ s: String) -> String {
+    "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
   }
 
   func menuWillOpen(_ menu: NSMenu) {
