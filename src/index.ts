@@ -20,7 +20,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.3.5');
+  .version('0.3.6');
 
 program
   .command('clean', { isDefault: true })
@@ -132,13 +132,14 @@ program
 
 program
   .command('chrome-limit')
-  .description('Chrome Memory Limit (default ON · adjustable renderer cap)')
+  .description('Chrome Memory Limit (default ON · GB budget + renderer cap)')
   .option('--on', 'enable (default)')
   .option('--off', 'disable')
   .option('--open', 'launch Chrome with limits')
   .option('--status', 'show status')
+  .option('--gb <n>', 'memory budget GB: 2|3|4|6|8')
   .option('--renderers <n>', 'cap renderers: 2|3|4|6|8')
-  .option('--limit <n>', 'alias for --renderers')
+  .option('--limit <n>', 'alias for --gb')
   .action(async (opts) => { await runChromeLimit(opts); });
 
 program

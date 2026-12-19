@@ -558,9 +558,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
     menu.addItem(.separator())
-    // One row: hover/pull right → enable + size choices + open
+    // One row: hover/pull right → enable + GB + renderers + open
     chromeLimitItem = NSMenuItem(
-      title: String(format: L("chromeLimit.toggleFmt"), ChromeMemoryLimit.rendererLimit),
+      title: String(format: L("chromeLimit.toggleFmt"), ChromeMemoryLimit.limitGB),
       action: nil,
       keyEquivalent: ""
     )
@@ -576,6 +576,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     enableItem.state = ChromeMemoryLimit.isEnabled ? .on : .off
     chromeSub.addItem(enableItem)
     chromeSub.addItem(.separator())
+    let gbHeader = NSMenuItem(title: L("chromeLimit.gbHeader"), action: nil, keyEquivalent: "")
+    gbHeader.isEnabled = false
+    chromeSub.addItem(gbHeader)
+    for n in ChromeMemoryLimit.gbChoices {
+      let mi = NSMenuItem(
+        title: String(format: L("chromeLimit.gbItem"), n),
+        action: #selector(setChromeLimitGB(_:)),
+        keyEquivalent: ""
+      )
+      mi.target = self
+      mi.tag = n
+      mi.state = (n == ChromeMemoryLimit.limitGB) ? .on : .off
+      mi.isEnabled = ChromeMemoryLimit.isEnabled
+      chromeSub.addItem(mi)
+    }
+    chromeSub.addItem(.separator())
+    let rendHeader = NSMenuItem(title: L("chromeLimit.rendererHeader"), action: nil, keyEquivalent: "")
+    rendHeader.isEnabled = false
+    chromeSub.addItem(rendHeader)
     for n in ChromeMemoryLimit.rendererChoices {
       let mi = NSMenuItem(
         title: String(format: L("chromeLimit.rendererItem"), n),
@@ -735,22 +754,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     rebuildMenu()
   }
 
+  @objc private func setChromeLimitGB(_ sender: NSMenuItem) {
+    let n = sender.tag
+    guard ChromeMemoryLimit.gbChoices.contains(n) else { return }
+    ChromeMemoryLimit.limitGB = n
+    rebuildMenu()
+    applyChromeLimitNow()
+  }
+
   @objc private func setChromeRendererLimit(_ sender: NSMenuItem) {
     let n = sender.tag
     guard ChromeMemoryLimit.rendererChoices.contains(n) else { return }
     ChromeMemoryLimit.rendererLimit = n
     rebuildMenu()
-    // Apply immediately if Chrome is already running under the limit flags
-    if ChromeMemoryLimit.isEnabled {
-      setBusy(true)
-      statusItem.button?.title = " " + L("chromeLimit.opening")
-      DispatchQueue.global(qos: .userInitiated).async {
-        let msg = ChromeMemoryLimit.openChromeLimited()
-        DispatchQueue.main.async {
-          self.setBusy(false)
-          self.statusItem.button?.toolTip = msg
-          self.refreshMetricsAsync(heavy: false, force: true)
-        }
+    applyChromeLimitNow()
+  }
+
+  private func applyChromeLimitNow() {
+    guard ChromeMemoryLimit.isEnabled else { return }
+    setBusy(true)
+    statusItem.button?.title = " " + L("chromeLimit.opening")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let msg = ChromeMemoryLimit.openChromeLimited()
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        self.statusItem.button?.toolTip = msg
+        self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
   }

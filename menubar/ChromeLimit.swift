@@ -5,9 +5,11 @@ import Foundation
  Chrome Memory Limit — owned by MacctlMenu only (default ON).
 
  No third-party menu-bar icon. Caps Chrome via:
- 1. `--renderer-process-limit` on cold start
- 2. Chrome Memory Saver (Local State) at Maximum
- 3. Watchdog: Dock launches without flags get relaunched with the cap
+ 1. User-facing **GB budget** (`limitGB`) + watchdog RSS enforce
+ 2. `--renderer-process-limit` + V8 heap flags on cold start
+ 3. Chrome Memory Saver (Local State) at Maximum
+ 4. Watchdog: Dock launches without flags get relaunched with the cap;
+    sustained over-GB footprint also triggers a capped relaunch
  */
 enum ChromeMemoryLimit {
   private static let enabledKey = "macctl.chromeMemoryLimit.enabled"
@@ -17,6 +19,8 @@ enum ChromeMemoryLimit {
   private static var watchdog: Timer?
   private static var lastEnforceAt: Date?
   private static let enforceCooldown: TimeInterval = 45
+  private static let rssEnforceCooldown: TimeInterval = 90
+  private static var lastRssEnforceAt: Date?
 
   static func registerDefaults() {
     UserDefaults.standard.register(defaults: [
@@ -50,7 +54,9 @@ enum ChromeMemoryLimit {
     set { UserDefaults.standard.set(max(1, min(8, newValue)), forKey: rendererKey) }
   }
 
-  /// Presets shown in the menubar submenu (lower = less RAM, tighter).
+  /// GB presets in the menubar submenu.
+  static let gbChoices: [Int] = [2, 3, 4, 6, 8]
+  /// Renderer presets (independent of GB).
   static let rendererChoices: [Int] = [2, 3, 4, 6, 8]
 
   private static var chromeApp: String { "/Applications/Google Chrome.app" }
@@ -143,6 +149,29 @@ enum ChromeMemoryLimit {
     return false
   }
 
+  /// Sum RSS of Google Chrome + helpers (MB). `ps` rss is KB.
+  static func chromeTotalRSSMB() -> Int {
+    let r = run("/bin/ps", ["-axo", "rss,comm"], timeout: 5)
+    var kb = 0
+    for line in r.out.split(separator: "\n") {
+      let parts = line.split(whereSeparator: { $0.isWhitespace })
+      guard parts.count >= 2, let rss = Int(parts[0]) else { continue }
+      let comm = parts.dropFirst().joined(separator: " ")
+      if comm.contains("Google Chrome") {
+        kb += rss
+      }
+    }
+    return kb / 1024
+  }
+
+  /// Per-renderer V8 old-space (MB), derived from the GB budget.
+  private static func v8HeapMB() -> Int {
+    let budgetMB = limitGB * 1024
+    // Leave ~40% for browser/GPU/network; split the rest across renderers.
+    let share = Int(Double(budgetMB) * 0.55) / max(1, rendererLimit)
+    return max(256, min(1536, share))
+  }
+
   private static func startWatchdog() {
     stopWatchdog()
     let t = Timer(timeInterval: 20, repeats: true) { _ in
@@ -166,15 +195,29 @@ enum ChromeMemoryLimit {
       stopRamLimiter()
     }
     guard isChromeRunning() else { return }
-    guard !chromeHasLimitFlags() else { return }
-    if let last = lastEnforceAt, Date().timeIntervalSince(last) < enforceCooldown { return }
+
+    if !chromeHasLimitFlags() {
+      if let last = lastEnforceAt, Date().timeIntervalSince(last) < enforceCooldown { return }
+      lastEnforceAt = Date()
+      DispatchQueue.global(qos: .userInitiated).async {
+        _ = openChromeLimited()
+      }
+      return
+    }
+
+    // Soft GB enforce: sustained overshoot → capped relaunch
+    let rss = chromeTotalRSSMB()
+    let capMB = limitGB * 1024
+    guard rss > Int(Double(capMB) * 1.15) else { return }
+    if let last = lastRssEnforceAt, Date().timeIntervalSince(last) < rssEnforceCooldown { return }
+    lastRssEnforceAt = Date()
     lastEnforceAt = Date()
     DispatchQueue.global(qos: .userInitiated).async {
       _ = openChromeLimited()
     }
   }
 
-  /// Quit Chrome (if needed) and open with renderer cap. No AppleScript, no extra icons.
+  /// Quit Chrome (if needed) and open with GB + renderer caps. No AppleScript, no extra icons.
   @discardableResult
   static func openChromeLimited() -> String {
     registerDefaults()
@@ -200,26 +243,28 @@ enum ChromeMemoryLimit {
       }
     }
     applyChromeLocalStateTweaks()
-    let r = run(
-      "/usr/bin/open",
-      [
-        "-na", "Google Chrome",
-        "--args",
-        "--renderer-process-limit=\(rendererLimit)",
-      ],
-      timeout: 8
-    )
+    var args = [
+      "-na", "Google Chrome",
+      "--args",
+      "--renderer-process-limit=\(rendererLimit)",
+      "--js-flags=--max-old-space-size=\(v8HeapMB())",
+    ]
+    if limitGB <= 3 {
+      args.append("--enable-low-end-device-mode")
+    }
+    let r = run("/usr/bin/open", args, timeout: 8)
     if r.status != 0 {
       return r.out.isEmpty ? L("chromeLimit.openFailed") : r.out
     }
-    return String(format: L("chromeLimit.opened"), rendererLimit)
+    return String(format: L("chromeLimit.opened"), limitGB, rendererLimit)
   }
 
   static func statusSummary() -> String {
     registerDefaults()
     let on = isEnabled ? L("chromeLimit.on") : L("chromeLimit.off")
     let flags = chromeHasLimitFlags() ? "flags ✓" : (isChromeRunning() ? "flags ✗" : "chrome off")
-    return "\(on) · renderers ≤ \(rendererLimit) · \(flags)"
+    let rss = isChromeRunning() ? "\(chromeTotalRSSMB())MB" : "—"
+    return "\(on) · ≤\(limitGB)GB · renderers ≤ \(rendererLimit) · rss \(rss) · \(flags)"
   }
 
   private struct CmdResult {

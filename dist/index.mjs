@@ -3810,8 +3810,16 @@ function runUpdate() {
 // src/commands/chrome-limit.ts
 const PREF_DOMAIN = "com.shellingfordh.macctl.menubar";
 const ENABLED_KEY = "macctl.chromeMemoryLimit.enabled";
+const GB_KEY = "macctl.chromeMemoryLimit.limitGB";
 const RENDERER_KEY = "macctl.chromeMemoryLimit.rendererLimit";
-const CHOICES = [
+const GB_CHOICES = [
+	2,
+	3,
+	4,
+	6,
+	8
+];
+const RENDERER_CHOICES = [
 	2,
 	3,
 	4,
@@ -3856,7 +3864,11 @@ function udSet(key, value) {
 		String(value)
 	]);
 }
-function openLimitedChrome(renderer) {
+function v8HeapMB(gb, renderers) {
+	const share = Math.floor(gb * 1024 * .55 / Math.max(1, renderers));
+	return Math.max(256, Math.min(1536, share));
+}
+function openLimitedChrome(gb, renderer) {
 	if (spawnSync("pgrep", ["-x", "Google Chrome"]).status === 0) {
 		spawnSync("killall", ["Google Chrome"], { stdio: "ignore" });
 		for (let i = 0; i < 20; i++) {
@@ -3864,20 +3876,33 @@ function openLimitedChrome(renderer) {
 			spawnSync("sleep", ["0.25"]);
 		}
 	}
-	spawnSync("open", [
+	const args = [
 		"-na",
 		"Google Chrome",
 		"--args",
-		`--renderer-process-limit=${renderer}`
-	], { stdio: "inherit" });
+		`--renderer-process-limit=${renderer}`,
+		`--js-flags=--max-old-space-size=${v8HeapMB(gb, renderer)}`
+	];
+	if (gb <= 3) args.push("--enable-low-end-device-mode");
+	spawnSync("open", args, { stdio: "inherit" });
 }
 async function runChromeLimit(opts) {
-	const sizeRaw = opts.renderers ?? opts.limit;
-	const wantStatus = opts.status || !opts.on && !opts.off && !opts.open && !sizeRaw;
-	if (sizeRaw) {
-		const n = parseInt(sizeRaw, 10);
-		if (!CHOICES.includes(n)) {
-			console.error(chalk.red(`renderers must be one of: ${CHOICES.join(", ")}`));
+	const gbRaw = opts.gb ?? opts.limit;
+	const wantStatus = opts.status || !opts.on && !opts.off && !opts.open && !gbRaw && !opts.renderers;
+	if (gbRaw) {
+		const n = parseInt(gbRaw, 10);
+		if (!GB_CHOICES.includes(n)) {
+			console.error(chalk.red(`gb must be one of: ${GB_CHOICES.join(", ")}`));
+			process.exitCode = 1;
+			return;
+		}
+		udSet(GB_KEY, n);
+		console.log(chalk.green(`Chrome memory budget → ≤ ${n} GB`));
+	}
+	if (opts.renderers) {
+		const n = parseInt(opts.renderers, 10);
+		if (!RENDERER_CHOICES.includes(n)) {
+			console.error(chalk.red(`renderers must be one of: ${RENDERER_CHOICES.join(", ")}`));
 			process.exitCode = 1;
 			return;
 		}
@@ -3886,6 +3911,7 @@ async function runChromeLimit(opts) {
 	}
 	if (opts.on) {
 		udSet(ENABLED_KEY, true);
+		if (!udGetInt(GB_KEY, 0)) udSet(GB_KEY, 3);
 		if (!udGetInt(RENDERER_KEY, 0)) udSet(RENDERER_KEY, 3);
 		console.log(chalk.green("Chrome Memory Limit: ON"));
 	}
@@ -3899,26 +3925,29 @@ async function runChromeLimit(opts) {
 			spawnSync("open", ["-a", "Google Chrome"]);
 			return;
 		}
-		openLimitedChrome(udGetInt(RENDERER_KEY, 3));
+		openLimitedChrome(udGetInt(GB_KEY, 3), udGetInt(RENDERER_KEY, 3));
 	}
 	if (wantStatus) {
 		const on = udGetBool(ENABLED_KEY, true);
+		const gb = udGetInt(GB_KEY, 3);
 		const rend = udGetInt(RENDERER_KEY, 3);
 		console.log();
 		console.log(chalk.bold("Chrome Memory Limit"));
 		console.log(chalk.dim("─".repeat(40)));
 		console.log(`Enabled:   ${on ? chalk.green("yes") : chalk.yellow("no")}`);
-		console.log(`Renderers: ≤ ${rend}  (choices: ${CHOICES.join(", ")})`);
+		console.log(`Budget:    ≤ ${gb} GB  (choices: ${GB_CHOICES.join(", ")})`);
+		console.log(`Renderers: ≤ ${rend}  (choices: ${RENDERER_CHOICES.join(", ")})`);
 		console.log();
+		console.log(chalk.dim("macctl chrome-limit --gb 3"));
 		console.log(chalk.dim("macctl chrome-limit --renderers 2"));
 		console.log(chalk.dim("macctl chrome-limit --open"));
-		console.log(chalk.dim("MacctlMenu → 渲染进程上限…"));
+		console.log(chalk.dim("MacctlMenu → Chrome 内存限制 → 内存上限 / 渲染进程"));
 		console.log();
 	}
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.5");
+program.name("macctl").description(t("cli.description")).version("0.3.6");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -3965,7 +3994,7 @@ program.command("menubar").alias("gui").description(t("cmd.menubar")).option("--
 program.command("update").description(t("cmd.update")).action(() => {
 	runUpdate();
 });
-program.command("chrome-limit").description("Chrome Memory Limit (default ON · adjustable renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--renderers <n>", "cap renderers: 2|3|4|6|8").option("--limit <n>", "alias for --renderers").action(async (opts) => {
+program.command("chrome-limit").description("Chrome Memory Limit (default ON · adjustable renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--gb <n>", "memory budget GB: 2|3|4|6|8").option("--renderers <n>", "cap renderers: 2|3|4|6|8").option("--limit <n>", "alias for --gb").action(async (opts) => {
 	await runChromeLimit(opts);
 });
 program.command("doctor").description(t("cmd.doctor")).action(() => {
