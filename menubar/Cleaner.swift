@@ -8,6 +8,8 @@ import Foundation
  */
 enum FullDiskAccess {
   /// Live check (not cleared on relaunch). Uses FDA-gated paths under ~/Library.
+  /// Ad-hoc rebuilds change CDHash — System Settings may still show ON while access fails;
+  /// caller should prompt to toggle MacctlMenu off/on (or re-add via +).
   static func isGranted() -> Bool {
     let home = NSHomeDirectory()
     let probes = [
@@ -18,19 +20,21 @@ enum FullDiskAccess {
       home + "/Library/PersonalizationPortrait",
     ]
     let fm = FileManager.default
+    var sawProtected = false
     for path in probes {
       var isDir: ObjCBool = false
       guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
+      sawProtected = true
       if isDir.boolValue {
         if (try? fm.contentsOfDirectory(atPath: path)) != nil { return true }
-        return false
+        continue // try other probes — do not fail on the first gated folder
       }
       if fm.isReadableFile(atPath: path) { return true }
       if (try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])) != nil {
         return true
       }
-      return false
     }
+    if sawProtected { return false }
     // No probe files on this Mac — treat Downloads+Documents both readable as enough
     let dl = home + "/Downloads"
     let doc = home + "/Documents"
