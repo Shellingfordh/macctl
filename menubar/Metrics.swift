@@ -10,14 +10,19 @@ enum MetricsSampler {
   private static var cached: LiveMetrics?
 
   /// Soft TTL: skip re-sample if fresher than this (menu spam / timer overlap).
-  static let minInterval: TimeInterval = 8
-  /// Background bar refresh — intentionally slow for energy.
-  static let barInterval: TimeInterval = 120
+  static let minInterval: TimeInterval = 6
+  /// Background bar refresh — keep available-RAM number honest without waking often.
+  static let barInterval: TimeInterval = 45
 
   struct LiveMetrics {
+    /// Occupied % = (total − available) / total. Available includes inactive cache.
     var ramPercent: Double
+    /// Available % of total — what the status-bar title uses.
+    var ramAvailablePercent: Double
     var ramUsed: UInt64
     var ramTotal: UInt64
+    /// free + inactive + speculative + purgeable (= truly usable under pressure)
+    var ramAvailable: UInt64
     var pressure: String
     var swapUsed: UInt64
     var swapTotal: UInt64
@@ -86,11 +91,14 @@ enum MetricsSampler {
       }
     }
     let usedPct = mem.total > 0 ? round1(Double(mem.used) / Double(mem.total) * 100) : 0
+    let availPct = mem.total > 0 ? round1(Double(mem.available) / Double(mem.total) * 100) : 0
     let diskPct = disk.total > 0 ? round1(Double(disk.used) / Double(disk.total) * 100) : 0
     return LiveMetrics(
       ramPercent: usedPct,
+      ramAvailablePercent: availPct,
       ramUsed: mem.used,
       ramTotal: mem.total,
+      ramAvailable: mem.available,
       pressure: pressureLevel(),
       swapUsed: swap.used,
       swapTotal: swap.total,
@@ -109,7 +117,8 @@ enum MetricsSampler {
 
   // MARK: - Memory (mach)
 
-  private static func memory() -> (used: UInt64, total: UInt64) {
+  /// used = total − available; available includes inactive cache (reclaimable after apps quit).
+  private static func memory() -> (used: UInt64, available: UInt64, total: UInt64) {
     let total = ProcessInfo.processInfo.physicalMemory
     var stats = vm_statistics64()
     var count = mach_msg_type_number_t(
@@ -120,10 +129,41 @@ enum MetricsSampler {
         host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
       }
     }
-    guard kr == KERN_SUCCESS else { return (0, total) }
+    guard kr == KERN_SUCCESS else { return (0, 0, total) }
     let page = UInt64(vm_kernel_page_size)
-    let used = (UInt64(stats.active_count) + UInt64(stats.wire_count) + UInt64(stats.compressor_page_count)) * page
-    return (min(used, total), total)
+    let available = (
+      UInt64(stats.free_count)
+        + UInt64(stats.inactive_count)
+        + UInt64(stats.speculative_count)
+        + UInt64(stats.purgeable_count)
+    ) * page
+    let cappedAvail = min(available, total)
+    let used = total > cappedAvail ? total - cappedAvail : 0
+    return (used, cappedAvail, total)
+  }
+
+  /// Soft reclaim after apps quit: briefly allocate+touch RAM to push inactive/compressed
+  /// pages toward free, then release. No sudo / AppleScript.
+  @discardableResult
+  static func softReclaimCache(seconds: Int = 2) -> String {
+    let total = ProcessInfo.processInfo.physicalMemory
+    // Light: ~12% of RAM, max 800 MB — nudge caches without thrashing an 8GB machine.
+    let budget = min(UInt64(800_000_000), total * 12 / 100)
+    let chunk = 4 * 1024 * 1024
+    var ptrs: [UnsafeMutableRawPointer] = []
+    ptrs.reserveCapacity(Int(budget / UInt64(chunk)) + 1)
+    var got: UInt64 = 0
+    while got + UInt64(chunk) <= budget {
+      guard let p = malloc(chunk) else { break }
+      memset(p, 1, 4096) // touch first page of each chunk (lighter than full memset)
+      ptrs.append(p)
+      got += UInt64(chunk)
+    }
+    let hold = TimeInterval(max(1, min(3, seconds)))
+    Thread.sleep(forTimeInterval: hold)
+    for p in ptrs { free(p) }
+    ptrs.removeAll(keepingCapacity: false)
+    return got > 0 ? "ok" : "noop"
   }
 
   private static func pressureLevel() -> String {
@@ -278,4 +318,86 @@ enum MetricsSampler {
           let raw = Double(num) else { return nil }
     return raw / 100
   }
+}
+
+/// After Chrome (etc.) quits, wait a bit then soft-reclaim inactive/compressed cache.
+enum MemoryReclaimWatcher {
+  private static var timer: Timer?
+  private static var chromeWasRunning = false
+  private static var chromeQuitAt: Date?
+  private static var lastReclaimAt: Date?
+  /// Wait after Chrome exits before reclaiming.
+  private static let quitGrace: TimeInterval = 45
+  private static let reclaimCooldown: TimeInterval = 180
+
+  static func start() {
+    stop()
+    let t = Timer(timeInterval: 20, repeats: true) { _ in
+      DispatchQueue.global(qos: .utility).async { tick() }
+    }
+    t.tolerance = 8
+    RunLoop.main.add(t, forMode: .default)
+    timer = t
+    DispatchQueue.global(qos: .utility).async { tick() }
+  }
+
+  static func stop() {
+    timer?.invalidate()
+    timer = nil
+  }
+
+  private static func chromeRunning() -> Bool {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+    p.arguments = ["-x", "Google Chrome"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do {
+      try p.run()
+    } catch {
+      return false
+    }
+    let g = DispatchGroup()
+    g.enter()
+    DispatchQueue.global(qos: .utility).async {
+      p.waitUntilExit()
+      g.leave()
+    }
+    if g.wait(timeout: .now() + 1) == .timedOut {
+      p.terminate()
+      return false
+    }
+    return p.terminationStatus == 0
+  }
+
+  private static func tick() {
+    let running = chromeRunning()
+    if running {
+      chromeWasRunning = true
+      chromeQuitAt = nil
+      return
+    }
+    guard chromeWasRunning else { return }
+    if chromeQuitAt == nil {
+      chromeQuitAt = Date()
+      // Immediate display refresh so available RAM updates as soon as Chrome is gone
+      DispatchQueue.main.async {
+        NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
+      }
+      return
+    }
+    guard let quitAt = chromeQuitAt, Date().timeIntervalSince(quitAt) >= quitGrace else { return }
+    if let last = lastReclaimAt, Date().timeIntervalSince(last) < reclaimCooldown { return }
+    chromeWasRunning = false
+    chromeQuitAt = nil
+    lastReclaimAt = Date()
+    _ = MetricsSampler.softReclaimCache(seconds: 2)
+    DispatchQueue.main.async {
+      NotificationCenter.default.post(name: .macctlDidSoftReclaimMemory, object: nil)
+    }
+  }
+}
+
+extension Notification.Name {
+  static let macctlDidSoftReclaimMemory = Notification.Name("macctlDidSoftReclaimMemory")
 }

@@ -505,8 +505,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     DispatchQueue.global(qos: .utility).async {
       _ = Self.ensureEngine()
     }
-    // Chrome Memory Limit — default ON (RAM Limiter + renderer cap)
+    // Chrome Memory Limit — default ON (cold-start flags only)
     ChromeMemoryLimit.applyOnLaunchIfEnabled()
+    // After Chrome quits for a while, soft-reclaim inactive/compressed RAM
+    MemoryReclaimWatcher.start()
+    NotificationCenter.default.addObserver(
+      self,
+      selector: #selector(onSoftReclaim),
+      name: .macctlDidSoftReclaimMemory,
+      object: nil
+    )
     // Auto-update from GitHub Releases (silent; relaunches if newer)
     DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
       AutoUpdater.checkInBackground(force: false)
@@ -516,6 +524,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   @objc private func onWake() {
     refreshMetricsAsync(heavy: false, force: true)
     AutoUpdater.checkInBackground(force: false)
+  }
+
+  @objc private func onSoftReclaim() {
+    refreshMetricsAsync(heavy: false, force: true)
   }
 
   func menuWillOpen(_ menu: NSMenu) {
@@ -573,6 +585,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(item(L("purgeable"), #selector(runPurgeable), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
+    menu.addItem(item(L("reclaimMemory"), #selector(runReclaimMemory), enabled: !busy, symbol: "memorychip"))
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
@@ -671,8 +684,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     lines.append(String(
       format: L("monRam"),
-      fmt1(m.ramPercent),
-      "\(MetricsSampler.formatBytes(m.ramUsed)) / \(MetricsSampler.formatBytes(m.ramTotal))"
+      MetricsSampler.formatBytes(m.ramAvailable),
+      fmt1(m.ramAvailablePercent),
+      MetricsSampler.formatBytes(m.ramUsed),
+      MetricsSampler.formatBytes(m.ramTotal)
     ))
     lines.append(String(format: L("monPressure"), L("pressure.\(m.pressure)")))
     lines.append(String(
@@ -692,8 +707,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     guard updateBar, !menuIsOpen else { return }
     guard let m = MetricsSampler.current else { return }
-    let bar = String(format: " %.0f%% · %@", m.ramPercent, MetricsSampler.formatBytes(m.diskFree))
+    // Status bar = actual available RAM (free+inactive+speculative+purgeable), not "used %".
+    let bar = String(
+      format: " %@ · %@",
+      MetricsSampler.formatBytes(m.ramAvailable),
+      MetricsSampler.formatBytes(m.diskFree)
+    )
     statusItem.button?.title = bar
+    statusItem.button?.toolTip = String(
+      format: L("barTooltip"),
+      MetricsSampler.formatBytes(m.ramAvailable),
+      fmt1(m.ramAvailablePercent),
+      MetricsSampler.formatBytes(m.diskFree)
+    )
     statusItem.button?.imagePosition = .imageLeading
   }
 
@@ -861,6 +887,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.setBusy(false)
         self.statusItem.button?.toolTip = "macctl"
         self.alert(L("purgeableDone"), detail)
+        self.refreshMetricsAsync(heavy: false, force: true)
+      }
+    }
+  }
+
+  @objc private func runReclaimMemory() {
+    setBusy(true)
+    statusItem.button?.title = " " + L("reclaimMemoryRunning")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let before = MetricsSampler.sample(force: true, heavy: false)
+      let result = MetricsSampler.softReclaimCache(seconds: 3)
+      Thread.sleep(forTimeInterval: 0.4)
+      let after = MetricsSampler.sample(force: true, heavy: false)
+      let gained = after.ramAvailable > before.ramAvailable
+        ? after.ramAvailable - before.ramAvailable
+        : 0
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        let line = String(
+          format: L("reclaimMemoryDone"),
+          MetricsSampler.formatBytes(gained),
+          MetricsSampler.formatBytes(after.ramAvailable)
+        )
+        self.alert(L("reclaimMemory"), result == "ok" || result.hasPrefix("status") ? line : "\(line)\n\(result)")
         self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
