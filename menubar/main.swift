@@ -774,7 +774,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard ChromeMemoryLimit.gbChoices.contains(n) else { return }
     ChromeMemoryLimit.limitGB = n
     rebuildMenu()
-    applyChromeLimitNow()
+    // Prefs only — never kill/restart a running Chrome
+    statusItem.button?.toolTip = L("chromeLimit.savedNextLaunch")
   }
 
   @objc private func setChromeRendererLimit(_ sender: NSMenuItem) {
@@ -782,21 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     guard ChromeMemoryLimit.rendererChoices.contains(n) else { return }
     ChromeMemoryLimit.rendererLimit = n
     rebuildMenu()
-    applyChromeLimitNow()
-  }
-
-  private func applyChromeLimitNow() {
-    guard ChromeMemoryLimit.isEnabled else { return }
-    setBusy(true)
-    statusItem.button?.title = " " + L("chromeLimit.opening")
-    DispatchQueue.global(qos: .userInitiated).async {
-      let msg = ChromeMemoryLimit.openChromeLimited()
-      DispatchQueue.main.async {
-        self.setBusy(false)
-        self.statusItem.button?.toolTip = msg
-        self.refreshMetricsAsync(heavy: false, force: true)
-      }
-    }
+    statusItem.button?.toolTip = L("chromeLimit.savedNextLaunch")
   }
 
   @objc private func runOpenChromeLimited() {

@@ -37,22 +37,17 @@ function v8HeapMB(gb: number, renderers: number): number {
   return Math.max(256, Math.min(1536, share));
 }
 
-function openLimitedChrome(gb: number, renderer: number) {
+function openLimitedChrome(_gb: number, renderer: number) {
+  // Never kill a running Chrome — cold-start only.
   if (spawnSync('pgrep', ['-x', 'Google Chrome']).status === 0) {
-    spawnSync('killall', ['Google Chrome'], { stdio: 'ignore' });
-    for (let i = 0; i < 20; i++) {
-      if (spawnSync('pgrep', ['-x', 'Google Chrome']).status !== 0) break;
-      spawnSync('sleep', ['0.25']);
-    }
+    console.log(chalk.yellow('Chrome already running — left alone. Quit it first for a capped cold start.'));
+    return;
   }
-  const args = [
+  spawnSync('open', [
     '-na', 'Google Chrome',
     '--args',
     `--renderer-process-limit=${renderer}`,
-    `--js-flags=--max-old-space-size=${v8HeapMB(gb, renderer)}`,
-  ];
-  if (gb <= 3) args.push('--enable-low-end-device-mode');
-  spawnSync('open', args, { stdio: 'inherit' });
+  ], { stdio: 'inherit' });
 }
 
 export async function runChromeLimit(opts: {

@@ -2,25 +2,16 @@ import AppKit
 import Foundation
 
 /**
- Chrome Memory Limit — owned by MacctlMenu only (default ON).
+ Chrome Memory Limit — MacctlMenu only (default ON).
 
- No third-party menu-bar icon. Caps Chrome via:
- 1. User-facing **GB budget** (`limitGB`) + watchdog RSS enforce
- 2. `--renderer-process-limit` + V8 heap flags on cold start
- 3. Chrome Memory Saver (Local State) at Maximum
- 4. Watchdog: Dock launches without flags get relaunched with the cap;
-    sustained over-GB footprint also triggers a capped relaunch
+ Stable rule: launch Chrome with `--renderer-process-limit` when the user
+ asks (or cold-starts via “Open Chrome limited”). Never kill / restart a
+ running Chrome. No RSS watchdog. No Dock-relaunch loop.
  */
 enum ChromeMemoryLimit {
   private static let enabledKey = "macctl.chromeMemoryLimit.enabled"
   private static let limitGBKey = "macctl.chromeMemoryLimit.limitGB"
   private static let rendererKey = "macctl.chromeMemoryLimit.rendererLimit"
-
-  private static var watchdog: Timer?
-  private static var lastEnforceAt: Date?
-  private static let enforceCooldown: TimeInterval = 45
-  private static let rssEnforceCooldown: TimeInterval = 90
-  private static var lastRssEnforceAt: Date?
 
   static func registerDefaults() {
     UserDefaults.standard.register(defaults: [
@@ -54,26 +45,21 @@ enum ChromeMemoryLimit {
     set { UserDefaults.standard.set(max(1, min(8, newValue)), forKey: rendererKey) }
   }
 
-  /// GB presets in the menubar submenu.
   static let gbChoices: [Int] = [2, 3, 4, 6, 8]
-  /// Renderer presets (independent of GB).
   static let rendererChoices: [Int] = [2, 3, 4, 6, 8]
 
   private static var chromeApp: String { "/Applications/Google Chrome.app" }
 
-  /// Call on menubar launch when feature is enabled (default).
+  /// Menubar start: cleanup only. Never touches a running Chrome.
   static func applyOnLaunchIfEnabled() {
     registerDefaults()
-    removeStandaloneExtras()
-    stopRamLimiter() // never keep the purple helper icon
-    guard isEnabled else {
-      stopWatchdog()
-      return
-    }
     DispatchQueue.global(qos: .utility).async {
-      DispatchQueue.main.async { startWatchdog() }
-      if isChromeRunning() && !chromeHasLimitFlags() {
-        _ = openChromeLimited()
+      removeStandaloneExtras()
+      stopRamLimiter()
+      guard isEnabled else { return }
+      // Memory Saver prefs only when Chrome is quit (Local State is locked while running)
+      if !isChromeRunning() {
+        applyChromeLocalStateTweaks()
       }
     }
   }
@@ -83,13 +69,11 @@ enum ChromeMemoryLimit {
     if on {
       applyOnLaunchIfEnabled()
     } else {
-      stopWatchdog()
       stopRamLimiter()
       removeStandaloneExtras()
     }
   }
 
-  /// Remove legacy RAM Limiter / Dock helper / login item / purple icon process.
   static func removeStandaloneExtras() {
     let fm = FileManager.default
     let home = NSHomeDirectory()
@@ -124,9 +108,7 @@ enum ChromeMemoryLimit {
     d.setdefault('browser', {}).setdefault('hovercard', {})['memory_usage_enabled'] = True
     p.write_text(json.dumps(d, separators=(',', ':'), ensure_ascii=False), encoding='utf-8')
     """
-    if !isChromeRunning() {
-      _ = run("/usr/bin/python3", ["-c", py], timeout: 10)
-    }
+    _ = run("/usr/bin/python3", ["-c", py], timeout: 10)
   }
 
   static func stopRamLimiter() {
@@ -137,7 +119,6 @@ enum ChromeMemoryLimit {
     run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 2).status == 0
   }
 
-  /// Cheap check: only Chrome PIDs' args (never full-system `ps -ax`).
   static func chromeHasLimitFlags() -> Bool {
     let ids = run("/usr/bin/pgrep", ["-x", "Google Chrome"], timeout: 2)
     guard ids.status == 0 else { return false }
@@ -149,80 +130,10 @@ enum ChromeMemoryLimit {
     return r.out.contains("renderer-process-limit=")
   }
 
-  /// Sum RSS of Google Chrome + helpers (MB). Scoped to matching PIDs only.
-  static func chromeTotalRSSMB() -> Int {
-    let ids = run("/usr/bin/pgrep", ["-f", "Google Chrome"], timeout: 2)
-    guard ids.status == 0 else { return 0 }
-    let pids = ids.out.split(whereSeparator: { $0.isNewline || $0.isWhitespace })
-      .map(String.init)
-      .filter { !$0.isEmpty }
-    guard !pids.isEmpty else { return 0 }
-    // Cap PID list length for `ps -p`
-    let slice = pids.prefix(80).joined(separator: ",")
-    let r = run("/bin/ps", ["-o", "rss=", "-p", slice], timeout: 2)
-    var kb = 0
-    for line in r.out.split(separator: "\n") {
-      if let n = Int(line.trimmingCharacters(in: .whitespaces)) { kb += n }
-    }
-    return kb / 1024
-  }
-
-  /// Per-renderer V8 old-space (MB), derived from the GB budget.
-  private static func v8HeapMB() -> Int {
-    let budgetMB = limitGB * 1024
-    // Leave ~40% for browser/GPU/network; split the rest across renderers.
-    let share = Int(Double(budgetMB) * 0.55) / max(1, rendererLimit)
-    return max(256, min(1536, share))
-  }
-
-  private static let watchdogQueue = DispatchQueue(label: "macctl.chromeLimit.watchdog", qos: .utility)
-
-  private static func startWatchdog() {
-    stopWatchdog()
-    // .default only — never .common (menu tracking would run ps on the UI thread).
-    let t = Timer(timeInterval: 45, repeats: true) { _ in
-      watchdogQueue.async { tickWatchdog() }
-    }
-    t.tolerance = 15
-    RunLoop.main.add(t, forMode: .default)
-    watchdog = t
-    watchdogQueue.async { tickWatchdog() }
-  }
-
-  private static func stopWatchdog() {
-    watchdog?.invalidate()
-    watchdog = nil
-  }
-
-  /// Always called off the main thread.
-  private static func tickWatchdog() {
-    guard isEnabled else { return }
-    if run("/usr/bin/pgrep", ["-x", "RAMLimiter"], timeout: 1).status == 0 {
-      stopRamLimiter()
-    }
-    guard isChromeRunning() else { return }
-
-    if !chromeHasLimitFlags() {
-      if let last = lastEnforceAt, Date().timeIntervalSince(last) < enforceCooldown { return }
-      lastEnforceAt = Date()
-      _ = openChromeLimited()
-      return
-    }
-
-    let rss = chromeTotalRSSMB()
-    let capMB = limitGB * 1024
-    guard rss > Int(Double(capMB) * 1.15) else { return }
-    if let last = lastRssEnforceAt, Date().timeIntervalSince(last) < rssEnforceCooldown { return }
-    lastRssEnforceAt = Date()
-    lastEnforceAt = Date()
-    _ = openChromeLimited()
-  }
-
-  /// Quit Chrome (if needed) and open with GB + renderer caps. No AppleScript, no extra icons.
+  /// Cold-start only. Never killall. If Chrome is already up, leave it alone.
   @discardableResult
   static func openChromeLimited() -> String {
     registerDefaults()
-    lastEnforceAt = Date()
     stopRamLimiter()
     guard isEnabled else {
       NSWorkspace.shared.open(URL(fileURLWithPath: chromeApp))
@@ -233,26 +144,18 @@ enum ChromeMemoryLimit {
     }
 
     if isChromeRunning() {
-      _ = run("/usr/bin/killall", ["Google Chrome"], timeout: 5)
-      for _ in 0..<20 {
-        if !isChromeRunning() { break }
-        Thread.sleep(forTimeInterval: 0.25)
+      if chromeHasLimitFlags() {
+        return String(format: L("chromeLimit.alreadyLimited"), limitGB, rendererLimit)
       }
-      if isChromeRunning() {
-        _ = run("/usr/bin/killall", ["-9", "Google Chrome"], timeout: 3)
-        Thread.sleep(forTimeInterval: 0.3)
-      }
+      return L("chromeLimit.alreadyRunning")
     }
+
     applyChromeLocalStateTweaks()
-    var args = [
+    let args = [
       "-na", "Google Chrome",
       "--args",
       "--renderer-process-limit=\(rendererLimit)",
-      "--js-flags=--max-old-space-size=\(v8HeapMB())",
     ]
-    if limitGB <= 3 {
-      args.append("--enable-low-end-device-mode")
-    }
     let r = run("/usr/bin/open", args, timeout: 8)
     if r.status != 0 {
       return r.out.isEmpty ? L("chromeLimit.openFailed") : r.out
@@ -263,9 +166,8 @@ enum ChromeMemoryLimit {
   static func statusSummary() -> String {
     registerDefaults()
     let on = isEnabled ? L("chromeLimit.on") : L("chromeLimit.off")
-    let flags = chromeHasLimitFlags() ? "flags ✓" : (isChromeRunning() ? "flags ✗" : "chrome off")
-    let rss = isChromeRunning() ? "\(chromeTotalRSSMB())MB" : "—"
-    return "\(on) · ≤\(limitGB)GB · renderers ≤ \(rendererLimit) · rss \(rss) · \(flags)"
+    let flags = chromeHasLimitFlags() ? "flags ✓" : (isChromeRunning() ? "running (no relaunch)" : "chrome off")
+    return "\(on) · ≤\(limitGB)GB · renderers ≤ \(rendererLimit) · \(flags)"
   }
 
   private struct CmdResult {

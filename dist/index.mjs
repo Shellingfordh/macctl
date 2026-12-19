@@ -3864,27 +3864,17 @@ function udSet(key, value) {
 		String(value)
 	]);
 }
-function v8HeapMB(gb, renderers) {
-	const share = Math.floor(gb * 1024 * .55 / Math.max(1, renderers));
-	return Math.max(256, Math.min(1536, share));
-}
-function openLimitedChrome(gb, renderer) {
+function openLimitedChrome(_gb, renderer) {
 	if (spawnSync("pgrep", ["-x", "Google Chrome"]).status === 0) {
-		spawnSync("killall", ["Google Chrome"], { stdio: "ignore" });
-		for (let i = 0; i < 20; i++) {
-			if (spawnSync("pgrep", ["-x", "Google Chrome"]).status !== 0) break;
-			spawnSync("sleep", ["0.25"]);
-		}
+		console.log(chalk.yellow("Chrome already running — left alone. Quit it first for a capped cold start."));
+		return;
 	}
-	const args = [
+	spawnSync("open", [
 		"-na",
 		"Google Chrome",
 		"--args",
-		`--renderer-process-limit=${renderer}`,
-		`--js-flags=--max-old-space-size=${v8HeapMB(gb, renderer)}`
-	];
-	if (gb <= 3) args.push("--enable-low-end-device-mode");
-	spawnSync("open", args, { stdio: "inherit" });
+		`--renderer-process-limit=${renderer}`
+	], { stdio: "inherit" });
 }
 async function runChromeLimit(opts) {
 	const gbRaw = opts.gb ?? opts.limit;
@@ -3947,7 +3937,7 @@ async function runChromeLimit(opts) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.10");
+program.name("macctl").description(t("cli.description")).version("0.3.11");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
