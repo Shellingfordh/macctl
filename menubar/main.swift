@@ -475,22 +475,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var metricsBusy = false
   /// While the status menu is tracking, never rebuild or rewrite the bar title.
   private var menuIsOpen = false
+  /// Menu → Quit: do not auto-relaunch. System Settings FDA “Quit & Reopen” will.
+  private var userRequestedQuit = false
+  private var systemShuttingDown = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     ChromeMemoryLimit.registerDefaults()
     NSApp.setActivationPolicy(.accessory)
-    statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    if let button = statusItem.button {
-      let conf = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-      if let img = NSImage(systemSymbolName: "internaldrive.fill", accessibilityDescription: "macctl")?
-        .withSymbolConfiguration(conf) {
-        img.isTemplate = true
-        button.image = img
-        button.imagePosition = .imageLeading
-      }
-      button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-      button.toolTip = "macctl"
-    }
+    ensureStatusItem()
     rebuildMenu()
     // Warm CPU delta + light bar sample (no Node, no ioreg)
     refreshMetricsAsync(heavy: false, force: true)
@@ -499,6 +491,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       self,
       selector: #selector(onWake),
       name: NSWorkspace.didWakeNotification,
+      object: nil
+    )
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self,
+      selector: #selector(onWillPowerOff),
+      name: NSWorkspace.willPowerOffNotification,
       object: nil
     )
     // Prefetch portable Node once (if needed) so Quick Clean doesn’t download+prompt together
@@ -526,8 +524,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     AutoUpdater.checkInBackground(force: false)
   }
 
+  @objc private func onWillPowerOff() {
+    systemShuttingDown = true
+  }
+
   @objc private func onSoftReclaim() {
     refreshMetricsAsync(heavy: false, force: true)
+  }
+
+  /// Settings → Full Disk Access → Quit & Reopen often fails for LSUIElement apps;
+  /// we self-relaunch unless the user chose Quit in our menu (or the Mac is powering off).
+  func applicationWillTerminate(_ notification: Notification) {
+    guard !userRequestedQuit, !systemShuttingDown else { return }
+    Self.scheduleRelaunch(bundlePath: Bundle.main.bundlePath)
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    ensureStatusItem()
+    rebuildMenu(force: true)
+    refreshMetricsAsync(heavy: false, force: true)
+    return false
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    false
+  }
+
+  private func ensureStatusItem() {
+    if statusItem == nil {
+      statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    }
+    guard let button = statusItem.button else { return }
+    let conf = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+    if let img = NSImage(systemSymbolName: "internaldrive.fill", accessibilityDescription: "macctl")?
+      .withSymbolConfiguration(conf) {
+      img.isTemplate = true
+      button.image = img
+      button.imagePosition = .imageLeading
+    }
+    button.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+    if button.toolTip == nil || button.toolTip?.isEmpty == true {
+      button.toolTip = "macctl"
+    }
+  }
+
+  /// Detached relaunch so Privacy Settings “Quit & Reopen” actually brings us back.
+  private static func scheduleRelaunch(bundlePath: String) {
+    let escaped = bundlePath.replacingOccurrences(of: "'", with: "'\\''")
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+    // -g: background; -j: hide; LSUIElement apps need open -a after a short delay
+    proc.arguments = [
+      "-c",
+      "sleep 0.9; /usr/bin/open -gj -a '\(escaped)'",
+    ]
+    proc.standardOutput = FileHandle.nullDevice
+    proc.standardError = FileHandle.nullDevice
+    do {
+      try proc.run()
+    } catch {
+      // last resort — ignore
+    }
   }
 
   func menuWillOpen(_ menu: NSMenu) {
@@ -756,7 +813,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     return i
   }
 
-  @objc private func quit() { NSApp.terminate(nil) }
+  @objc private func quit() {
+    userRequestedQuit = true
+    NSApp.terminate(nil)
+  }
 
   @objc private func runBlockAppSupport() {
     let alert = NSAlert()
