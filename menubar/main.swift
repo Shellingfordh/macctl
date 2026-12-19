@@ -915,16 +915,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let a = NSAlert()
       a.messageText = L("fdaTitle")
       a.informativeText = L("fdaHint")
-      a.alertStyle = .warning
-      // Default action: clear stale ON + open Settings (ad-hoc re-sign breaks visual grant)
-      a.addButton(withTitle: L("fdaResetOpen"))
+      a.alertStyle = .informational
+      // Default = only open Settings. Reset is opt-in (never auto-clear FDA).
       a.addButton(withTitle: L("fdaOpen"))
+      a.addButton(withTitle: L("fdaResetOpen"))
       a.addButton(withTitle: L("cancel"))
       NSApp.activate(ignoringOtherApps: true)
       let resp = a.runModal()
       if resp == .alertFirstButtonReturn {
-        FullDiskAccess.resetAndOpenSettings()
+        FullDiskAccess.openSystemSettings()
       } else if resp == .alertSecondButtonReturn {
+        _ = FullDiskAccess.resetGrant()
         FullDiskAccess.openSystemSettings()
       }
       return

@@ -11,43 +11,27 @@ enum FullDiskAccess {
     Bundle.main.bundleIdentifier ?? "com.shellingfordh.macctl.menubar"
   }
 
-  /// Live check (not cleared on relaunch). Uses FDA-gated paths under ~/Library.
-  /// Ad-hoc rebuilds change CDHash — System Settings may still show ON while access fails.
+  /// Silent live check only — never list Downloads/Desktop/Containers (that spams TCC dialogs).
+  /// Ad-hoc re-sign can leave Settings showing ON while these reads still fail.
   static func isGranted() -> Bool {
     let home = NSHomeDirectory()
-    let probes = [
+    // File opens that fail quietly without per-folder permission sheets.
+    let files = [
       home + "/Library/Safari/Bookmarks.plist",
       home + "/Library/Safari/CloudTabs.db",
-      home + "/Library/Mail",
-      home + "/Library/Containers",
       home + "/Library/Application Support/Knowledge/knowledgeC.db",
-      home + "/Library/PersonalizationPortrait",
-      home + "/Library/Suggestions",
+      home + "/Library/Application Support/com.apple.TCC/TCC.db",
     ]
-    let fm = FileManager.default
-    var sawProtected = false
-    for path in probes {
-      var isDir: ObjCBool = false
-      guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
-      sawProtected = true
-      if isDir.boolValue {
-        if (try? fm.contentsOfDirectory(atPath: path)) != nil { return true }
-        continue
-      }
-      // isReadableFile can lie; require a real open
+    for path in files {
+      guard FileManager.default.fileExists(atPath: path) else { continue }
       if (try? Data(contentsOf: URL(fileURLWithPath: path), options: [.mappedIfSafe])) != nil {
         return true
       }
     }
-    if sawProtected { return false }
-    let dl = home + "/Downloads"
-    let doc = home + "/Documents"
-    let dlOK = (try? fm.contentsOfDirectory(atPath: dl)) != nil
-    let docOK = (try? fm.contentsOfDirectory(atPath: doc)) != nil
-    return dlOK && docOK
+    return false
   }
 
-  /// Drop stale TCC row so Settings no longer shows a fake ON after ad-hoc re-sign.
+  /// Optional: clear stale TCC row after ad-hoc re-sign (user must opt in — never auto).
   @discardableResult
   static func resetGrant() -> Bool {
     let p = Process()
@@ -72,12 +56,6 @@ enum FullDiskAccess {
     for s in candidates {
       if let url = URL(string: s), NSWorkspace.shared.open(url) { return }
     }
-  }
-
-  /// Clear stale grant (if any) and open the FDA pane for a fresh toggle.
-  static func resetAndOpenSettings() {
-    _ = resetGrant()
-    openSystemSettings()
   }
 }
 

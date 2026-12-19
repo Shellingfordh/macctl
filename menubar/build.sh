@@ -63,8 +63,8 @@ fi
 # Self-contained CLI inside the app (separate from Terminal install.sh CLI)
 bash "$ROOT/bundle-cli.sh" "$OUT"
 # bump short version if present
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.9" "$OUT/Contents/Info.plist" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.3.9" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.3.10" "$OUT/Contents/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.3.10" "$OUT/Contents/Info.plist" 2>/dev/null || true
 chmod +x "$OUT/Contents/MacOS/MacctlMenu"
 # Ad-hoc sign AFTER every Resource write (bundle-cli). Touching files later
 # invalidates the seal → Gatekeeper "is damaged" on Intel / download.
