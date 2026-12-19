@@ -172,25 +172,10 @@ enum ChromeMemoryLimit {
     defer { try? fm.removeItem(atPath: tmp) }
     try? fm.createDirectory(atPath: tmp, withIntermediateDirectories: true)
     let zip = tmp + "/RAM-Limiter.zip"
-    let task = Process()
-    task.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
-    task.arguments = ["-fsSL", "-o", zip, ramLimiterRelease]
-    do {
-      try task.run()
-      task.waitUntilExit()
-    } catch {
-      return false
-    }
-    guard task.terminationStatus == 0 else { return false }
-    let unzip = Process()
-    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-    unzip.arguments = ["-qo", zip, "-d", tmp]
-    do {
-      try unzip.run()
-      unzip.waitUntilExit()
-    } catch {
-      return false
-    }
+    let curl = run("/usr/bin/curl", ["-fsSL", "--max-time", "60", "-o", zip, ramLimiterRelease], timeout: 70)
+    guard curl.status == 0 else { return false }
+    let unzip = run("/usr/bin/unzip", ["-qo", zip, "-d", tmp], timeout: 30)
+    guard unzip.status == 0 else { return false }
     let found = (try? fm.subpathsOfDirectory(atPath: tmp))?
       .first { $0.hasSuffix("RAM Limiter.app") }
     let appSrc: String
@@ -320,9 +305,11 @@ enum ChromeMemoryLimit {
   }
 
   /// Quit Chrome (if needed) and open with limit flags + extension.
+  /// No AppleScript against Chrome — Automation prompts used to hang the menu forever.
   @discardableResult
   static func openChromeLimited() -> String {
     registerDefaults()
+    lastEnforceAt = Date()
     guard isEnabled else {
       NSWorkspace.shared.open(URL(fileURLWithPath: chromeApp))
       return L("chromeLimit.disabledOpened")
@@ -334,90 +321,38 @@ enum ChromeMemoryLimit {
     applyRamLimiterPrefs(loginAtStartup: false)
     startRamLimiter()
 
-    // Capture open tab URLs so Dock relaunch doesn't lose the session
-    var urls: [String] = []
     if isChromeRunning() {
-      urls = chromeTabURLs()
-      let quit = Process()
-      quit.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-      quit.arguments = ["-e", "tell application \"Google Chrome\" to quit"]
-      try? quit.run()
-      quit.waitUntilExit()
-      for _ in 0..<30 {
+      // Hard quit — avoid osascript (can block on Automation TCC forever)
+      _ = run("/usr/bin/killall", ["Google Chrome"], timeout: 5)
+      for _ in 0..<20 {
         if !isChromeRunning() { break }
-        Thread.sleep(forTimeInterval: 0.4)
+        Thread.sleep(forTimeInterval: 0.25)
       }
-      Thread.sleep(forTimeInterval: 0.4)
+      if isChromeRunning() {
+        _ = run("/usr/bin/killall", ["-9", "Google Chrome"], timeout: 3)
+        Thread.sleep(forTimeInterval: 0.3)
+      }
     }
     applyChromeLocalStateTweaks()
     let ext = extensionPath
     guard FileManager.default.fileExists(atPath: ext) else {
       return L("chromeLimit.noExtension")
     }
-    let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = [
-      "-na", "Google Chrome",
-      "--args",
-      "--renderer-process-limit=\(rendererLimit)",
-      "--load-extension=\(ext)",
-    ]
-    do {
-      try open.run()
-      open.waitUntilExit()
-    } catch {
-      return error.localizedDescription
-    }
-    if !urls.isEmpty {
-      Thread.sleep(forTimeInterval: 1.2)
-      reopenChromeURLs(urls)
+    // Chrome restores the last session itself; don't drive tabs via AppleScript.
+    let r = run(
+      "/usr/bin/open",
+      [
+        "-na", "Google Chrome",
+        "--args",
+        "--renderer-process-limit=\(rendererLimit)",
+        "--load-extension=\(ext)",
+      ],
+      timeout: 8
+    )
+    if r.status != 0 {
+      return r.out.isEmpty ? L("chromeLimit.openFailed") : r.out
     }
     return String(format: L("chromeLimit.opened"), limitGB, rendererLimit)
-  }
-
-  private static func chromeTabURLs() -> [String] {
-    let script = """
-    set out to {}
-    try
-      tell application "Google Chrome"
-        repeat with w in windows
-          repeat with t in tabs of w
-            set end of out to (URL of t as text)
-          end repeat
-        end repeat
-      end tell
-    end try
-    set AppleScript's text item delimiters to linefeed
-    return out as text
-    """
-    let r = run("/usr/bin/osascript", ["-e", script])
-    guard r.status == 0 else { return [] }
-    return r.out
-      .split(separator: "\n")
-      .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-      .filter { $0.hasPrefix("http") || $0.hasPrefix("chrome") || $0.hasPrefix("file") }
-  }
-
-  private static func reopenChromeURLs(_ urls: [String]) {
-    let unique = Array(NSOrderedSet(array: urls)) as? [String] ?? urls
-    let capped = Array(unique.prefix(40))
-    guard !capped.isEmpty else { return }
-    var lines = ["tell application \"Google Chrome\""]
-    lines.append("  activate")
-    if let first = capped.first {
-      lines.append("  if (count of windows) = 0 then make new window")
-      lines.append("  set URL of active tab of front window to \"\(escapeAS(first))\"")
-    }
-    for u in capped.dropFirst() {
-      lines.append("  tell front window to make new tab with properties {URL:\"\(escapeAS(u))\"}")
-    }
-    lines.append("end tell")
-    _ = run("/usr/bin/osascript", ["-e", lines.joined(separator: "\n")])
-  }
-
-  private static func escapeAS(_ s: String) -> String {
-    s.replacingOccurrences(of: "\\", with: "\\\\")
-      .replacingOccurrences(of: "\"", with: "\\\"")
   }
 
   static func statusSummary() -> String {
@@ -435,7 +370,7 @@ enum ChromeMemoryLimit {
   }
 
   @discardableResult
-  private static func run(_ exe: String, _ args: [String]) -> CmdResult {
+  private static func run(_ exe: String, _ args: [String], timeout: TimeInterval = 20) -> CmdResult {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     p.arguments = args
@@ -445,12 +380,29 @@ enum ChromeMemoryLimit {
     p.standardError = err
     do {
       try p.run()
-      p.waitUntilExit()
     } catch {
       return CmdResult(status: -1, out: error.localizedDescription)
     }
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      p.waitUntilExit()
+      group.leave()
+    }
+    if group.wait(timeout: .now() + timeout) == .timedOut {
+      p.terminate()
+      DispatchQueue.global().async {
+        Thread.sleep(forTimeInterval: 0.5)
+        if p.isRunning { p.interrupt() }
+      }
+      return CmdResult(status: -1, out: "timeout")
+    }
     let data = out.fileHandleForReading.readDataToEndOfFile()
-    let s = String(data: data, encoding: .utf8) ?? ""
+    let errData = err.fileHandleForReading.readDataToEndOfFile()
+    var s = String(data: data, encoding: .utf8) ?? ""
+    if s.isEmpty {
+      s = String(data: errData, encoding: .utf8) ?? ""
+    }
     return CmdResult(status: p.terminationStatus, out: s)
   }
 }

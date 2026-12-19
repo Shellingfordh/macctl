@@ -709,7 +709,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let msg = ChromeMemoryLimit.openChromeLimited()
       DispatchQueue.main.async {
         self.setBusy(false)
-        self.alert(L("chromeLimit.open"), msg)
+        // No modal alert — AppleScript/Automation hangs used to leave a stuck dialog + spinner.
+        self.statusItem.button?.toolTip = msg
+        self.statusItem.button?.title = " " + String(msg.prefix(28))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+          self?.refreshMetricsAsync(heavy: false, force: true)
+        }
       }
     }
   }
