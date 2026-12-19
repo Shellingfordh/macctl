@@ -466,12 +466,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var statusItem: NSStatusItem!
   private var busy = false
   private var startAtLoginItem: NSMenuItem!
+  private var chromeLimitItem: NSMenuItem!
   private var cleanPanel: CleanPanelController?
   private var metricItems: [NSMenuItem] = []
   private var barTimer: Timer?
   private var metricsBusy = false
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    ChromeMemoryLimit.registerDefaults()
     NSApp.setActivationPolicy(.accessory)
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = statusItem.button {
@@ -499,6 +501,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     DispatchQueue.global(qos: .utility).async {
       _ = Self.ensureEngine()
     }
+    // Chrome Memory Limit — default ON (RAM Limiter + renderer cap)
+    ChromeMemoryLimit.applyOnLaunchIfEnabled()
     // Auto-update from GitHub Releases (silent; relaunches if newer)
     DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
       AutoUpdater.checkInBackground(force: false)
@@ -553,6 +557,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
+    menu.addItem(.separator())
+    chromeLimitItem = item(L("chromeLimit.toggle"), #selector(toggleChromeLimit), enabled: true, symbol: "memorychip")
+    applyChromeLimitCheckmark()
+    menu.addItem(chromeLimitItem)
+    menu.addItem(item(L("chromeLimit.open"), #selector(runOpenChromeLimited), enabled: !busy, symbol: "globe"))
     menu.addItem(.separator())
     menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
     menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
@@ -674,6 +683,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       DispatchQueue.main.async {
         self.setBusy(false)
         self.alert(L("blockAppSupportDone"), r.detail)
+      }
+    }
+  }
+
+  private func applyChromeLimitCheckmark() {
+    chromeLimitItem?.state = ChromeMemoryLimit.isEnabled ? .on : .off
+  }
+
+  @objc private func toggleChromeLimit() {
+    ChromeMemoryLimit.setEnabled(!ChromeMemoryLimit.isEnabled)
+    applyChromeLimitCheckmark()
+    if ChromeMemoryLimit.isEnabled {
+      alert(L("chromeLimit.toggle"), ChromeMemoryLimit.statusSummary())
+    } else {
+      alert(L("chromeLimit.toggle"), L("chromeLimit.offDetail"))
+    }
+    rebuildMenu()
+  }
+
+  @objc private func runOpenChromeLimited() {
+    setBusy(true)
+    statusItem.button?.title = " " + L("chromeLimit.opening")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let msg = ChromeMemoryLimit.openChromeLimited()
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        self.alert(L("chromeLimit.open"), msg)
       }
     }
   }

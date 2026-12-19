@@ -12,6 +12,7 @@ import { runHistory } from './commands/history.js';
 import { runAgentPlan } from './commands/agent.js';
 import { runMenubar } from './commands/menubar.js';
 import { runUpdate } from './commands/update.js';
+import { runChromeLimit } from './commands/chrome-limit.js';
 import { t } from './lib/i18n.js';
 
 const program = new Command();
@@ -19,7 +20,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.3.0');
+  .version('0.3.1');
 
 program
   .command('clean', { isDefault: true })
@@ -128,6 +129,16 @@ program
   .command('update')
   .description(t('cmd.update'))
   .action(() => { runUpdate(); });
+
+program
+  .command('chrome-limit')
+  .description('Chrome Memory Limit (default ON · RAM Limiter + renderer cap)')
+  .option('--on', 'enable (default)')
+  .option('--off', 'disable')
+  .option('--open', 'launch Chrome with limits')
+  .option('--status', 'show status')
+  .option('--limit <gb>', 'set RAM Limiter cap in GB (2–12)')
+  .action(async (opts) => { await runChromeLimit(opts); });
 
 program
   .command('doctor')
