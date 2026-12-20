@@ -242,12 +242,12 @@ enum AppCleaner {
   }
 
   /// Fast path for menu Quick Clean: no recursive `du`; report freed via disk free delta.
-  /// After delete, re-pins default heavy App Support names (LarkShell/Steam) with uchg.
+  /// After delete, re-pins App Support names from ~/.config/macctl/appsupport-block.txt (if any).
   static func runQuickClean() -> Result {
     let before = volumeFreeBytes()
     let items = collect(ids: quickCategories, measure: false)
     var r = delete(items, parallel: true)
-    // Prevent known multi‑GB clients from immediately refilling Application Support
+    // Only pin names the user listed — never hardcode LarkShell/Steam.
     let pin = pinAppSupportBlocks()
     if !pin.ok, r.errors.count < 8 {
       r.errors.append(pin.detail)
@@ -274,19 +274,36 @@ enum AppCleaner {
     ].filter { FileManager.default.fileExists(atPath: $0) }
   }
 
-  /// Default Application Support names to empty + uchg-lock (cannot refill).
-  static let defaultAppSupportBlock: [String] = ["LarkShell", "Steam"]
-
+  /// Config-only list (no hardcoded LarkShell/Steam). One folder name per line.
   private static var blockListFile: String {
     p(".config", "macctl", "appsupport-block.txt")
   }
 
+  private static let blockListTemplate = """
+  # Application Support folder names to empty + uchg-lock (one name per line).
+  # No built-in defaults — only names listed here are pinned.
+  # Examples (uncomment to enable):
+  # LarkShell
+  # Steam
+  """
+
+  static func ensureAppSupportBlockConfig() {
+    let fm = FileManager.default
+    let dir = (blockListFile as NSString).deletingLastPathComponent
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    if !fm.fileExists(atPath: blockListFile) {
+      try? blockListTemplate.write(toFile: blockListFile, atomically: true, encoding: .utf8)
+    }
+  }
+
   static func loadAppSupportBlockList() -> [String] {
-    var set = Set(defaultAppSupportBlock)
+    ensureAppSupportBlockConfig()
+    var set = Set<String>()
     if let text = try? String(contentsOfFile: blockListFile, encoding: .utf8) {
       for line in text.split(separator: "\n") {
         let name = line.trimmingCharacters(in: .whitespaces)
         if name.isEmpty || name.hasPrefix("#") { continue }
+        if name.contains("/") || name.contains("..") || name.hasPrefix(".") { continue }
         set.insert(name)
       }
     }
@@ -298,9 +315,13 @@ enum AppCleaner {
   static func pinAppSupportBlocks() -> (ok: Bool, detail: String) {
     let fm = FileManager.default
     let root = p("Library", "Application Support")
+    let names = loadAppSupportBlockList()
+    if names.isEmpty {
+      return (true, "empty list — edit ~/.config/macctl/appsupport-block.txt")
+    }
     var lines: [String] = []
     var allOk = true
-    for name in loadAppSupportBlockList() {
+    for name in names {
       if name.contains("/") || name.contains("..") || name.hasPrefix(".") {
         lines.append("✗ \(name): invalid")
         allOk = false
@@ -329,7 +350,7 @@ enum AppCleaner {
     return (allOk, lines.joined(separator: "\n"))
   }
 
-  /// Delete children with a hard timebox — never hang the menu on multi‑GB Steam/Lark trees.
+  /// Delete children with a hard timebox — never hang the menu on multi‑GB App Support trees.
   @discardableResult
   private static func clearDirectoryContents(_ dir: String, seconds: TimeInterval) -> String {
     let fm = FileManager.default
@@ -1025,11 +1046,10 @@ enum AppCleaner {
     return Result(ok: ok, failed: failed, freed: freed, errors: errors)
   }
 
-  /// Root-owned leftovers — each delete prompts for admin password via osascript.
+  /// Root-owned leftovers — **one** admin password for the whole batch (not per path).
   private static func deleteAdminSerial(_ items: [Item]) -> Result {
-    var ok = 0
+    var planned: [(path: String, bytes: Int64)] = []
     var failed = 0
-    var freed: Int64 = 0
     var errors: [String] = []
     for item in items {
       let path = (item.path as NSString).expandingTildeInPath
@@ -1039,41 +1059,93 @@ enum AppCleaner {
         ScanLog.write("admin-rm protected: \(path)")
         continue
       }
-      let bytes = item.size > 0 ? item.size : quickSize(path)
-      if let err = adminRemovePath(path) {
+      if path.isEmpty || path == "/" || path == "/Users" || path == "/Library" {
         failed += 1
-        if errors.count < 8 { errors.append("\(path): \(err)") }
-        ScanLog.write("admin-rm FAIL \(path): \(err)")
+        if errors.count < 8 { errors.append("invalid: \(path)") }
+        continue
+      }
+      guard FileManager.default.fileExists(atPath: path) else { continue }
+      let bytes = item.size > 0 ? item.size : quickSize(path)
+      planned.append((path, bytes))
+    }
+    if planned.isEmpty {
+      return Result(ok: 0, failed: failed, freed: 0, errors: errors)
+    }
+
+    if let err = adminRemovePaths(planned.map(\.path)) {
+      ScanLog.write("admin-rm BATCH FAIL: \(err)")
+      return Result(
+        ok: 0,
+        failed: failed + planned.count,
+        freed: 0,
+        errors: Array((errors + [err]).prefix(8))
+      )
+    }
+
+    var ok = 0
+    var freed: Int64 = 0
+    var stillThere = 0
+    for row in planned {
+      if FileManager.default.fileExists(atPath: row.path) {
+        stillThere += 1
+        if errors.count < 8 { errors.append("still exists: \(row.path)") }
+        ScanLog.write("admin-rm residual \(row.path)")
       } else {
         ok += 1
-        freed += max(bytes, 0)
-        ScanLog.write("admin-rm OK \(path)")
+        freed += max(row.bytes, 0)
+        ScanLog.write("admin-rm OK \(row.path)")
       }
     }
-    return Result(ok: ok, failed: failed, freed: freed, errors: errors)
+    return Result(ok: ok, failed: failed + stillThere, freed: freed, errors: errors)
   }
 
-  /// GUI password prompt — never silent.
-  private static func adminRemovePath(_ path: String) -> String? {
-    if path.isEmpty || path == "/" || path == "/Users" { return "invalid path for admin remove" }
-    if !FileManager.default.fileExists(atPath: path) { return nil }
-    let escaped = path
+  /// Single `osascript` + administrator privileges for the whole list.
+  private static func adminRemovePaths(_ paths: [String]) -> String? {
+    guard !paths.isEmpty else { return nil }
+    let support = p("Library", "Application Support", "com.shellingfordh.macctl.menubar")
+    try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
+    let scriptPath = (support as NSString).appendingPathComponent("admin-rm-batch.sh")
+    var lines = ["#!/bin/bash", "set +e"]
+    for path in paths {
+      let q = path.replacingOccurrences(of: "'", with: "'\\''")
+      lines.append("rm -rf -- '\(q)'")
+    }
+    lines.append("exit 0")
+    let body = lines.joined(separator: "\n") + "\n"
+    do {
+      try body.write(toFile: scriptPath, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
+    } catch {
+      return error.localizedDescription
+    }
+
+    let escaped = scriptPath
       .replacingOccurrences(of: "\\", with: "\\\\")
       .replacingOccurrences(of: "\"", with: "\\\"")
-    let script =
-      "do shell script \"rm -rf \" & quoted form of \"\(escaped)\" with administrator privileges"
+    let apple =
+      "do shell script \"/bin/bash \" & quoted form of \"\(escaped)\" with administrator privileges"
     let task = Process()
     task.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-    task.arguments = ["-e", script]
+    task.arguments = ["-e", apple]
     let errPipe = Pipe()
     let outPipe = Pipe()
     task.standardError = errPipe
     task.standardOutput = outPipe
     do {
       try task.run()
-      task.waitUntilExit()
     } catch {
       return error.localizedDescription
+    }
+    let group = DispatchGroup()
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      task.waitUntilExit()
+      group.leave()
+    }
+    // Password UI can take a while — don't hang forever
+    if group.wait(timeout: .now() + 180) == .timedOut {
+      task.terminate()
+      return "admin auth timeout"
     }
     if task.terminationStatus == 0 { return nil }
     let errData = errPipe.fileHandleForReading.readDataToEndOfFile()

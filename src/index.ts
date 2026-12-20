@@ -13,6 +13,8 @@ import { runAgentPlan } from './commands/agent.js';
 import { runMenubar } from './commands/menubar.js';
 import { runUpdate } from './commands/update.js';
 import { runChromeLimit } from './commands/chrome-limit.js';
+import { runDnsBlock } from './commands/dns-block.js';
+import { runAdblock } from './commands/adblock.js';
 import { t } from './lib/i18n.js';
 
 const program = new Command();
@@ -20,7 +22,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.3.23');
+  .version('0.3.28');
 
 program
   .command('clean', { isDefault: true })
@@ -88,7 +90,7 @@ program
   .option('--quicklook', 'Quick Look')
   .option('--spotlight', 'Spotlight')
   .option('--login-cache', 'login items cache')
-  .option('--block-appsupport', 'empty + uchg-lock heavy App Support (LarkShell, Steam, …)')
+  .option('--block-appsupport', 'empty + uchg-lock App Support names from ~/.config/macctl/appsupport-block.txt')
   .option('--unblock-appsupport', 'clear uchg so blocked App Support dirs can refill')
   .option('-d, --dry-run', t('opt.dryRun'))
   .option('-y, --yes', t('opt.yes'))
@@ -141,6 +143,31 @@ program
   .option('--renderers <n>', 'cap renderers: 2|3|4|6|8')
   .option('--limit <n>', 'alias for --gb')
   .action(async (opts) => { await runChromeLimit(opts); });
+
+program
+  .command('dns-block')
+  .description('DNS domain block via /etc/hosts (AdGuard lists + allowlist)')
+  .option('--status', 'show status')
+  .option('--sync', 'download/refresh filter lists')
+  .option('--seed', 'import AdGuard export if present')
+  .option('--on', 'merge lists and apply to /etc/hosts (admin once)')
+  .option('--off', 'remove macctl section from /etc/hosts')
+  .option('--json', t('opt.json'))
+  .action(async (opts) => { await runDnsBlock(opts); });
+
+program
+  .command('adblock')
+  .description('Sync / show ABP cosmetic+network rules (from AdGuard)')
+  .option('--status', 'show status')
+  .option('--sync', 'import AdGuard user rules into macctl store')
+  .option('--json', t('opt.json'))
+  .action(async (opts) => {
+    await runAdblock({
+      status: opts.status || (!opts.sync && !opts.json),
+      sync: opts.sync,
+      json: opts.json,
+    });
+  });
 
 program
   .command('doctor')

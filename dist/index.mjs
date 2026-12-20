@@ -6,11 +6,12 @@ import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import ora from "ora";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
 import { dirname, extname, join, resolve } from "path";
-import { constants, existsSync, readFileSync } from "fs";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "fs";
 import { promisify } from "util";
 import { fileURLToPath } from "url";
 import checkbox from "@inquirer/checkbox";
 import confirm from "@inquirer/confirm";
+import { createHash } from "crypto";
 // \0rolldown/runtime.js
 var __defProp = Object.defineProperty;
 var __exportAll = (all, no_symbols) => {
@@ -954,6 +955,7 @@ const en = {
 	"cmd.doctor": "Architecture check",
 	"cmd.menubar": "Menu bar app (scan / clean dropdown)",
 	"cmd.update": "Update CLI + menu bar from GitHub Releases",
+	"cmd.dnsBlock": "DNS domain block (hosts)",
 	"update.title": "Updating macctl from GitHub…",
 	"update.done": "Update finished. Menu bar relaunches itself when a newer build is available.",
 	"update.fail": "Update failed.",
@@ -1070,6 +1072,7 @@ const zh = {
 	"cmd.doctor": "架构检查",
 	"cmd.menubar": "菜单栏（下拉扫描 / 清理）",
 	"cmd.update": "从 GitHub Release 更新 CLI 与菜单栏",
+	"cmd.dnsBlock": "DNS 域名拦截（hosts）",
 	"update.title": "正在从 GitHub 更新 macctl…",
 	"update.done": "更新完成。有新菜单栏版本时会自行替换并重启。",
 	"update.fail": "更新失败。",
@@ -2634,19 +2637,47 @@ function listCategories() {
 }
 // src/lib/admin-rm.ts
 /**
-* Remove a path with macOS administrator privileges (GUI password prompt).
-* Never silent — always goes through osascript authorization.
+* Remove paths with macOS administrator privileges (GUI password prompt).
+* One osascript auth covers the whole batch — never one prompt per path.
 */
-function adminRemovePath(path) {
-	if (!path || path === "/" || path === "/Users" || path.includes("\0")) return "invalid path for admin remove";
-	if (!existsSync(path)) return null;
-	const script = `do shell script "rm -rf '${path.replace(/'/g, `'\"'\"'`)}'" with administrator privileges`;
+function adminRemovePaths(paths) {
+	const results = /* @__PURE__ */ new Map();
+	const planned = [];
+	for (const path of paths) {
+		if (!path || path === "/" || path === "/Users" || path === "/Library" || path.includes("\0")) {
+			results.set(path, "invalid path for admin remove");
+			continue;
+		}
+		if (!existsSync(path)) {
+			results.set(path, null);
+			continue;
+		}
+		planned.push(path);
+	}
+	if (planned.length === 0) return results;
+	const support = join(homedir(), "Library", "Application Support", "com.shellingfordh.macctl");
+	mkdirSync(support, { recursive: true });
+	const scriptPath = join(support, "admin-rm-batch.sh");
+	const lines = ["#!/bin/bash", "set +e"];
+	for (const path of planned) {
+		const q = path.replace(/'/g, `'\\''`);
+		lines.push(`rm -rf -- '${q}'`);
+	}
+	lines.push("exit 0");
+	writeFileSync(scriptPath, lines.join("\n") + "\n", { encoding: "utf8" });
+	chmodSync(scriptPath, 493);
+	const script = `do shell script "/bin/bash " & quoted form of "${scriptPath.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}" with administrator privileges`;
 	const r = spawnSync("osascript", ["-e", script], {
 		encoding: "utf8",
 		timeout: 3e5
 	});
-	if (r.status === 0) return null;
-	return (r.stderr || r.stdout || "admin remove failed").trim() || "admin remove failed";
+	if (r.status !== 0) {
+		const msg = (r.stderr || r.stdout || "admin remove failed").trim() || "admin remove failed";
+		for (const path of planned) results.set(path, msg);
+		return results;
+	}
+	for (const path of planned) results.set(path, existsSync(path) ? "still exists after admin remove" : null);
+	return results;
 }
 // src/lib/history.ts
 const DIR = join(HOME, ".macctl");
@@ -2810,11 +2841,24 @@ async function runClean(opts) {
 	let freed = 0;
 	let okCount = 0;
 	const errors = [];
-	for (const item of selected) {
+	const rootItems = selected.filter((i) => i.category === "root-orphans");
+	const otherItems = selected.filter((i) => i.category !== "root-orphans");
+	if (rootItems.length) {
+		if (delSpinner) delSpinner.text = t("clean.deleting");
+		const adminResults = adminRemovePaths(rootItems.map((i) => i.path));
+		for (const item of rootItems) {
+			const err = adminResults.get(item.path) ?? null;
+			if (err) errors.push(`${shortPath(item.path)}: ${err}`);
+			else {
+				freed += item.size;
+				okCount += 1;
+			}
+		}
+	}
+	for (const item of otherItems) {
 		if (delSpinner) delSpinner.text = t("clean.deletingPath", { path: shortPath(item.path) });
 		let err;
 		if (item.path.startsWith("ollama:")) err = await removeOllamaModel(item.path.slice(7));
-		else if (item.category === "root-orphans") err = adminRemovePath(item.path);
 		else err = await removePath(item.path, { emptyOnly: item.emptyOnly });
 		if (err) errors.push(`${shortPath(item.path)}: ${err}`);
 		else {
@@ -2983,18 +3027,30 @@ async function runAnalyze(opts = {}) {
 	console.log(chalk.dim("\n说明: 以上为逻辑大小估算；APFS 克隆/稀疏文件会导致“可释放”小于显示值。\n"));
 }
 // src/lib/appsupport-block.ts
-/** Default App Support folder names that refill multi‑GB client data (not safe junk). */
-const DEFAULT_APPSUPPORT_BLOCK = ["LarkShell", "Steam"];
 const CONFIG_DIR = join(HOME, ".config", "macctl");
-const CONFIG_FILE = join(CONFIG_DIR, "appsupport-block.txt");
+const APPSUPPORT_BLOCK_FILE = join(CONFIG_DIR, "appsupport-block.txt");
 const APP_SUPPORT = join(HOME, "Library", "Application Support");
+const TEMPLATE = `# Application Support folder names to empty + uchg-lock (one name per line).
+# No built-in defaults — only names listed here are pinned.
+# Examples (uncomment to enable):
+# LarkShell
+# Steam
+`;
+/** Ensure config exists (comment-only template). Never invents LarkShell/Steam. */
+async function ensureAppSupportBlockConfig() {
+	await mkdir(CONFIG_DIR, { recursive: true });
+	if (!existsSync(APPSUPPORT_BLOCK_FILE)) await writeFile(APPSUPPORT_BLOCK_FILE, TEMPLATE, "utf8");
+}
+/** Names from ~/.config/macctl/appsupport-block.txt only (no hardcoded defaults). */
 async function loadAppSupportBlockList() {
-	const set = new Set(DEFAULT_APPSUPPORT_BLOCK);
+	await ensureAppSupportBlockConfig();
+	const set = /* @__PURE__ */ new Set();
 	try {
-		const text = await readFile(CONFIG_FILE, "utf8");
+		const text = await readFile(APPSUPPORT_BLOCK_FILE, "utf8");
 		for (const line of text.split("\n")) {
 			const name = line.trim();
 			if (!name || name.startsWith("#")) continue;
+			if (name.includes("/") || name.includes("..") || name.startsWith(".")) continue;
 			set.add(name);
 		}
 	} catch {}
@@ -3009,10 +3065,15 @@ function chflags(path, flag) {
 }
 /**
 * Empty each blocked Application Support folder and set uchg so the app cannot refill it.
-* Steam / Lark will fail to store data until: chflags nouchg <dir>
+* List comes only from appsupport-block.txt (or an explicit `names` argument).
 */
 async function pinAppSupportBlocks(names) {
 	const list = names?.length ? names : await loadAppSupportBlockList();
+	if (list.length === 0) return [{
+		name: "(none)",
+		ok: true,
+		detail: `empty list — edit ${APPSUPPORT_BLOCK_FILE}`
+	}];
 	const out = [];
 	for (const name of list) {
 		if (name.includes("/") || name.includes("..") || name.startsWith(".")) {
@@ -3051,6 +3112,11 @@ async function pinAppSupportBlocks(names) {
 }
 async function unpinAppSupportBlocks(names) {
 	const list = names?.length ? names : await loadAppSupportBlockList();
+	if (list.length === 0) return [{
+		name: "(none)",
+		ok: true,
+		detail: `empty list — edit ${APPSUPPORT_BLOCK_FILE}`
+	}];
 	const out = [];
 	for (const name of list) {
 		const path = join(APP_SUPPORT, name);
@@ -3935,9 +4001,543 @@ async function runChromeLimit(opts) {
 		console.log();
 	}
 }
+// src/lib/dns-block.ts
+const DNS_SUPPORT = join(homedir(), "Library", "Application Support", "com.shellingfordh.macctl", "dns-block");
+const IMPORT_DIR = join(homedir(), "Library", "Application Support", "com.shellingfordh.macctl", "dns-import");
+const HOSTS_BEGIN = "# BEGIN macctl-dns-block";
+const HOSTS_END = "# END macctl-dns-block";
+/** Default remote lists (AdGuard DNS + CHN anti-AD). */
+const DEFAULT_SOURCES = [{
+	id: "adguard-dns-1",
+	name: "AdGuard DNS filter",
+	url: "https://filters.adtidy.org/dns/filter_1.txt",
+	enabled: true
+}, {
+	id: "anti-ad-chn",
+	name: "CHN: anti-AD",
+	url: "https://filters.adtidy.org/dns/filter_21.txt",
+	enabled: true
+}];
+function ensureDirs$1() {
+	mkdirSync(join(DNS_SUPPORT, "cache"), { recursive: true });
+	mkdirSync(DNS_SUPPORT, { recursive: true });
+	const allow = join(DNS_SUPPORT, "allow.txt");
+	const custom = join(DNS_SUPPORT, "custom-block.txt");
+	if (!existsSync(allow)) writeFileSync(allow, "# macctl DNS allowlist (one domain per line)\n");
+	if (!existsSync(custom)) writeFileSync(custom, "# macctl DNS custom block (one domain per line)\n");
+	const srcPath = join(DNS_SUPPORT, "sources.json");
+	if (!existsSync(srcPath)) writeFileSync(srcPath, JSON.stringify(DEFAULT_SOURCES, null, 2) + "\n");
+}
+function readState() {
+	ensureDirs$1();
+	const path = join(DNS_SUPPORT, "state.json");
+	let enabled = false;
+	let domainCount = 0;
+	let updatedAt = null;
+	if (existsSync(path)) try {
+		const j = JSON.parse(readFileSync(path, "utf8"));
+		enabled = !!j.enabled;
+		domainCount = Number(j.domainCount) || 0;
+		updatedAt = j.updatedAt ?? null;
+	} catch {}
+	let sources = DEFAULT_SOURCES;
+	try {
+		sources = JSON.parse(readFileSync(join(DNS_SUPPORT, "sources.json"), "utf8"));
+	} catch {}
+	return {
+		enabled,
+		domainCount,
+		updatedAt,
+		sources
+	};
+}
+function writeState(partial) {
+	const next = {
+		...readState(),
+		...partial
+	};
+	writeFileSync(join(DNS_SUPPORT, "state.json"), JSON.stringify({
+		enabled: next.enabled,
+		domainCount: next.domainCount,
+		updatedAt: next.updatedAt
+	}, null, 2) + "\n");
+}
+/** Import domains previously exported from AdGuard (if present). */
+function seedFromAdGuardImport() {
+	ensureDirs$1();
+	let block = 0;
+	let allow = 0;
+	const blockSrc = join(IMPORT_DIR, "domains-from-dns-filter-1.txt");
+	const userBlock = join(IMPORT_DIR, "domains-from-user-rules.txt");
+	const userAllow = join(IMPORT_DIR, "allow-from-user-rules.txt");
+	const filterAllow = join(IMPORT_DIR, "allow-from-dns-filter-1.txt");
+	const cacheAg = join(DNS_SUPPORT, "cache", "import-adguard-dns.txt");
+	const cacheUser = join(DNS_SUPPORT, "cache", "import-user-block.txt");
+	if (existsSync(blockSrc) && !existsSync(cacheAg)) {
+		copyFileSync(blockSrc, cacheAg);
+		block += countLines(cacheAg);
+	}
+	if (existsSync(userBlock) && !existsSync(cacheUser)) {
+		copyFileSync(userBlock, cacheUser);
+		block += countLines(cacheUser);
+	}
+	const allowPath = join(DNS_SUPPORT, "allow.txt");
+	const existing = new Set(parseDomainFile(allowPath));
+	for (const f of [userAllow, filterAllow]) {
+		if (!existsSync(f)) continue;
+		for (const d of parseDomainFile(f)) if (!existing.has(d)) {
+			existing.add(d);
+			allow += 1;
+		}
+	}
+	if (allow > 0) writeFileSync(allowPath, "# macctl DNS allowlist (one domain per line)\n" + [...existing].sort().join("\n") + "\n");
+	return {
+		block,
+		allow
+	};
+}
+function countLines(path) {
+	return readFileSync(path, "utf8").split(/\r?\n/).filter((l) => l.trim() && !l.trim().startsWith("#")).length;
+}
+function parseDomainFile(path) {
+	if (!existsSync(path)) return [];
+	return parseDomainsFromText(readFileSync(path, "utf8"));
+}
+function parseDomainsFromText(text) {
+	const out = /* @__PURE__ */ new Set();
+	for (const line of text.split(/\r?\n/)) {
+		let s = line.trim();
+		if (!s || s.startsWith("!") || s.startsWith("#")) continue;
+		if (s.startsWith("@@")) continue;
+		if (s.includes("##") || s.includes("#@#") || s.includes("#?#")) continue;
+		let m = s.match(/^(?:0\.0\.0\.0|127\.0\.0\.1)\s+(\S+)/i);
+		if (m) {
+			addDomain(out, m[1]);
+			continue;
+		}
+		m = s.match(/^\|\|([a-z0-9.-]+)\^/i);
+		if (m) {
+			addDomain(out, m[1]);
+			continue;
+		}
+		if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(s)) addDomain(out, s);
+	}
+	return [...out];
+}
+function parseAllowFromText(text) {
+	const out = /* @__PURE__ */ new Set();
+	for (const line of text.split(/\r?\n/)) {
+		const s = line.trim();
+		if (!s || s.startsWith("!") || s.startsWith("#")) continue;
+		if (s.startsWith("@@")) {
+			const m = s.match(/\|\|([a-z0-9.-]+)\^?/i);
+			if (m) addDomain(out, m[1]);
+			continue;
+		}
+		if (/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(s)) addDomain(out, s);
+	}
+	return [...out];
+}
+function addDomain(set, raw) {
+	const d = raw.toLowerCase().replace(/^\.+|\.+$/g, "");
+	if (!d || d === "localhost" || d.includes("/") || d.includes(" ")) return;
+	if (!d.includes(".")) return;
+	set.add(d);
+}
+async function refreshRemoteSources() {
+	ensureDirs$1();
+	const state = readState();
+	const ok = [];
+	const failed = [];
+	for (const src of state.sources.filter((s) => s.enabled)) try {
+		const res = await fetch(src.url, { signal: AbortSignal.timeout(12e4) });
+		if (!res.ok) throw new Error(`HTTP ${res.status}`);
+		const domains = parseDomainsFromText(await res.text());
+		writeFileSync(join(DNS_SUPPORT, "cache", `${src.id}.txt`), domains.sort().join("\n") + "\n");
+		ok.push(`${src.id} (${domains.length})`);
+	} catch (e) {
+		failed.push(`${src.id}: ${e instanceof Error ? e.message : String(e)}`);
+	}
+	return {
+		ok,
+		failed
+	};
+}
+function buildMergedHosts() {
+	ensureDirs$1();
+	const block = /* @__PURE__ */ new Set();
+	const cacheDir = join(DNS_SUPPORT, "cache");
+	if (existsSync(cacheDir)) for (const name of readdirSync(cacheDir)) {
+		if (!name.endsWith(".txt")) continue;
+		for (const d of parseDomainFile(join(cacheDir, name))) block.add(d);
+	}
+	for (const d of parseDomainFile(join(DNS_SUPPORT, "custom-block.txt"))) block.add(d);
+	const allow = new Set(parseDomainFile(join(DNS_SUPPORT, "allow.txt")));
+	const slim = join(IMPORT_DIR, "standard-user-rules-slim.txt");
+	if (existsSync(slim)) for (const d of parseAllowFromText(readFileSync(slim, "utf8"))) allow.add(d);
+	for (const a of allow) block.delete(a);
+	const domains = [...block].sort();
+	const hostsBody = domains.map((d) => `0.0.0.0 ${d}`).join("\n");
+	const hash = createHash("sha256").update(hostsBody).digest("hex").slice(0, 16);
+	writeFileSync(join(DNS_SUPPORT, "merged-hosts.txt"), `${HOSTS_BEGIN}\n${hostsBody}\n${HOSTS_END}\n`);
+	writeFileSync(join(DNS_SUPPORT, "merged-domains.txt"), domains.join("\n") + "\n");
+	return {
+		domains,
+		hostsBody,
+		hash
+	};
+}
+/** Apply or remove macctl block section in /etc/hosts (one admin prompt). */
+function applyHosts(enable) {
+	ensureDirs$1();
+	const mergedPath = join(DNS_SUPPORT, "merged-hosts.txt");
+	if (enable) {
+		if (!existsSync(mergedPath)) buildMergedHosts();
+	}
+	const scriptPath = join(DNS_SUPPORT, "apply-hosts.sh");
+	const qMerged = mergedPath.replace(/'/g, `'\\''`);
+	const script = enable ? `#!/bin/bash
+set -euo pipefail
+HOSTS=/etc/hosts
+TMP=$(mktemp)
+# strip previous macctl section
+awk '
+  BEGIN{skip=0}
+  /^# BEGIN macctl-dns-block$/{skip=1; next}
+  /^# END macctl-dns-block$/{skip=0; next}
+  skip==0{print}
+' "$HOSTS" > "$TMP"
+# ensure trailing newline
+[ -s "$TMP" ] && [ "$(tail -c1 "$TMP" | wc -l)" -eq 0 ] || echo >> "$TMP"
+echo >> "$TMP"
+cat '${qMerged}' >> "$TMP"
+# atomic replace
+cat "$TMP" > "$HOSTS"
+rm -f "$TMP"
+dscacheutil -flushcache 2>/dev/null || true
+killall -HUP mDNSResponder 2>/dev/null || true
+exit 0
+` : `#!/bin/bash
+set -euo pipefail
+HOSTS=/etc/hosts
+TMP=$(mktemp)
+awk '
+  BEGIN{skip=0}
+  /^# BEGIN macctl-dns-block$/{skip=1; next}
+  /^# END macctl-dns-block$/{skip=0; next}
+  skip==0{print}
+' "$HOSTS" > "$TMP"
+cat "$TMP" > "$HOSTS"
+rm -f "$TMP"
+dscacheutil -flushcache 2>/dev/null || true
+killall -HUP mDNSResponder 2>/dev/null || true
+exit 0
+`;
+	writeFileSync(scriptPath, script, { mode: 493 });
+	const apple = `do shell script "/bin/bash " & quoted form of "${scriptPath.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}" with administrator privileges`;
+	const r = spawnSync("osascript", ["-e", apple], {
+		encoding: "utf8",
+		timeout: 3e5
+	});
+	if (r.status !== 0) return (r.stderr || r.stdout || "hosts apply failed").trim() || "hosts apply failed";
+	if (enable) {
+		const { domains } = buildMergedHosts();
+		writeState({
+			enabled: true,
+			domainCount: domains.length,
+			updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+		});
+	} else writeState({
+		enabled: false,
+		updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+	});
+	return null;
+}
+function hostsSectionActive() {
+	try {
+		return readFileSync("/etc/hosts", "utf8").includes(HOSTS_BEGIN);
+	} catch {
+		return false;
+	}
+}
+// src/commands/dns-block.ts
+async function runDnsBlock(opts) {
+	if (opts.seed || opts.sync || opts.on) {
+		const seeded = seedFromAdGuardImport();
+		if (!opts.json) console.log(chalk.dim(`seed AdGuard import: block files +${seeded.block} lines, allow +${seeded.allow}`));
+	}
+	if (opts.sync || opts.on) {
+		const spin = opts.json ? null : ora({
+			text: "Downloading DNS filter lists…",
+			discardStdin: false
+		}).start();
+		const { ok, failed } = await refreshRemoteSources();
+		spin?.stop();
+		if (!opts.json) {
+			for (const s of ok) console.log(chalk.green(`  ✓ ${s}`));
+			for (const s of failed) console.log(chalk.yellow(`  ! ${s}`));
+		}
+	}
+	if (opts.status || !opts.on && !opts.off && !opts.sync && !opts.seed) {
+		const st = readState();
+		const active = hostsSectionActive();
+		if (opts.json) {
+			console.log(JSON.stringify({
+				...st,
+				hostsActive: active,
+				supportDir: DNS_SUPPORT
+			}, null, 2));
+			return;
+		}
+		console.log();
+		console.log(chalk.bold("macctl DNS block"));
+		console.log(chalk.dim("─".repeat(48)));
+		console.log(`Enabled:  ${st.enabled || active ? chalk.green("yes") : chalk.dim("no")}`);
+		console.log(`Hosts:    ${active ? chalk.green("section present") : chalk.dim("not applied")}`);
+		console.log(`Domains:  ${st.domainCount || "—"}`);
+		console.log(`Updated:  ${st.updatedAt || "—"}`);
+		console.log(`Dir:      ${DNS_SUPPORT}`);
+		console.log();
+		console.log(chalk.dim("Sources:"));
+		for (const s of st.sources) console.log(`  ${s.enabled ? "●" : "○"} ${s.name}`);
+		console.log();
+		return;
+	}
+	if (opts.off) {
+		const err = applyHosts(false);
+		if (err) {
+			console.error(chalk.red(err));
+			process.exitCode = 1;
+			return;
+		}
+		console.log(chalk.green("DNS block removed from /etc/hosts"));
+		return;
+	}
+	if (opts.on || opts.sync) {
+		const { domains } = buildMergedHosts();
+		if (!opts.json) console.log(chalk.dim(`Merged ${domains.length} domains → ${DNS_SUPPORT}/merged-hosts.txt`));
+		if (opts.on) {
+			const err = applyHosts(true);
+			if (err) {
+				console.error(chalk.red(err));
+				process.exitCode = 1;
+				return;
+			}
+			console.log(chalk.green(`DNS block ON — ${domains.length} domains in /etc/hosts (one admin prompt)`));
+		} else console.log(chalk.green("Lists refreshed (not applied). Use: macctl dns-block --on"));
+	}
+}
+// src/lib/adblock-rules.ts
+const ADBLOCK_SUPPORT = join(homedir(), "Library", "Application Support", "com.shellingfordh.macctl", "adblock");
+const DNS_IMPORT = join(homedir(), "Library", "Application Support", "com.shellingfordh.macctl", "dns-import");
+const AG_STANDARD_DB = join(homedir(), "Library/Group Containers/TC3Q7MAJXF.com.adguard.mac/Library/Application Support/com.adguard.mac.adguard/filters/agflm_standard.db");
+function ensureDirs() {
+	mkdirSync(ADBLOCK_SUPPORT, { recursive: true });
+}
+function readMeta() {
+	const p = join(ADBLOCK_SUPPORT, "meta.json");
+	if (!existsSync(p)) return null;
+	try {
+		return JSON.parse(readFileSync(p, "utf8"));
+	} catch {
+		return null;
+	}
+}
+/** Split ABP-style text into buckets (cosmetic / network / allow). */
+function splitRules(text) {
+	const all = [];
+	const cosmetic = [];
+	const network = [];
+	const allow = [];
+	const other = [];
+	for (const line of text.split(/\r?\n/)) {
+		const s = line.trim();
+		if (!s) continue;
+		if (s.startsWith("!")) {
+			all.push(s);
+			continue;
+		}
+		all.push(s);
+		if (s.startsWith("@@")) {
+			allow.push(s);
+			continue;
+		}
+		if (s.includes("##") || s.includes("#@#") || s.includes("#?#") || s.includes("#$#") || s.includes("#%#")) {
+			cosmetic.push(s);
+			continue;
+		}
+		if (s.startsWith("||") || s.startsWith("|http") || s.startsWith("/") || /^(0\.0\.0\.0|127\.0\.0\.1)\s+/i.test(s) || /^[a-z0-9.-]+\.[a-z]{2,}$/i.test(s)) {
+			network.push(s);
+			continue;
+		}
+		other.push(s);
+	}
+	return {
+		all,
+		cosmetic,
+		network,
+		allow,
+		other
+	};
+}
+function writeBuckets(buckets, source, notes) {
+	ensureDirs();
+	const header = [
+		"! macctl adblock user rules",
+		`! synced: ${(/* @__PURE__ */ new Date()).toISOString()}`,
+		`! source: ${source}`,
+		"!"
+	].join("\n");
+	writeFileSync(join(ADBLOCK_SUPPORT, "user-rules.txt"), header + "\n" + buckets.all.join("\n") + "\n");
+	writeFileSync(join(ADBLOCK_SUPPORT, "cosmetic.txt"), buckets.cosmetic.join("\n") + (buckets.cosmetic.length ? "\n" : ""));
+	writeFileSync(join(ADBLOCK_SUPPORT, "network.txt"), buckets.network.join("\n") + (buckets.network.length ? "\n" : ""));
+	writeFileSync(join(ADBLOCK_SUPPORT, "allow.txt"), buckets.allow.join("\n") + (buckets.allow.length ? "\n" : ""));
+	writeFileSync(join(ADBLOCK_SUPPORT, "other.txt"), buckets.other.join("\n") + (buckets.other.length ? "\n" : ""));
+	if (!existsSync(join(ADBLOCK_SUPPORT, "custom-picked.txt"))) writeFileSync(join(ADBLOCK_SUPPORT, "custom-picked.txt"), "! Element-picker rules (written by macctl browser helper)\n");
+	const meta = {
+		syncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+		source,
+		total: buckets.all.filter((l) => !l.startsWith("!")).length,
+		cosmetic: buckets.cosmetic.length,
+		network: buckets.network.length,
+		allow: buckets.allow.length,
+		other: buckets.other.length,
+		notes
+	};
+	writeFileSync(join(ADBLOCK_SUPPORT, "meta.json"), JSON.stringify(meta, null, 2) + "\n");
+	return meta;
+}
+function readAdGuardUserRulesFromDb() {
+	if (!existsSync(AG_STANDARD_DB)) return null;
+	const backup = join(DNS_IMPORT, "standard-user-rules.txt");
+	if (existsSync(backup) && readFileSync(backup, "utf8").length > 1e4) return readFileSync(backup, "utf8");
+	const r = spawnSync("sqlite3", [AG_STANDARD_DB, "SELECT rules_text FROM rules_list WHERE filter_id=-2147483648;"], {
+		encoding: "utf8",
+		maxBuffer: 67108864
+	});
+	if (r.status !== 0) return null;
+	const text = (r.stdout || "").trim();
+	return text.length > 0 ? text : null;
+}
+function readChromeAdGuardDnrExtras() {
+	const p = join(homedir(), "Library/Application Support/Google/Chrome/Default/DNR Extension Rules/bgnkhhnnamicmpeenaelnjfhikgbkllg/rules.json");
+	if (!existsSync(p)) return [];
+	try {
+		const arr = JSON.parse(readFileSync(p, "utf8"));
+		const out = [];
+		for (const rule of arr) {
+			const url = rule.condition?.urlFilter;
+			if (!url || rule.action?.type !== "block") continue;
+			out.push(`||${url.replace(/^https?:\/\//, "")}^$important`);
+		}
+		return out;
+	} catch {
+		return [];
+	}
+}
+/**
+* Sync AdGuard-for-Mac user rules (+ Chrome AdGuard DNR customs) into macctl adblock store.
+* Prefer the pre-slim backup under dns-import when present.
+*/
+function syncFromAdGuard() {
+	ensureDirs();
+	const notes = [];
+	let text = "";
+	let source = "";
+	const backup = join(DNS_IMPORT, "standard-user-rules.txt");
+	if (existsSync(backup)) {
+		text = readFileSync(backup, "utf8");
+		source = "adguard-mac-user-rules-backup";
+		notes.push(`imported backup ${backup}`);
+		copyFileSync(backup, join(ADBLOCK_SUPPORT, "source-adguard-user-rules.txt"));
+	} else {
+		const live = readAdGuardUserRulesFromDb();
+		if (live) {
+			text = live;
+			source = "adguard-mac-filters-db";
+			notes.push(`imported live DB ${AG_STANDARD_DB}`);
+		}
+	}
+	if (!text.trim()) return {
+		ok: false,
+		error: "No AdGuard user rules found (backup or DB empty)",
+		meta: {
+			syncedAt: (/* @__PURE__ */ new Date()).toISOString(),
+			source: "none",
+			total: 0,
+			cosmetic: 0,
+			network: 0,
+			allow: 0,
+			other: 0,
+			notes: ["missing rules"]
+		}
+	};
+	const dnr = readChromeAdGuardDnrExtras();
+	if (dnr.length) {
+		text += "\n! --- Chrome AdGuard DNR customs ---\n" + dnr.join("\n") + "\n";
+		notes.push(`merged ${dnr.length} Chrome AdGuard DNR customs`);
+	}
+	const slim = join(DNS_IMPORT, "standard-user-rules-slim.txt");
+	if (existsSync(slim)) notes.push("slim allowlist kept as reference (allow.txt includes @@ from full dump)");
+	return {
+		ok: true,
+		meta: writeBuckets(splitRules(text), source, notes)
+	};
+}
+// src/commands/adblock.ts
+async function runAdblock(opts) {
+	if (opts.sync) {
+		const r = syncFromAdGuard();
+		if (opts.json) {
+			console.log(JSON.stringify(r, null, 2));
+			if (!r.ok) process.exitCode = 1;
+			return;
+		}
+		if (!r.ok) {
+			console.error(chalk.red(r.error || "sync failed"));
+			process.exitCode = 1;
+			return;
+		}
+		const m = r.meta;
+		console.log(chalk.green("AdBlock rules synced into macctl"));
+		console.log(chalk.dim(`  dir:      ${ADBLOCK_SUPPORT}`));
+		console.log(`  source:   ${m.source}`);
+		console.log(`  total:    ${m.total}`);
+		console.log(`  cosmetic: ${m.cosmetic}`);
+		console.log(`  network:  ${m.network}`);
+		console.log(`  allow:    ${m.allow}`);
+		console.log(`  other:    ${m.other}`);
+		for (const n of m.notes) console.log(chalk.dim(`  · ${n}`));
+		console.log();
+		console.log(chalk.dim("Element picker (框选拦截) needs a browser helper next — rules store is ready."));
+		return;
+	}
+	const m = readMeta();
+	if (opts.json) {
+		console.log(JSON.stringify({
+			supportDir: ADBLOCK_SUPPORT,
+			meta: m
+		}, null, 2));
+		return;
+	}
+	console.log();
+	console.log(chalk.bold("macctl adblock"));
+	console.log(chalk.dim("─".repeat(48)));
+	console.log(`Dir: ${ADBLOCK_SUPPORT}`);
+	if (!m) console.log(chalk.yellow("Not synced yet. Run: macctl adblock --sync"));
+	else {
+		console.log(`Synced:   ${m.syncedAt}`);
+		console.log(`Source:   ${m.source}`);
+		console.log(`Total:    ${m.total}`);
+		console.log(`Cosmetic: ${m.cosmetic}`);
+		console.log(`Network:  ${m.network}`);
+		console.log(`Allow:    ${m.allow}`);
+	}
+	console.log();
+}
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.23");
+program.name("macctl").description(t("cli.description")).version("0.3.28");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -3962,7 +4562,7 @@ program.command("status").alias("monitor").description(t("cmd.status")).option("
 program.command("uninstall").description(t("cmd.uninstall")).option("--leftovers-only", "leftovers only").option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).action(async (opts) => {
 	await runUninstall(opts);
 });
-program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("--block-appsupport", "empty + uchg-lock heavy App Support (LarkShell, Steam, …)").option("--unblock-appsupport", "clear uchg so blocked App Support dirs can refill").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
+program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("--block-appsupport", "empty + uchg-lock App Support names from ~/.config/macctl/appsupport-block.txt").option("--unblock-appsupport", "clear uchg so blocked App Support dirs can refill").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
 	await runSystem({
 		...opts,
 		blockAppsupport: opts.blockAppsupport,
@@ -3986,6 +4586,16 @@ program.command("update").description(t("cmd.update")).action(() => {
 });
 program.command("chrome-limit").description("Chrome Memory Limit (default ON · GB budget + renderer cap)").option("--on", "enable (default)").option("--off", "disable").option("--open", "launch Chrome with limits").option("--status", "show status").option("--gb <n>", "memory budget GB: 2|3|4|6|8").option("--renderers <n>", "cap renderers: 2|3|4|6|8").option("--limit <n>", "alias for --gb").action(async (opts) => {
 	await runChromeLimit(opts);
+});
+program.command("dns-block").description("DNS domain block via /etc/hosts (AdGuard lists + allowlist)").option("--status", "show status").option("--sync", "download/refresh filter lists").option("--seed", "import AdGuard export if present").option("--on", "merge lists and apply to /etc/hosts (admin once)").option("--off", "remove macctl section from /etc/hosts").option("--json", t("opt.json")).action(async (opts) => {
+	await runDnsBlock(opts);
+});
+program.command("adblock").description("Sync / show ABP cosmetic+network rules (from AdGuard)").option("--status", "show status").option("--sync", "import AdGuard user rules into macctl store").option("--json", t("opt.json")).action(async (opts) => {
+	await runAdblock({
+		status: opts.status || !opts.sync && !opts.json,
+		sync: opts.sync,
+		json: opts.json
+	});
 });
 program.command("doctor").description(t("cmd.doctor")).action(() => {
 	const p = getPlatformInfo();

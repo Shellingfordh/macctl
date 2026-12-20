@@ -6,7 +6,7 @@ import type { CategoryId, CleanableItem } from '../types.js';
 import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
 import { removePath } from '../lib/fs.js';
 import { removeOllamaModel } from '../lib/ollama.js';
-import { adminRemovePath } from '../lib/admin-rm.js';
+import { adminRemovePaths } from '../lib/admin-rm.js';
 import { formatSize } from '../lib/size.js';
 import { appendHistory } from '../lib/history.js';
 import { getPlatformInfo } from '../platform.js';
@@ -195,13 +195,29 @@ export async function runClean(opts: {
   let freed = 0;
   let okCount = 0;
   const errors: string[] = [];
-  for (const item of selected) {
+
+  // Root orphans: one admin password for the whole batch
+  const rootItems = selected.filter((i) => i.category === 'root-orphans');
+  const otherItems = selected.filter((i) => i.category !== 'root-orphans');
+  if (rootItems.length) {
+    if (delSpinner) delSpinner.text = t('clean.deleting');
+    const adminResults = adminRemovePaths(rootItems.map((i) => i.path));
+    for (const item of rootItems) {
+      const err = adminResults.get(item.path) ?? null;
+      if (err) {
+        errors.push(`${shortPath(item.path)}: ${err}`);
+      } else {
+        freed += item.size;
+        okCount += 1;
+      }
+    }
+  }
+
+  for (const item of otherItems) {
     if (delSpinner) delSpinner.text = t('clean.deletingPath', { path: shortPath(item.path) });
     let err: string | null;
     if (item.path.startsWith('ollama:')) {
       err = await removeOllamaModel(item.path.slice('ollama:'.length));
-    } else if (item.category === 'root-orphans') {
-      err = adminRemovePath(item.path);
     } else {
       err = await removePath(item.path, { emptyOnly: item.emptyOnly });
     }

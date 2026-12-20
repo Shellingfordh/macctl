@@ -24,7 +24,7 @@ export async function runSystem(opts: {
   quicklook?: boolean;
   spotlight?: boolean;
   loginCache?: boolean;
-  /** Empty + uchg-lock heavy Application Support dirs (LarkShell, Steam, …). */
+  /** Empty + uchg-lock Application Support dirs listed in appsupport-block.txt. */
   blockAppsupport?: boolean;
   /** Clear uchg so those apps can write again. */
   unblockAppsupport?: boolean;

@@ -4,38 +4,52 @@ import { join } from 'path';
 import { spawnSync } from 'child_process';
 import { HOME } from './paths.js';
 
-/** Default App Support folder names that refill multi‑GB client data (not safe junk). */
-export const DEFAULT_APPSUPPORT_BLOCK = ['LarkShell', 'Steam'] as const;
-
 const CONFIG_DIR = join(HOME, '.config', 'macctl');
-const CONFIG_FILE = join(CONFIG_DIR, 'appsupport-block.txt');
+export const APPSUPPORT_BLOCK_FILE = join(CONFIG_DIR, 'appsupport-block.txt');
 const APP_SUPPORT = join(HOME, 'Library', 'Application Support');
 
+const TEMPLATE = `# Application Support folder names to empty + uchg-lock (one name per line).
+# No built-in defaults — only names listed here are pinned.
+# Examples (uncomment to enable):
+# LarkShell
+# Steam
+`;
+
+/** Ensure config exists (comment-only template). Never invents LarkShell/Steam. */
+export async function ensureAppSupportBlockConfig(): Promise<void> {
+  await mkdir(CONFIG_DIR, { recursive: true });
+  if (!existsSync(APPSUPPORT_BLOCK_FILE)) {
+    await writeFile(APPSUPPORT_BLOCK_FILE, TEMPLATE, 'utf8');
+  }
+}
+
+/** Names from ~/.config/macctl/appsupport-block.txt only (no hardcoded defaults). */
 export async function loadAppSupportBlockList(): Promise<string[]> {
-  const set = new Set<string>(DEFAULT_APPSUPPORT_BLOCK);
+  await ensureAppSupportBlockConfig();
+  const set = new Set<string>();
   try {
-    const text = await readFile(CONFIG_FILE, 'utf8');
+    const text = await readFile(APPSUPPORT_BLOCK_FILE, 'utf8');
     for (const line of text.split('\n')) {
       const name = line.trim();
       if (!name || name.startsWith('#')) continue;
+      if (name.includes('/') || name.includes('..') || name.startsWith('.')) continue;
       set.add(name);
     }
   } catch {
-    // no user overrides
+    // empty
   }
   return [...set].sort((a, b) => a.localeCompare(b));
 }
 
 export async function saveAppSupportBlockList(names: string[]): Promise<void> {
   await mkdir(CONFIG_DIR, { recursive: true });
-  const extra = names.filter((n) => !(DEFAULT_APPSUPPORT_BLOCK as readonly string[]).includes(n));
   const body = [
-    '# Extra Application Support names to empty + uchg-lock (one per line).',
-    '# Defaults always include: LarkShell, Steam',
-    ...extra,
+    '# Application Support folder names to empty + uchg-lock (one name per line).',
+    '# No built-in defaults — edit this file to choose what to pin.',
+    ...names.filter((n) => n && !n.startsWith('#')),
     '',
   ].join('\n');
-  await writeFile(CONFIG_FILE, body, 'utf8');
+  await writeFile(APPSUPPORT_BLOCK_FILE, body, 'utf8');
 }
 
 function chflags(path: string, flag: 'uchg' | 'nouchg'): { ok: boolean; out: string } {
@@ -45,10 +59,13 @@ function chflags(path: string, flag: 'uchg' | 'nouchg'): { ok: boolean; out: str
 
 /**
  * Empty each blocked Application Support folder and set uchg so the app cannot refill it.
- * Steam / Lark will fail to store data until: chflags nouchg <dir>
+ * List comes only from appsupport-block.txt (or an explicit `names` argument).
  */
 export async function pinAppSupportBlocks(names?: string[]): Promise<{ name: string; ok: boolean; detail: string }[]> {
   const list = names?.length ? names : await loadAppSupportBlockList();
+  if (list.length === 0) {
+    return [{ name: '(none)', ok: true, detail: `empty list — edit ${APPSUPPORT_BLOCK_FILE}` }];
+  }
   const out: { name: string; ok: boolean; detail: string }[] = [];
   for (const name of list) {
     if (name.includes('/') || name.includes('..') || name.startsWith('.')) {
@@ -77,6 +94,9 @@ export async function pinAppSupportBlocks(names?: string[]): Promise<{ name: str
 
 export async function unpinAppSupportBlocks(names?: string[]): Promise<{ name: string; ok: boolean; detail: string }[]> {
   const list = names?.length ? names : await loadAppSupportBlockList();
+  if (list.length === 0) {
+    return [{ name: '(none)', ok: true, detail: `empty list — edit ${APPSUPPORT_BLOCK_FILE}` }];
+  }
   const out: { name: string; ok: boolean; detail: string }[] = [];
   for (const name of list) {
     const path = join(APP_SUPPORT, name);

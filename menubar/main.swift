@@ -482,9 +482,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     ChromeMemoryLimit.registerDefaults()
     NSApp.setActivationPolicy(.accessory)
+    // Paint the status item first — Quit & Reopen must feel instant.
     ensureStatusItem()
+    statusItem.button?.title = " …"
     rebuildMenu()
-    // Warm CPU delta + light bar sample (no Node, no ioreg)
     refreshMetricsAsync(heavy: false, force: true)
     startBarTimer()
     NSWorkspace.shared.notificationCenter.addObserver(
@@ -499,22 +500,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       name: NSWorkspace.willPowerOffNotification,
       object: nil
     )
-    // Prefetch portable Node once (if needed) so Quick Clean doesn’t download+prompt together
-    DispatchQueue.global(qos: .utility).async {
-      _ = Self.ensureEngine()
-    }
-    // Chrome Memory Limit — default ON (cold-start flags only)
-    ChromeMemoryLimit.applyOnLaunchIfEnabled()
-    // After Chrome quits for a while, soft-reclaim inactive/compressed RAM
-    MemoryReclaimWatcher.start()
     NotificationCenter.default.addObserver(
       self,
       selector: #selector(onSoftReclaim),
       name: .macctlDidSoftReclaimMemory,
       object: nil
     )
-    // Auto-update from GitHub Releases (silent; relaunches if newer)
-    DispatchQueue.main.asyncAfter(deadline: .now() + 8) {
+    // Defer everything else so FDA relaunch isn’t blocked by Node/Chrome/network.
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+      _ = Self.ensureEngine()
+      ChromeMemoryLimit.applyOnLaunchIfEnabled()
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+      MemoryReclaimWatcher.start()
+    }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 20) {
       AutoUpdater.checkInBackground(force: false)
     }
   }
@@ -532,11 +532,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     refreshMetricsAsync(heavy: false, force: true)
   }
 
-  /// Settings → Full Disk Access → Quit & Reopen often fails for LSUIElement apps;
-  /// we self-relaunch unless the user chose Quit in our menu (or the Mac is powering off).
+  /// Settings → Full Disk Access → Quit & Reopen often SIGKILLs LSUIElement apps
+  /// (no `applicationWillTerminate`). Watchdog is armed when opening FDA Settings.
   func applicationWillTerminate(_ notification: Notification) {
-    guard !userRequestedQuit, !systemShuttingDown else { return }
-    Self.scheduleRelaunch(bundlePath: Bundle.main.bundlePath)
+    if userRequestedQuit || systemShuttingDown {
+      Self.writeSkipRelaunch()
+      return
+    }
+    // Graceful terminate path — short window is enough.
+    Self.armQuitReopenWatchdog(bundlePath: Bundle.main.bundlePath, windowSeconds: 12)
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -568,42 +572,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
-  /// Detached relaunch so Privacy Settings “Quit & Reopen” brings the menu bar back.
-  /// Write a temp script + nohup so children survive our SIGHUP on terminate.
-  private static func scheduleRelaunch(bundlePath: String) {
+  private static var menubarSupportDir: String {
+    NSHomeDirectory() + "/Library/Application Support/com.shellingfordh.macctl.menubar"
+  }
+
+  private static var skipRelaunchPath: String {
+    menubarSupportDir + "/skip-relaunch"
+  }
+
+  private static func writeSkipRelaunch() {
+    try? FileManager.default.createDirectory(
+      atPath: menubarSupportDir,
+      withIntermediateDirectories: true
+    )
+    try? "1".write(toFile: skipRelaunchPath, atomically: true, encoding: .utf8)
+  }
+
+  private static func clearSkipRelaunch() {
+    try? FileManager.default.removeItem(atPath: skipRelaunchPath)
+  }
+
+  /// Detached watchdog: if MacctlMenu disappears (FDA Quit & Reopen), bring it back fast.
+  /// Logs to App Support (not /tmp — disk-full friendly). Uses `open -g "$APP"` (path, not `-a`).
+  private static func armQuitReopenWatchdog(bundlePath: String, windowSeconds: Int) {
+    clearSkipRelaunch()
     let app: String = {
       if bundlePath.hasSuffix(".app"), FileManager.default.fileExists(atPath: bundlePath) {
         return bundlePath
       }
       return "/Applications/MacctlMenu.app"
     }()
-    // Prefer App Support — /tmp often fails when the disk is nearly full.
-    let support = NSHomeDirectory()
-      + "/Library/Application Support/com.shellingfordh.macctl.menubar"
-    try? FileManager.default.createDirectory(
-      atPath: support,
-      withIntermediateDirectories: true
-    )
-    let scriptPath = support + "/relaunch.sh"
+    let support = menubarSupportDir
+    try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
+    let scriptPath = support + "/relaunch-watchdog.sh"
+    let logPath = support + "/relaunch.log"
+    let skipPath = skipRelaunchPath
     let body = """
     #!/bin/bash
-    sleep 1.6
-    /usr/bin/open -a "\(app)"
-    sleep 1.5
-    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
-      /usr/bin/open -a "/Applications/MacctlMenu.app"
-    fi
+    APP=\(shellEscape(app))
+    FALLBACK='/Applications/MacctlMenu.app'
+    LOG=\(shellEscape(logPath))
+    SKIP=\(shellEscape(skipPath))
+    WINDOW=\(max(8, windowSeconds))
+    mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
+    exec >>"$LOG" 2>&1
+    echo "$(date '+%F %T') watchdog start ${WINDOW}s app=$APP"
+    END=$((SECONDS + WINDOW))
+    SAW_DOWN=0
+    while (( SECONDS < END )); do
+      if [[ -f "$SKIP" ]]; then
+        echo "$(date '+%F %T') skip-relaunch — exit"
+        exit 0
+      fi
+      if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+        if (( SAW_DOWN == 1 )); then
+          echo "$(date '+%F %T') back up pid=$(/usr/bin/pgrep -x MacctlMenu | head -1)"
+          exit 0
+        fi
+        sleep 0.3
+        continue
+      fi
+      SAW_DOWN=1
+      echo "$(date '+%F %T') down — open -g"
+      # Path form (not `open -a path`); -g = background, no focus steal
+      /usr/bin/open -g "$APP" 2>/dev/null \\
+        || /usr/bin/open -g "$FALLBACK" 2>/dev/null \\
+        || /usr/bin/open -g -a MacctlMenu 2>/dev/null \\
+        || true
+      # Poll quickly so the icon returns in ~1s, not 3s+
+      for _ in 1 2 3 4 5 6; do
+        sleep 0.25
+        if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+          echo "$(date '+%F %T') launched ok"
+          exit 0
+        fi
+      done
+    done
+    echo "$(date '+%F %T') watchdog end (no relaunch)"
     """
     try? body.write(toFile: scriptPath, atomically: true, encoding: .utf8)
-    try? FileManager.default.setAttributes(
-      [.posixPermissions: 0o755],
-      ofItemAtPath: scriptPath
-    )
+    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
     let proc = Process()
     proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+    // Double-fork via nohup so TCC SIGKILL / SIGHUP cannot take the watchdog with us.
     proc.arguments = [
       "-c",
-      "/usr/bin/nohup /bin/bash \(shellEscape(scriptPath)) >/tmp/macctl-relaunch.log 2>&1 &",
+      "(/usr/bin/nohup /bin/bash \(shellEscape(scriptPath)) >/dev/null 2>&1 &)",
     ]
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
@@ -673,6 +727,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
+    let dnsTitle = DnsBlock.isEnabled() ? L("dnsBlockOn") : L("dnsBlockOff")
+    let dnsItem = item(dnsTitle, #selector(toggleDnsBlock), enabled: !busy, symbol: "shield.lefthalf.filled")
+    dnsItem.state = DnsBlock.isEnabled() ? .on : .off
+    menu.addItem(dnsItem)
     menu.addItem(.separator())
     // One row: hover/pull right → enable + GB + renderers + open
     chromeLimitItem = NSMenuItem(
@@ -842,6 +900,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() {
     userRequestedQuit = true
+    Self.writeSkipRelaunch()
     NSApp.terminate(nil)
   }
 
@@ -917,6 +976,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
           self?.refreshMetricsAsync(heavy: false, force: true)
         }
+      }
+    }
+  }
+
+  @objc private func toggleDnsBlock() {
+    let turningOn = !DnsBlock.isEnabled()
+    setBusy(true)
+    statusItem.button?.title = " " + L("dnsBlockApplying")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let err = DnsBlock.setEnabled(turningOn)
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        if let err {
+          self.alert(L("dnsBlockFail"), err)
+        } else {
+          let n = DnsBlock.domainCount()
+          let detail = turningOn
+            ? "\(L("dnsBlockOn")) · \(n) domains"
+            : L("dnsBlockOff")
+          self.alert(L("dnsBlockDone"), detail)
+        }
+        self.rebuildMenu(force: true)
+        self.refreshMetricsAsync(heavy: false, force: true)
       }
     }
   }
@@ -1044,10 +1126,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       a.addButton(withTitle: L("cancel"))
       NSApp.activate(ignoringOtherApps: true)
       let resp = a.runModal()
-      if resp == .alertFirstButtonReturn {
-        FullDiskAccess.openSystemSettings()
-      } else if resp == .alertSecondButtonReturn {
-        _ = FullDiskAccess.resetGrant()
+      if resp == .alertFirstButtonReturn || resp == .alertSecondButtonReturn {
+        // Arm BEFORE Settings: Quit & Reopen often SIGKILLs us (willTerminate never runs).
+        Self.armQuitReopenWatchdog(bundlePath: Bundle.main.bundlePath, windowSeconds: 90)
+        if resp == .alertSecondButtonReturn {
+          _ = FullDiskAccess.resetGrant()
+        }
         FullDiskAccess.openSystemSettings()
       }
       return
