@@ -718,21 +718,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     menu.addItem(.separator())
 
-    // Clean = pick sensitive categories; Quick clean = safe defaults, no confirm
-    // Clean… = pick incl. risky (large files / dupes). Quick = safe defaults, no prompt.
-    menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
-    menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
+    // Clean ▸ — Clean… / Quick / Admin root leftovers
+    let cleanRoot = NSMenuItem(title: L("menuClean"), action: nil, keyEquivalent: "")
+    cleanRoot.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)
+    cleanRoot.image?.isTemplate = true
+    let cleanSub = NSMenu()
+    cleanSub.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
+    cleanSub.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
+    cleanSub.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
+    cleanRoot.submenu = cleanSub
+    cleanRoot.isEnabled = !busy
+    menu.addItem(cleanRoot)
+
     // One tap: thin purgeable disk + soft-reclaim RAM
     menu.addItem(item(L("purgeable"), #selector(runPurgeableAndReclaim), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
-    menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
-    menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
-    menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
+
+    // App Support ▸ — Refresh list & pin / Unpin
+    let appSupportRoot = NSMenuItem(title: L("menuAppSupport"), action: nil, keyEquivalent: "")
+    appSupportRoot.image = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)
+    appSupportRoot.image?.isTemplate = true
+    let appSupportSub = NSMenu()
+    appSupportSub.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "arrow.clockwise"))
+    appSupportSub.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
+    appSupportRoot.submenu = appSupportSub
+    appSupportRoot.isEnabled = !busy
+    menu.addItem(appSupportRoot)
+
     let dnsTitle = DnsBlock.isEnabled() ? L("dnsBlockOn") : L("dnsBlockOff")
     let dnsItem = item(dnsTitle, #selector(toggleDnsBlock), enabled: !busy, symbol: "shield.lefthalf.filled")
     dnsItem.state = DnsBlock.isEnabled() ? .on : .off
     menu.addItem(dnsItem)
-    menu.addItem(.separator())
-    // One row: hover/pull right → enable + GB + renderers + open
+
+    // Chrome Memory Limit ▸ (unchanged internals)
     chromeLimitItem = NSMenuItem(
       title: String(format: L("chromeLimit.toggleFmt"), ChromeMemoryLimit.limitGB),
       action: nil,
@@ -793,13 +810,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     chromeLimitItem.submenu = chromeSub
     chromeLimitItem.state = ChromeMemoryLimit.isEnabled ? .on : .off
     menu.addItem(chromeLimitItem)
-    menu.addItem(.separator())
-    menu.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
-    menu.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
-    menu.addItem(.separator())
+
+    // More ▸ — Status / Doctor / Start at Login
+    let moreRoot = NSMenuItem(title: L("menuMore"), action: nil, keyEquivalent: "")
+    moreRoot.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil)
+    moreRoot.image?.isTemplate = true
+    let moreSub = NSMenu()
+    moreSub.addItem(item(L("status"), #selector(runStatus), enabled: !busy, symbol: "gauge.with.dots.needle.67percent"))
+    moreSub.addItem(item(L("doctor"), #selector(runDoctor), enabled: !busy, symbol: "stethoscope"))
     startAtLoginItem = item(L("startAtLogin"), #selector(openStartAtLoginSettings), enabled: true, symbol: "power.circle")
     applyStartAtLoginCheckmark()
-    menu.addItem(startAtLoginItem)
+    moreSub.addItem(startAtLoginItem)
+    moreRoot.submenu = moreSub
+    menu.addItem(moreRoot)
+
     menu.addItem(.separator())
     let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
     let verItem = NSMenuItem(title: String(format: L("versionLine"), ver), action: nil, keyEquivalent: "")

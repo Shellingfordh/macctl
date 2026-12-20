@@ -22,7 +22,7 @@ const program = new Command();
 program
   .name('macctl')
   .description(t('cli.description'))
-  .version('0.3.28');
+  .version('0.3.29');
 
 program
   .command('clean', { isDefault: true })
@@ -90,7 +90,7 @@ program
   .option('--quicklook', 'Quick Look')
   .option('--spotlight', 'Spotlight')
   .option('--login-cache', 'login items cache')
-  .option('--block-appsupport', 'empty + uchg-lock App Support names from ~/.config/macctl/appsupport-block.txt')
+  .option('--block-appsupport', 'scan ≥200MB App Support folders, write config (protected denylist), empty + uchg-lock eligible names')
   .option('--unblock-appsupport', 'clear uchg so blocked App Support dirs can refill')
   .option('-d, --dry-run', t('opt.dryRun'))
   .option('-y, --yes', t('opt.yes'))

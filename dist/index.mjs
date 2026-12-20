@@ -235,7 +235,7 @@ async function exists(path) {
 		return false;
 	}
 }
-function isProtected(path) {
+function isProtected$1(path) {
 	const r = resolve(path);
 	if (r === "/" || r === HOME$1) return true;
 	return PROTECTED.some((p) => r === p || r.startsWith(p + "/"));
@@ -318,7 +318,7 @@ async function emptyDirectory(dir) {
 	return lastErr ?? "EMPTY_FAILED";
 }
 async function removePath(path, opts) {
-	if (isProtected(path)) return "PROTECTED_PATH";
+	if (isProtected$1(path)) return "PROTECTED_PATH";
 	if (opts?.emptyOnly || shouldEmptyOnly(path)) try {
 		const s = await lstat(path);
 		if (s.isDirectory() && !s.isSymbolicLink()) return emptyDirectory(path);
@@ -3030,27 +3030,135 @@ async function runAnalyze(opts = {}) {
 const CONFIG_DIR = join(HOME, ".config", "macctl");
 const APPSUPPORT_BLOCK_FILE = join(CONFIG_DIR, "appsupport-block.txt");
 const APP_SUPPORT = join(HOME, "Library", "Application Support");
-const TEMPLATE = `# Application Support folder names to empty + uchg-lock (one name per line).
-# No built-in defaults — only names listed here are pinned.
-# Examples (uncomment to enable):
-# LarkShell
-# Steam
-`;
-/** Ensure config exists (comment-only template). Never invents LarkShell/Steam. */
-async function ensureAppSupportBlockConfig() {
-	await mkdir(CONFIG_DIR, { recursive: true });
-	if (!existsSync(APPSUPPORT_BLOCK_FILE)) await writeFile(APPSUPPORT_BLOCK_FILE, TEMPLATE, "utf8");
+/** Never pin these even if oversized (browsers / IDEs / Apple / macctl). */
+const PROTECTED_EXACT = new Set([
+	"Google",
+	"Chromium",
+	"BraveSoftware",
+	"Arc",
+	"Microsoft Edge",
+	"Cursor",
+	"Code",
+	"Code - Insiders",
+	"Antigravity IDE",
+	"AddressBook",
+	"iCloud",
+	"Knowledge",
+	"CallHistoryDB",
+	"Firefox",
+	"Safari",
+	"com.apple.ProtectedCloudStorage",
+	"com.apple.wallpaper",
+	"com.apple.siri.inference",
+	"com.apple.iTunesCloud",
+	"com.apple.ap.promotedcontentd",
+	"com.apple.sbd"
+].map((s) => s.toLowerCase()));
+function isProtected(name) {
+	const n = name.toLowerCase();
+	if (PROTECTED_EXACT.has(n)) return true;
+	if (n.startsWith("com.apple.")) return true;
+	if (n.startsWith("com.shellingfordh.")) return true;
+	if (n.startsWith("claude")) return true;
+	if (n.includes("chrome")) return true;
+	if (n === "google" || n.startsWith("google ")) return true;
+	return false;
 }
-/** Names from ~/.config/macctl/appsupport-block.txt only (no hardcoded defaults). */
-async function loadAppSupportBlockList() {
-	await ensureAppSupportBlockConfig();
+function formatMB(bytes) {
+	return `${Math.round(bytes / 1048576)}MB`;
+}
+/** Approximate folder size via `du -sk` (fast enough for top-level scan). */
+function folderBytes(path) {
+	const r = spawnSync("/usr/bin/du", ["-sk", path], { encoding: "utf8" });
+	if (r.status !== 0) return 0;
+	const kb = parseInt((r.stdout || "").trim().split(/\s+/)[0] || "0", 10);
+	return Number.isFinite(kb) ? kb * 1024 : 0;
+}
+/** Scan Application Support top-level dirs ≥ threshold. */
+async function scanHeavyAppSupport() {
+	if (!existsSync(APP_SUPPORT)) return [];
+	const names = await readdir(APP_SUPPORT);
+	const out = [];
+	for (const name of names) {
+		if (name.startsWith(".")) continue;
+		const path = join(APP_SUPPORT, name);
+		try {
+			if (!(await stat(path)).isDirectory()) continue;
+		} catch {
+			continue;
+		}
+		const bytes = folderBytes(path);
+		if (bytes < 209715200) continue;
+		out.push({
+			name,
+			bytes,
+			protected: isProtected(name)
+		});
+	}
+	out.sort((a, b) => b.bytes - a.bytes);
+	return out;
+}
+/**
+* Re-scan oversized folders and rewrite appsupport-block.txt.
+* Active (uncommented) lines = eligible to pin; protected appear as `# skip (protected):`.
+* Preserves user-added active names that still exist on disk even if under threshold.
+*/
+async function refreshAppSupportBlockConfig() {
+	await mkdir(CONFIG_DIR, { recursive: true });
+	const scanned = await scanHeavyAppSupport();
+	const previousActive = await loadAppSupportBlockList({ refresh: false });
+	const activeSet = /* @__PURE__ */ new Set();
+	for (const s of scanned) if (!s.protected) activeSet.add(s.name);
+	for (const name of previousActive) {
+		if (isProtected(name)) continue;
+		const path = join(APP_SUPPORT, name);
+		if (existsSync(path)) activeSet.add(name);
+	}
+	const active = [...activeSet].sort((a, b) => a.localeCompare(b));
+	const protectedRows = scanned.filter((s) => s.protected);
+	const sizeByName = new Map(scanned.map((s) => [s.name, s.bytes]));
+	const lines = [
+		"# macctl App Support pin list — auto-refreshed from oversized folders (≥200MB).",
+		`# Updated: ${(/* @__PURE__ */ new Date()).toISOString()}`,
+		"# Active lines (no #) are emptied + uchg-locked on pin.",
+		"# Protected oversized folders are listed below as comments and are never pinned.",
+		""
+	];
+	if (active.length === 0) lines.push("# (no eligible heavy folders to pin)");
+	else {
+		lines.push("# --- pin targets ---");
+		for (const name of active) {
+			const b = sizeByName.get(name);
+			lines.push(b != null ? `${name}  # ${formatMB(b)}` : name);
+		}
+	}
+	lines.push("");
+	if (protectedRows.length) {
+		lines.push("# --- skip (protected) ---");
+		for (const s of protectedRows) lines.push(`# skip (protected): ${s.name} · ${formatMB(s.bytes)}`);
+	}
+	lines.push("");
+	await writeFile(APPSUPPORT_BLOCK_FILE, lines.join("\n"), "utf8");
+	return {
+		active,
+		protected: protectedRows,
+		file: APPSUPPORT_BLOCK_FILE
+	};
+}
+/** Active pin names from config (non-comment lines). */
+async function loadAppSupportBlockList(opts) {
+	if (opts?.refresh) return (await refreshAppSupportBlockConfig()).active;
+	if (!existsSync(APPSUPPORT_BLOCK_FILE)) return (await refreshAppSupportBlockConfig()).active;
 	const set = /* @__PURE__ */ new Set();
 	try {
 		const text = await readFile(APPSUPPORT_BLOCK_FILE, "utf8");
 		for (const line of text.split("\n")) {
-			const name = line.trim();
+			let name = line.trim();
 			if (!name || name.startsWith("#")) continue;
-			if (name.includes("/") || name.includes("..") || name.startsWith(".")) continue;
+			const hash = name.indexOf("#");
+			if (hash >= 0) name = name.slice(0, hash).trim();
+			if (!name || name.includes("/") || name.includes("..") || name.startsWith(".")) continue;
+			if (isProtected(name)) continue;
 			set.add(name);
 		}
 	} catch {}
@@ -3063,16 +3171,13 @@ function chflags(path, flag) {
 		out: (r.stderr || r.stdout || "").trim()
 	};
 }
-/**
-* Empty each blocked Application Support folder and set uchg so the app cannot refill it.
-* List comes only from appsupport-block.txt (or an explicit `names` argument).
-*/
+/** Refresh config then pin active names. */
 async function pinAppSupportBlocks(names) {
-	const list = names?.length ? names : await loadAppSupportBlockList();
+	const list = names?.length ? names.filter((n) => !isProtected(n)) : (await refreshAppSupportBlockConfig()).active;
 	if (list.length === 0) return [{
 		name: "(none)",
-		ok: true,
-		detail: `empty list — edit ${APPSUPPORT_BLOCK_FILE}`
+		ok: false,
+		detail: `no eligible heavy folders (≥200MB outside protected list) — see ${APPSUPPORT_BLOCK_FILE}`
 	}];
 	const out = [];
 	for (const name of list) {
@@ -3111,12 +3216,16 @@ async function pinAppSupportBlocks(names) {
 	return out;
 }
 async function unpinAppSupportBlocks(names) {
-	const list = names?.length ? names : await loadAppSupportBlockList();
-	if (list.length === 0) return [{
-		name: "(none)",
-		ok: true,
-		detail: `empty list — edit ${APPSUPPORT_BLOCK_FILE}`
-	}];
+	const list = names?.length ? names : await loadAppSupportBlockList({ refresh: false });
+	if (list.length === 0) {
+		const refreshed = await refreshAppSupportBlockConfig();
+		if (refreshed.active.length === 0) return [{
+			name: "(none)",
+			ok: false,
+			detail: `no active pin targets — see ${APPSUPPORT_BLOCK_FILE}`
+		}];
+		return unpinAppSupportBlocks(refreshed.active);
+	}
 	const out = [];
 	for (const name of list) {
 		const path = join(APP_SUPPORT, name);
@@ -4537,7 +4646,7 @@ async function runAdblock(opts) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.28");
+program.name("macctl").description(t("cli.description")).version("0.3.29");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
@@ -4562,7 +4671,7 @@ program.command("status").alias("monitor").description(t("cmd.status")).option("
 program.command("uninstall").description(t("cmd.uninstall")).option("--leftovers-only", "leftovers only").option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).action(async (opts) => {
 	await runUninstall(opts);
 });
-program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("--block-appsupport", "empty + uchg-lock App Support names from ~/.config/macctl/appsupport-block.txt").option("--unblock-appsupport", "clear uchg so blocked App Support dirs can refill").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
+program.command("system").description(t("cmd.system")).option("--dns", "DNS").option("--purgeable", "purgeable").option("--memory", "purge").option("--quicklook", "Quick Look").option("--spotlight", "Spotlight").option("--login-cache", "login items cache").option("--block-appsupport", "scan ≥200MB App Support folders, write config (protected denylist), empty + uchg-lock eligible names").option("--unblock-appsupport", "clear uchg so blocked App Support dirs can refill").option("-d, --dry-run", t("opt.dryRun")).option("-y, --yes", t("opt.yes")).action(async (opts) => {
 	await runSystem({
 		...opts,
 		blockAppsupport: opts.blockAppsupport,

@@ -247,8 +247,8 @@ enum AppCleaner {
     let before = volumeFreeBytes()
     let items = collect(ids: quickCategories, measure: false)
     var r = delete(items, parallel: true)
-    // Only pin names the user listed — never hardcode LarkShell/Steam.
-    let pin = pinAppSupportBlocks()
+    // Re-pin existing config targets only (no full scan — menu Refresh does that).
+    let pin = pinAppSupportBlocks(refresh: false)
     if !pin.ok, r.errors.count < 8 {
       r.errors.append(pin.detail)
     }
@@ -274,52 +274,164 @@ enum AppCleaner {
     ].filter { FileManager.default.fileExists(atPath: $0) }
   }
 
-  /// Config-only list (no hardcoded LarkShell/Steam). One folder name per line.
+  /// Config path — rewritten by refresh from real oversized folders.
   private static var blockListFile: String {
     p(".config", "macctl", "appsupport-block.txt")
   }
 
-  private static let blockListTemplate = """
-  # Application Support folder names to empty + uchg-lock (one name per line).
-  # No built-in defaults — only names listed here are pinned.
-  # Examples (uncomment to enable):
-  # LarkShell
-  # Steam
-  """
+  private static let appSupportSizeThreshold: Int64 = 200 * 1024 * 1024
 
-  static func ensureAppSupportBlockConfig() {
-    let fm = FileManager.default
-    let dir = (blockListFile as NSString).deletingLastPathComponent
-    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    if !fm.fileExists(atPath: blockListFile) {
-      try? blockListTemplate.write(toFile: blockListFile, atomically: true, encoding: .utf8)
-    }
+  private static func isProtectedAppSupport(_ name: String) -> Bool {
+    let n = name.lowercased()
+    let exact: Set<String> = [
+      "google", "chromium", "bravesoftware", "arc", "microsoft edge",
+      "cursor", "code", "code - insiders", "antigravity ide",
+      "addressbook", "icloud", "knowledge", "callhistorydb",
+      "firefox", "safari",
+      "com.apple.protectedcloudstorage", "com.apple.wallpaper",
+      "com.apple.siri.inference", "com.apple.itunescloud",
+      "com.apple.ap.promotedcontentd", "com.apple.sbd",
+    ]
+    if exact.contains(n) { return true }
+    if n.hasPrefix("com.apple.") { return true }
+    if n.hasPrefix("com.shellingfordh.") { return true }
+    if n.hasPrefix("claude") { return true }
+    if n.contains("chrome") { return true }
+    return false
   }
 
-  static func loadAppSupportBlockList() -> [String] {
-    ensureAppSupportBlockConfig()
+  private static func folderBytesApprox(_ path: String) -> Int64 {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/du")
+    task.arguments = ["-sk", path]
+    let out = Pipe()
+    task.standardOutput = out
+    task.standardError = FileHandle.nullDevice
+    do { try task.run() } catch { return 0 }
+    task.waitUntilExit()
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    let s = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let kb = Int64(s.split(whereSeparator: \.isWhitespace).first.flatMap { Int64($0) } ?? 0)
+    return kb * 1024
+  }
+
+  private static func formatMB(_ bytes: Int64) -> String {
+    "\(bytes / (1024 * 1024))MB"
+  }
+
+  /// Parse active names from config file only (no refresh — avoids recursion).
+  private static func parseAppSupportBlockFile() -> [String] {
+    guard FileManager.default.fileExists(atPath: blockListFile),
+          let text = try? String(contentsOfFile: blockListFile, encoding: .utf8) else {
+      return []
+    }
     var set = Set<String>()
-    if let text = try? String(contentsOfFile: blockListFile, encoding: .utf8) {
-      for line in text.split(separator: "\n") {
-        let name = line.trimmingCharacters(in: .whitespaces)
-        if name.isEmpty || name.hasPrefix("#") { continue }
-        if name.contains("/") || name.contains("..") || name.hasPrefix(".") { continue }
-        set.insert(name)
+    for line in text.split(separator: "\n") {
+      var name = line.trimmingCharacters(in: .whitespaces)
+      if name.isEmpty || name.hasPrefix("#") { continue }
+      if let hash = name.firstIndex(of: "#") {
+        name = String(name[..<hash]).trimmingCharacters(in: .whitespaces)
       }
+      if name.isEmpty || name.contains("/") || name.contains("..") || name.hasPrefix(".") { continue }
+      if isProtectedAppSupport(name) { continue }
+      set.insert(name)
     }
     return set.sorted()
   }
 
-  /// Empty blocked App Support folders and set uchg so apps cannot refill multi‑GB data.
-  /// Never unbounded `removeItem` on huge trees (that froze Quick Clean / grayed the menu).
-  static func pinAppSupportBlocks() -> (ok: Bool, detail: String) {
+  /// Scan App Support ≥200MB; rewrite config; return active (pinnable) names.
+  @discardableResult
+  static func refreshAppSupportBlockConfig() -> (active: [String], detail: String) {
     let fm = FileManager.default
     let root = p("Library", "Application Support")
-    let names = loadAppSupportBlockList()
-    if names.isEmpty {
-      return (true, "empty list — edit ~/.config/macctl/appsupport-block.txt")
+    let dir = (blockListFile as NSString).deletingLastPathComponent
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+
+    let previous = Set(parseAppSupportBlockFile())
+    var scanned: [(name: String, bytes: Int64, protected: Bool)] = []
+    if let names = try? fm.contentsOfDirectory(atPath: root) {
+      for name in names where !name.hasPrefix(".") {
+        let path = (root as NSString).appendingPathComponent(name)
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue else { continue }
+        let bytes = folderBytesApprox(path)
+        if bytes < appSupportSizeThreshold { continue }
+        scanned.append((name, bytes, isProtectedAppSupport(name)))
+      }
     }
+    scanned.sort { $0.bytes > $1.bytes }
+
+    var active = Set(scanned.filter { !$0.protected }.map(\.name))
+    for name in previous {
+      if isProtectedAppSupport(name) { continue }
+      let path = (root as NSString).appendingPathComponent(name)
+      if fm.fileExists(atPath: path) { active.insert(name) }
+    }
+    let activeSorted = active.sorted()
+    let protectedRows = scanned.filter(\.protected)
+    let sizeByName = Dictionary(uniqueKeysWithValues: scanned.map { ($0.name, $0.bytes) })
+
+    var lines: [String] = [
+      "# macctl App Support pin list — auto-refreshed from oversized folders (≥200MB).",
+      "# Updated: \(ISO8601DateFormatter().string(from: Date()))",
+      "# Active lines (no #) are emptied + uchg-locked on pin.",
+      "# Protected oversized folders are listed below as comments and are never pinned.",
+      "",
+    ]
+    if activeSorted.isEmpty {
+      lines.append("# (no eligible heavy folders to pin)")
+    } else {
+      lines.append("# --- pin targets ---")
+      for name in activeSorted {
+        if let b = sizeByName[name] {
+          lines.append("\(name)  # \(formatMB(b))")
+        } else {
+          lines.append(name)
+        }
+      }
+    }
+    lines.append("")
+    if !protectedRows.isEmpty {
+      lines.append("# --- skip (protected) ---")
+      for row in protectedRows {
+        lines.append("# skip (protected): \(row.name) · \(formatMB(row.bytes))")
+      }
+    }
+    lines.append("")
+    try? lines.joined(separator: "\n").write(toFile: blockListFile, atomically: true, encoding: .utf8)
+    let detail = "active \(activeSorted.count) · protected \(protectedRows.count) → \(blockListFile)"
+    return (activeSorted, detail)
+  }
+
+  static func loadAppSupportBlockList(refresh: Bool = false) -> [String] {
+    if refresh {
+      return refreshAppSupportBlockConfig().active
+    }
+    if !FileManager.default.fileExists(atPath: blockListFile) {
+      return refreshAppSupportBlockConfig().active
+    }
+    return parseAppSupportBlockFile()
+  }
+
+  /// Empty + uchg each active name. Menu "Refresh list & pin" uses refresh=true.
+  static func pinAppSupportBlocks(refresh: Bool = true) -> (ok: Bool, detail: String) {
+    let fm = FileManager.default
+    let root = p("Library", "Application Support")
+    let names: [String]
     var lines: [String] = []
+    if refresh {
+      let refreshed = refreshAppSupportBlockConfig()
+      names = refreshed.active
+      lines.append(refreshed.detail)
+      if names.isEmpty {
+        return (false, "no eligible heavy folders (≥200MB outside protected list)\n\(refreshed.detail)")
+      }
+    } else {
+      names = parseAppSupportBlockFile()
+      if names.isEmpty {
+        return (true, "no pin targets in config")
+      }
+    }
     var allOk = true
     for name in names {
       if name.contains("/") || name.contains("..") || name.hasPrefix(".") {
@@ -574,9 +686,16 @@ enum AppCleaner {
 
   static func unpinAppSupportBlocks() -> (ok: Bool, detail: String) {
     let root = p("Library", "Application Support")
+    var names = parseAppSupportBlockFile()
+    if names.isEmpty {
+      names = refreshAppSupportBlockConfig().active
+    }
+    if names.isEmpty {
+      return (false, "no active pin targets — see \(blockListFile)")
+    }
     var lines: [String] = []
     var allOk = true
-    for name in loadAppSupportBlockList() {
+    for name in names {
       let path = (root as NSString).appendingPathComponent(name)
       if !FileManager.default.fileExists(atPath: path) {
         lines.append("✓ \(name): absent")
