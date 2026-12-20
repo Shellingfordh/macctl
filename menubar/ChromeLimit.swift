@@ -4,13 +4,19 @@ import Foundation
 /**
  Chrome Memory Limit — MacctlMenu only (default ON).
 
- Stable rule: launch Chrome with `--renderer-process-limit` on cold open only.
- Never kill / restart a running Chrome. No RSS watchdog. No AppleScript.
+ Cold-open Chrome with `--renderer-process-limit`. When enabled, also listen for
+ Chrome launches via NSWorkspace (no polling): if Chrome starts without the flag,
+ quit it once and reopen with limits. No RSS watchdog. No AppleScript.
  */
 enum ChromeMemoryLimit {
   private static let enabledKey = "macctl.chromeMemoryLimit.enabled"
   private static let limitGBKey = "macctl.chromeMemoryLimit.limitGB"
   private static let rendererKey = "macctl.chromeMemoryLimit.rendererLimit"
+  private static let chromeBundleId = "com.google.Chrome"
+
+  private static var launchObserver: NSObjectProtocol?
+  private static var ensureWorkItem: DispatchWorkItem?
+  private static var relaunchInProgress = false
 
   static func registerDefaults() {
     UserDefaults.standard.register(defaults: [
@@ -49,14 +55,26 @@ enum ChromeMemoryLimit {
 
   private static var chromeApp: String { "/Applications/Google Chrome.app" }
 
-  /// Menubar start: file cleanup only. No AppleScript, never touches running Chrome.
+  /// Menubar start: cleanup + event observer (no polling). One-shot ensure if Chrome already up.
   static func applyOnLaunchIfEnabled() {
     registerDefaults()
     DispatchQueue.global(qos: .utility).async {
       removeStandaloneExtras()
       stopRamLimiter()
-      guard isEnabled, !isChromeRunning() else { return }
-      applyChromeLocalStateTweaks()
+      guard isEnabled else {
+        stopLaunchObserver()
+        return
+      }
+      startLaunchObserver()
+      if isChromeRunning() {
+        if chromeHasLimitFlags() {
+          applyChromeLocalStateTweaks()
+        } else {
+          scheduleEnsureLimited(delay: 2.0)
+        }
+      } else {
+        applyChromeLocalStateTweaks()
+      }
     }
   }
 
@@ -65,9 +83,108 @@ enum ChromeMemoryLimit {
     if on {
       applyOnLaunchIfEnabled()
     } else {
+      stopLaunchObserver()
       stopRamLimiter()
       removeStandaloneExtras()
     }
+  }
+
+  /// Idle: zero cost. Wakes only when an app launches.
+  static func startLaunchObserver() {
+    guard launchObserver == nil else { return }
+    launchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didLaunchApplicationNotification,
+      object: nil,
+      queue: nil
+    ) { note in
+      guard isEnabled, !relaunchInProgress else { return }
+      guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+      guard app.bundleIdentifier == chromeBundleId else { return }
+      scheduleEnsureLimited(delay: 1.5)
+    }
+  }
+
+  static func stopLaunchObserver() {
+    if let obs = launchObserver {
+      NSWorkspace.shared.notificationCenter.removeObserver(obs)
+      launchObserver = nil
+    }
+    ensureWorkItem?.cancel()
+    ensureWorkItem = nil
+  }
+
+  private static func scheduleEnsureLimited(delay: TimeInterval) {
+    ensureWorkItem?.cancel()
+    let work = DispatchWorkItem {
+      ensureChromeLimitedIfNeeded()
+    }
+    ensureWorkItem = work
+    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
+  }
+
+  /// If Chrome is running without `--renderer-process-limit`, quit once and cold-open with flags.
+  static func ensureChromeLimitedIfNeeded() {
+    registerDefaults()
+    guard isEnabled, !relaunchInProgress else { return }
+    guard isChromeRunning() else { return }
+    if chromeHasLimitFlags() { return }
+    relaunchInProgress = true
+    DispatchQueue.global(qos: .userInitiated).async {
+      defer {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+          relaunchInProgress = false
+        }
+      }
+      _ = quitChromeSoft()
+      // Wait until gone (max ~12s)
+      for _ in 0..<24 {
+        if !isChromeRunning() { break }
+        usleep(500_000)
+      }
+      if isChromeRunning() {
+        _ = forceQuitChrome()
+        for _ in 0..<10 {
+          if !isChromeRunning() { break }
+          usleep(300_000)
+        }
+      }
+      guard !isChromeRunning() else { return }
+      applyChromeLocalStateTweaks()
+      _ = coldOpenWithLimits()
+    }
+  }
+
+  @discardableResult
+  private static func quitChromeSoft() -> Bool {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: chromeBundleId)
+    guard !apps.isEmpty else { return true }
+    for app in apps {
+      _ = app.terminate()
+    }
+    return true
+  }
+
+  @discardableResult
+  private static func forceQuitChrome() -> Bool {
+    let apps = NSRunningApplication.runningApplications(withBundleIdentifier: chromeBundleId)
+    for app in apps {
+      _ = app.forceTerminate()
+    }
+    if isChromeRunning() {
+      _ = run("/usr/bin/killall", ["Google Chrome"], timeout: 2)
+    }
+    return !isChromeRunning()
+  }
+
+  @discardableResult
+  private static func coldOpenWithLimits() -> Bool {
+    guard FileManager.default.fileExists(atPath: chromeApp) else { return false }
+    let r = run(
+      "/usr/bin/open",
+      ["-na", "Google Chrome", "--args", "--renderer-process-limit=\(rendererLimit)"],
+      timeout: 5
+    )
+    return r.status == 0
   }
 
   /// Delete leftover helper apps/files. Never osascript / System Events (hangs on Automation TCC).
@@ -123,11 +240,12 @@ enum ChromeMemoryLimit {
     return r.out.contains("renderer-process-limit=")
   }
 
-  /// Cold-start only. Never killall.
+  /// Menu action: cold-open with limits; if already running without flags, restart once.
   @discardableResult
   static func openChromeLimited() -> String {
     registerDefaults()
     stopRamLimiter()
+    startLaunchObserver()
     guard isEnabled else {
       NSWorkspace.shared.open(URL(fileURLWithPath: chromeApp))
       return L("chromeLimit.disabledOpened")
@@ -139,16 +257,12 @@ enum ChromeMemoryLimit {
       if chromeHasLimitFlags() {
         return String(format: L("chromeLimit.alreadyLimited"), limitGB, rendererLimit)
       }
-      return L("chromeLimit.alreadyRunning")
+      ensureChromeLimitedIfNeeded()
+      return L("chromeLimit.relaunching")
     }
     applyChromeLocalStateTweaks()
-    let r = run(
-      "/usr/bin/open",
-      ["-na", "Google Chrome", "--args", "--renderer-process-limit=\(rendererLimit)"],
-      timeout: 5
-    )
-    if r.status != 0 {
-      return r.out.isEmpty ? L("chromeLimit.openFailed") : r.out
+    if !coldOpenWithLimits() {
+      return L("chromeLimit.openFailed")
     }
     return String(format: L("chromeLimit.opened"), limitGB, rendererLimit)
   }
