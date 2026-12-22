@@ -127,6 +127,16 @@ export async function scanCategory(id: CategoryId, options: ScanOptions = {}): P
     }
     case 'ml-models':
       return mlTargetsAsCleanableItems();
+    case 'purgeable':
+      return [{
+        path: 'action:purgeable',
+        size: 0,
+        name: 'Free disk & memory',
+        isDirectory: false,
+        risk: 'safe',
+        category: 'purgeable',
+        rebuildable: true,
+      }];
     case 'finder':
       return scanFinder();
     case 'installer':

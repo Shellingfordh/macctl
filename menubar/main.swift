@@ -251,7 +251,9 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   @objc private func selectSafe() {
-    for i in rows.indices { rows[i].selected = rows[i].risk != "risky" }
+    for i in rows.indices {
+      rows[i].selected = AppCleaner.isDefaultSelected(id: rows[i].id, risk: rows[i].risk)
+    }
     table.reloadData()
   }
 
@@ -320,7 +322,10 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
     let selectedInGroup: [Int]
     if group == "safe" {
-      selectedInGroup = rows.indices.filter { rows[$0].risk != "risky" }
+      // Exclude opt-in (finder): header “safe” matches default Clean selection
+      selectedInGroup = rows.indices.filter {
+        AppCleaner.isDefaultSelected(id: rows[$0].id, risk: rows[$0].risk)
+      }
     } else {
       selectedInGroup = rows.indices.filter { rows[$0].group == group }
     }
@@ -442,7 +447,9 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     let group = sender.identifier?.rawValue ?? ""
     let indices: [Int]
     if group == "safe" {
-      indices = rows.indices.filter { rows[$0].risk != "risky" }
+      indices = rows.indices.filter {
+        AppCleaner.isDefaultSelected(id: rows[$0].id, risk: rows[$0].risk)
+      }
     } else {
       indices = rows.indices.filter { rows[$0].group == group }
     }
@@ -482,6 +489,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     ChromeMemoryLimit.registerDefaults()
     NSApp.setActivationPolicy(.accessory)
+    // We are up — cancel any pending one-shot relaunch agent; do NOT clear
+    // expect-relaunch here (Settings may kill us again mid-Quit&Reopen).
+    Self.unloadFdaRelaunchAgent()
+    Self.clearSkipRelaunch()
+    Self.appendRelaunchLog("didFinishLaunching pid=\(ProcessInfo.processInfo.processIdentifier)")
     // Paint the status item first — Quit & Reopen must feel instant.
     ensureStatusItem()
     statusItem.button?.title = " …"
@@ -535,12 +547,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   /// Settings → Full Disk Access → Quit & Reopen often SIGKILLs LSUIElement apps
   /// (no `applicationWillTerminate`). Watchdog is armed when opening FDA Settings.
   func applicationWillTerminate(_ notification: Notification) {
+    Self.appendRelaunchLog(
+      "willTerminate userQuit=\(userRequestedQuit) powerOff=\(systemShuttingDown)"
+    )
     if userRequestedQuit || systemShuttingDown {
-      Self.writeSkipRelaunch()
+      Self.stopRelaunchWatchdogs()
+      Self.unloadFdaRelaunchAgent()
+      Self.clearExpectRelaunch()
       return
     }
-    // Graceful terminate path — short window is enough.
-    Self.armQuitReopenWatchdog(bundlePath: Bundle.main.bundlePath, windowSeconds: 12)
+    // Graceful Privacy “Quit & Reopen” — re-arm / extend relaunch helpers.
+    Self.armQuitReopenWatchdog(bundlePath: Bundle.main.bundlePath, windowSeconds: 45)
   }
 
   func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -580,75 +597,234 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menubarSupportDir + "/skip-relaunch"
   }
 
-  private static func writeSkipRelaunch() {
-    try? FileManager.default.createDirectory(
-      atPath: menubarSupportDir,
-      withIntermediateDirectories: true
-    )
-    try? "1".write(toFile: skipRelaunchPath, atomically: true, encoding: .utf8)
+  private static var expectRelaunchPath: String {
+    menubarSupportDir + "/expect-relaunch"
+  }
+
+  private static let fdaRelaunchAgentLabel = "com.shellingfordh.macctl.menubar.fda-relaunch"
+
+  private static var fdaRelaunchPlistPath: String {
+    NSHomeDirectory() + "/Library/LaunchAgents/\(fdaRelaunchAgentLabel).plist"
   }
 
   private static func clearSkipRelaunch() {
     try? FileManager.default.removeItem(atPath: skipRelaunchPath)
   }
 
-  /// Detached watchdog: if MacctlMenu disappears (FDA Quit & Reopen), bring it back fast.
-  /// Logs to App Support (not /tmp — disk-full friendly). Uses `open -g "$APP"` (path, not `-a`).
+  private static func writeExpectRelaunch(seconds: Int) {
+    try? FileManager.default.createDirectory(
+      atPath: menubarSupportDir,
+      withIntermediateDirectories: true
+    )
+    let until = Int(Date().timeIntervalSince1970) + max(8, seconds)
+    try? "\(until)".write(toFile: expectRelaunchPath, atomically: true, encoding: .utf8)
+  }
+
+  private static func clearExpectRelaunch() {
+    try? FileManager.default.removeItem(atPath: expectRelaunchPath)
+  }
+
+  private static func appendRelaunchLog(_ msg: String) {
+    let support = menubarSupportDir
+    try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
+    let path = support + "/relaunch.log"
+    let stamp = DateFormatter()
+    stamp.locale = Locale(identifier: "en_US_POSIX")
+    stamp.dateFormat = "yyyy-MM-dd HH:mm:ss"
+    let line = "\(stamp.string(from: Date())) \(msg)\n"
+    if let data = line.data(using: .utf8) {
+      if !FileManager.default.fileExists(atPath: path) {
+        FileManager.default.createFile(atPath: path, contents: data)
+      } else if let handle = FileHandle(forWritingAtPath: path) {
+        defer { try? handle.close() }
+        _ = try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
+      }
+    }
+  }
+
+  /// Menu Quit: kill detached watchdogs so we do not self-relaunch.
+  private static func stopRelaunchWatchdogs() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+    p.arguments = ["-f", "relaunch-watchdog.sh"]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+    p.waitUntilExit()
+  }
+
+  /// One-shot LaunchAgent backup — survives SIGKILL better than a child nohup in some TCC paths.
+  private static func installFdaRelaunchAgent(appPath: String, delaySeconds: Int) {
+    let uid = getuid()
+    let domain = "gui/\(uid)"
+    let bin = (appPath as NSString).appendingPathComponent("Contents/MacOS/MacctlMenu")
+    let support = menubarSupportDir
+    let helper = support + "/fda-relaunch-once.sh"
+    let logPath = support + "/relaunch.log"
+    let helperBody = """
+    #!/bin/bash
+    LOG=\(shellEscape(logPath))
+    APP=\(shellEscape(appPath))
+    BIN=\(shellEscape(bin))
+    exec >>"$LOG" 2>&1
+    echo "$(date '+%F %T') launchagent fire delay=\(delaySeconds)"
+    sleep \(max(1, delaySeconds))
+    if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+      echo "$(date '+%F %T') launchagent skip — already up"
+      exit 0
+    fi
+    echo "$(date '+%F %T') launchagent open"
+    /usr/bin/open -g "$APP" 2>/dev/null || true
+    sleep 0.4
+    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+      /usr/bin/open -n -g "$APP" 2>/dev/null || true
+    fi
+    sleep 0.4
+    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1 && [[ -x "$BIN" ]]; then
+      echo "$(date '+%F %T') launchagent exec binary"
+      /usr/bin/nohup "$BIN" >/dev/null 2>&1 &
+    fi
+    """
+    try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
+    try? helperBody.write(toFile: helper, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper)
+
+    let plist = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key>
+      <string>\(fdaRelaunchAgentLabel)</string>
+      <key>ProgramArguments</key>
+      <array>
+        <string>/bin/bash</string>
+        <string>\(helper)</string>
+      </array>
+      <key>RunAtLoad</key>
+      <true/>
+      <key>LaunchOnlyOnce</key>
+      <true/>
+      <key>StandardOutPath</key>
+      <string>\(logPath)</string>
+      <key>StandardErrorPath</key>
+      <string>\(logPath)</string>
+    </dict>
+    </plist>
+    """
+    let plistPath = fdaRelaunchPlistPath
+    try? FileManager.default.createDirectory(
+      atPath: (plistPath as NSString).deletingLastPathComponent,
+      withIntermediateDirectories: true
+    )
+    // Replace any prior one-shot.
+    unloadFdaRelaunchAgent()
+    try? plist.write(toFile: plistPath, atomically: true, encoding: .utf8)
+    let boot = Process()
+    boot.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    boot.arguments = ["bootstrap", domain, plistPath]
+    boot.standardOutput = FileHandle.nullDevice
+    boot.standardError = FileHandle.nullDevice
+    try? boot.run()
+    boot.waitUntilExit()
+    appendRelaunchLog("launchagent bootstrap status=\(boot.terminationStatus)")
+  }
+
+  private static func unloadFdaRelaunchAgent() {
+    let uid = getuid()
+    let domain = "gui/\(uid)"
+    let boot = Process()
+    boot.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    boot.arguments = ["bootout", "\(domain)/\(fdaRelaunchAgentLabel)"]
+    boot.standardOutput = FileHandle.nullDevice
+    boot.standardError = FileHandle.nullDevice
+    try? boot.run()
+    boot.waitUntilExit()
+    try? FileManager.default.removeItem(atPath: fdaRelaunchPlistPath)
+  }
+
+  /// Detached watchdog + LaunchAgent: bring MacctlMenu back after FDA Quit & Reopen.
+  /// Does NOT honor skip-relaunch (that marker repeatedly aborted real FDA sessions).
+  /// Menu Quit stops watchdogs via pkill instead.
   private static func armQuitReopenWatchdog(bundlePath: String, windowSeconds: Int) {
     clearSkipRelaunch()
+    let window = max(20, windowSeconds)
+    writeExpectRelaunch(seconds: window)
     let app: String = {
       if bundlePath.hasSuffix(".app"), FileManager.default.fileExists(atPath: bundlePath) {
         return bundlePath
       }
       return "/Applications/MacctlMenu.app"
     }()
+    let bin = (app as NSString).appendingPathComponent("Contents/MacOS/MacctlMenu")
     let support = menubarSupportDir
     try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
     let scriptPath = support + "/relaunch-watchdog.sh"
     let logPath = support + "/relaunch.log"
-    let skipPath = skipRelaunchPath
+    // Backup: LaunchAgent fires ~2s later even if nohup child is reaped.
+    installFdaRelaunchAgent(appPath: app, delaySeconds: 2)
     let body = """
     #!/bin/bash
     APP=\(shellEscape(app))
+    BIN=\(shellEscape(bin))
     FALLBACK='/Applications/MacctlMenu.app'
+    FALLBACK_BIN='/Applications/MacctlMenu.app/Contents/MacOS/MacctlMenu'
     LOG=\(shellEscape(logPath))
-    SKIP=\(shellEscape(skipPath))
-    WINDOW=\(max(8, windowSeconds))
+    WINDOW=\(window)
     mkdir -p "$(dirname "$LOG")" 2>/dev/null || true
     exec >>"$LOG" 2>&1
     echo "$(date '+%F %T') watchdog start ${WINDOW}s app=$APP"
     END=$((SECONDS + WINDOW))
     SAW_DOWN=0
-    while (( SECONDS < END )); do
-      if [[ -f "$SKIP" ]]; then
-        echo "$(date '+%F %T') skip-relaunch — exit"
-        exit 0
+
+    open_app() {
+      /usr/bin/open -g "$APP" 2>/dev/null || true
+      sleep 0.15
+      if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then return 0; fi
+      /usr/bin/open -n -g "$APP" 2>/dev/null || true
+      sleep 0.15
+      if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then return 0; fi
+      /usr/bin/open -g "$FALLBACK" 2>/dev/null || true
+      sleep 0.15
+      if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then return 0; fi
+      if [[ -x "$BIN" ]]; then
+        /usr/bin/nohup "$BIN" >/dev/null 2>&1 &
+      elif [[ -x "$FALLBACK_BIN" ]]; then
+        /usr/bin/nohup "$FALLBACK_BIN" >/dev/null 2>&1 &
       fi
+    }
+
+    while (( SECONDS < END )); do
       if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
         if (( SAW_DOWN == 1 )); then
           echo "$(date '+%F %T') back up pid=$(/usr/bin/pgrep -x MacctlMenu | head -1)"
           exit 0
         fi
-        sleep 0.3
+        sleep 0.2
         continue
       fi
       SAW_DOWN=1
-      echo "$(date '+%F %T') down — open -g"
-      # Path form (not `open -a path`); -g = background, no focus steal
-      /usr/bin/open -g "$APP" 2>/dev/null \\
-        || /usr/bin/open -g "$FALLBACK" 2>/dev/null \\
-        || /usr/bin/open -g -a MacctlMenu 2>/dev/null \\
-        || true
-      # Poll quickly so the icon returns in ~1s, not 3s+
-      for _ in 1 2 3 4 5 6; do
-        sleep 0.25
+      echo "$(date '+%F %T') down — relaunch"
+      open_app
+      for _ in 1 2 3 4 5 6 7 8 9 10; do
+        sleep 0.2
         if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
           echo "$(date '+%F %T') launched ok"
           exit 0
         fi
       done
     done
-    echo "$(date '+%F %T') watchdog end (no relaunch)"
+    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+      echo "$(date '+%F %T') final force relaunch"
+      open_app
+      sleep 0.6
+    fi
+    if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+      echo "$(date '+%F %T') up at end pid=$(/usr/bin/pgrep -x MacctlMenu | head -1)"
+    else
+      echo "$(date '+%F %T') watchdog end (still down)"
+    fi
     """
     try? body.write(toFile: scriptPath, atomically: true, encoding: .utf8)
     try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptPath)
@@ -662,6 +838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     proc.standardOutput = FileHandle.nullDevice
     proc.standardError = FileHandle.nullDevice
     try? proc.run()
+    appendRelaunchLog("armed watchdog window=\(window)s")
   }
 
   private static func shellEscape(_ s: String) -> String {
@@ -721,10 +898,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Flat one-click rows (do not bury actions in Clean/App Support/More submenus).
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
-    menu.addItem(item(L("purgeable"), #selector(runPurgeableAndReclaim), enabled: !busy, symbol: "externaldrive.badge.timemachine"))
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
-    menu.addItem(item(L("adminRootClean"), #selector(runAdminRootClean), enabled: !busy, symbol: "person.badge.key.fill"))
     let dnsTitle = DnsBlock.isEnabled() ? L("dnsBlockOn") : L("dnsBlockOff")
     let dnsItem = item(dnsTitle, #selector(toggleDnsBlock), enabled: !busy, symbol: "shield.lefthalf.filled")
     dnsItem.state = DnsBlock.isEnabled() ? .on : .off
@@ -898,7 +1073,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func quit() {
     userRequestedQuit = true
-    Self.writeSkipRelaunch()
+    Self.appendRelaunchLog("menu Quit — stop watchdogs")
+    Self.stopRelaunchWatchdogs()
+    Self.unloadFdaRelaunchAgent()
+    Self.clearExpectRelaunch()
     NSApp.terminate(nil)
   }
 
@@ -1126,7 +1304,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let resp = a.runModal()
       if resp == .alertFirstButtonReturn || resp == .alertSecondButtonReturn {
         // Arm BEFORE Settings: Quit & Reopen often SIGKILLs us (willTerminate never runs).
-        Self.armQuitReopenWatchdog(bundlePath: Bundle.main.bundlePath, windowSeconds: 90)
+        // Arm before Settings: Quit & Reopen often SIGKILLs us. 90s covers the Settings UI.
+        Self.armQuitReopenWatchdog(bundlePath: Bundle.main.bundlePath, windowSeconds: 120)
         if resp == .alertSecondButtonReturn {
           _ = FullDiskAccess.resetGrant()
         }
@@ -1176,10 +1355,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
-      let items = AppCleaner.items(forSelection: ids, rows: rows)
+      let runPurgeable = ids.contains("purgeable")
+      let items = AppCleaner.items(forSelection: ids.filter { $0 != "purgeable" }, rows: rows)
       let outcome: (ok: Bool, text: String) = {
-        if items.isEmpty { return (true, L("nothing")) }
-        let r = AppCleaner.delete(items, parallel: true)
+        if items.isEmpty && !runPurgeable { return (true, L("nothing")) }
+        var r = items.isEmpty
+          ? AppCleaner.Result(ok: 0, failed: 0, freed: 0, errors: [])
+          : AppCleaner.delete(items, parallel: true)
+        if runPurgeable {
+          r.notes.append(AppCleaner.reclaimDiskAndMemory())
+          if r.ok == 0 { r.ok = 1 }
+        }
         return (r.failed == 0 || r.ok > 0, AppCleaner.summaryText(r))
       }()
       AppCleaner.invalidateScanCache(reason: "after clean delete")
@@ -1372,7 +1558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           risk: risk,
           count: (c["count"] as? NSNumber)?.intValue ?? 0,
           size: (c["size"] as? NSNumber)?.int64Value ?? 0,
-          selected: risk != "risky"
+          selected: AppCleaner.isDefaultSelected(id: id, risk: risk)
         ))
       }
     }

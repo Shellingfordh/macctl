@@ -2,7 +2,6 @@
   "quick": [
     "trash",
     "temp",
-    "finder",
     "browser",
     "user-cache",
     "home-cache",
@@ -10,14 +9,20 @@
     "homebrew",
     "launch-orphans",
     "rebuildable",
-    "apps"
+    "apps",
+    "purgeable"
   ],
   "moderate": [
+    "finder",
     "dev",
     "mail-backups",
     "app-support-orphans",
     "container-orphans",
     "group-container-orphans",
+    "root-orphans"
+  ],
+  "optIn": [
+    "finder",
     "root-orphans"
   ],
   "risky": [

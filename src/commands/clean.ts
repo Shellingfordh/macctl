@@ -3,6 +3,7 @@ import checkbox from '@inquirer/checkbox';
 import confirm from '@inquirer/confirm';
 import ora from 'ora';
 import type { CategoryId, CleanableItem } from '../types.js';
+import { isCleanDefaultSelected } from '../lib/clean-tiers.js';
 import { defaultCategories, scanAll, summarize } from '../scanners/index.js';
 import { removePath } from '../lib/fs.js';
 import { removeOllamaModel } from '../lib/ollama.js';
@@ -130,7 +131,7 @@ export async function runClean(opts: {
       rows.push({
         name: `${icon} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t('clean.itemMeta', { count: catItems.length }))}`,
         value: id,
-        checked: risk !== 'risky',
+        checked: isCleanDefaultSelected(id, risk),
       });
     }
 
@@ -218,6 +219,16 @@ export async function runClean(opts: {
     let err: string | null;
     if (item.path.startsWith('ollama:')) {
       err = await removeOllamaModel(item.path.slice('ollama:'.length));
+    } else if (item.path === 'action:purgeable') {
+      const { execFile } = await import('child_process');
+      const { promisify } = await import('util');
+      const execFileAsync = promisify(execFile);
+      try {
+        await execFileAsync('/usr/bin/tmutil', ['thinlocalsnapshots', '/', '10000000000', '4']);
+        err = null;
+      } catch (e) {
+        err = e instanceof Error ? e.message : String(e);
+      }
     } else {
       err = await removePath(item.path, { emptyOnly: item.emptyOnly });
     }

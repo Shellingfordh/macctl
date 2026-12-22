@@ -26,7 +26,8 @@ export type CategoryId =
   | 'home-cache'
   | 'mail-backups'
   | 'rebuildable'
-  | 'ml-models';
+  | 'ml-models'
+  | 'purgeable';
 
 export interface CategoryMeta {
   id: CategoryId;
@@ -77,4 +78,5 @@ export const CATEGORIES: Record<CategoryId, CategoryMeta> = {
   'mail-backups': { id: 'mail-backups', group: 'Storage', risk: 'moderate' },
   rebuildable: { id: 'rebuildable', group: 'System junk', risk: 'moderate' },
   'ml-models': { id: 'ml-models', group: 'Apps', risk: 'risky' },
+  purgeable: { id: 'purgeable', group: 'System junk', risk: 'safe' },
 };

@@ -211,6 +211,11 @@ const CATEGORIES = {
 		id: "ml-models",
 		group: "Apps",
 		risk: "risky"
+	},
+	purgeable: {
+		id: "purgeable",
+		group: "System junk",
+		risk: "safe"
 	}
 };
 // src/lib/fs.ts
@@ -683,7 +688,6 @@ const FALLBACK = {
 	quick: [
 		"trash",
 		"temp",
-		"finder",
 		"browser",
 		"user-cache",
 		"home-cache",
@@ -691,9 +695,11 @@ const FALLBACK = {
 		"homebrew",
 		"launch-orphans",
 		"rebuildable",
-		"apps"
+		"apps",
+		"purgeable"
 	],
 	moderate: [
+		"finder",
 		"dev",
 		"mail-backups",
 		"app-support-orphans",
@@ -722,6 +728,7 @@ const FALLBACK = {
 		"mail-attachments",
 		"document-versions"
 	],
+	optIn: ["finder", "root-orphans"],
 	homeCacheMlSkip: [
 		"huggingface",
 		"torch",
@@ -765,7 +772,12 @@ const QUICK_CATEGORIES = tiers.quick;
 const MODERATE_CATEGORIES = tiers.moderate;
 const RISKY_CATEGORIES = tiers.risky;
 tiers.riskyOrder;
+const OPT_IN_CATEGORIES = new Set(tiers.optIn ?? FALLBACK.optIn);
 const HOME_CACHE_ML_SKIP_FROM_TIERS = new Set(tiers.homeCacheMlSkip.map((s) => s.toLowerCase()));
+/** Default checkbox state in Clean… — risky + optIn stay unchecked. */
+function isCleanDefaultSelected(id, risk) {
+	return risk !== "risky" && !OPT_IN_CATEGORIES.has(id);
+}
 function defaultCategories$1(includeRisky = false) {
 	return includeRisky ? [
 		...QUICK_CATEGORIES,
@@ -1031,6 +1043,7 @@ const en = {
 	"cat.mail-backups": "Mail backups",
 	"cat.rebuildable": "Rebuildable system data",
 	"cat.ml-models": "Local LLM models",
+	"cat.purgeable": "Free disk & memory",
 	"desc.trash": "~/.Trash",
 	"desc.temp": "/tmp and user temp",
 	"desc.user-cache": "~/Library/Caches (excluding browser/dev)",
@@ -1148,6 +1161,7 @@ const zh = {
 	"cat.mail-backups": "邮件备份残留",
 	"cat.rebuildable": "可重建系统数据",
 	"cat.ml-models": "本地 LLM 模型",
+	"cat.purgeable": "释放磁盘与内存",
 	"desc.trash": "~/.Trash",
 	"desc.temp": "/tmp 与用户临时目录",
 	"desc.user-cache": "~/Library/Caches（排除浏览器与开发缓存）",
@@ -1827,6 +1841,15 @@ async function scanCategory(id, options = {}) {
 			return [...known, ...support.filter((i) => !seen.has(i.path))];
 		}
 		case "ml-models": return mlTargetsAsCleanableItems();
+		case "purgeable": return [{
+			path: "action:purgeable",
+			size: 0,
+			name: "Free disk & memory",
+			isDirectory: false,
+			risk: "safe",
+			category: "purgeable",
+			rebuildable: true
+		}];
 		case "finder": return scanFinder();
 		case "installer": return scanInstallers(options.installerDays ?? 30);
 		case "leftovers": return scanLeftovers();
@@ -2786,7 +2809,7 @@ async function runClean(opts) {
 			rows.push({
 				name: `${icon} ${categoryName(id).padEnd(18)} ${chalk.yellow(formatSize(size).padStart(10))} ${chalk.dim(t("clean.itemMeta", { count: catItems.length }))}`,
 				value: id,
-				checked: risk !== "risky"
+				checked: isCleanDefaultSelected(id, risk)
 			});
 		}
 		selectedVals = await checkbox({
@@ -2859,7 +2882,22 @@ async function runClean(opts) {
 		if (delSpinner) delSpinner.text = t("clean.deletingPath", { path: shortPath(item.path) });
 		let err;
 		if (item.path.startsWith("ollama:")) err = await removeOllamaModel(item.path.slice(7));
-		else err = await removePath(item.path, { emptyOnly: item.emptyOnly });
+		else if (item.path === "action:purgeable") {
+			const { execFile } = await import("child_process");
+			const { promisify } = await import("util");
+			const execFileAsync = promisify(execFile);
+			try {
+				await execFileAsync("/usr/bin/tmutil", [
+					"thinlocalsnapshots",
+					"/",
+					"10000000000",
+					"4"
+				]);
+				err = null;
+			} catch (e) {
+				err = e instanceof Error ? e.message : String(e);
+			}
+		} else err = await removePath(item.path, { emptyOnly: item.emptyOnly });
 		if (err) errors.push(`${shortPath(item.path)}: ${err}`);
 		else {
 			freed += item.size;
@@ -4646,7 +4684,7 @@ async function runAdblock(opts) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.31");
+program.name("macctl").description(t("cli.description")).version("0.3.35");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({

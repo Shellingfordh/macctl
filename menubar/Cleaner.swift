@@ -99,16 +99,21 @@ private enum SharedContracts {
 
   static var quick: [String] {
     (tiers["quick"] as? [String]) ?? [
-      "trash", "temp", "finder", "browser", "user-cache", "home-cache", "user-logs",
-      "homebrew", "launch-orphans", "rebuildable", "apps",
+      "trash", "temp", "browser", "user-cache", "home-cache", "user-logs",
+      "homebrew", "launch-orphans", "rebuildable", "apps", "purgeable",
     ]
   }
 
   static var moderate: [String] {
     (tiers["moderate"] as? [String]) ?? [
-      "dev", "mail-backups", "app-support-orphans", "container-orphans",
+      "finder", "dev", "mail-backups", "app-support-orphans", "container-orphans",
       "group-container-orphans", "root-orphans",
     ]
+  }
+
+  /// Clean… shows these but never pre-checks (user must opt in).
+  static var optIn: Set<String> {
+    Set((tiers["optIn"] as? [String]) ?? ["finder", "root-orphans"])
   }
 
   static var risky: [String] {
@@ -183,6 +188,7 @@ enum AppCleaner {
     var failed: Int
     var freed: Int64
     var errors: [String]
+    var notes: [String] = []
   }
 
   private static var home: String { NSHomeDirectory() }
@@ -201,6 +207,13 @@ enum AppCleaner {
   static var riskyCategories: [String] { SharedContracts.risky }
 
   static var riskyOrder: [String] { SharedContracts.riskyOrder }
+
+  static var optInCategories: Set<String> { SharedContracts.optIn }
+
+  /// Default Clean… checkbox: skip risky + opt-in (e.g. finder / .DS_Store).
+  static func isDefaultSelected(id: String, risk: String) -> Bool {
+    risk != "risky" && !optInCategories.contains(id)
+  }
 
   /// Risky categories that are path aggregates (LLM models are per-target rows, not here).
   static let riskyCollectCategories: [String] = [
@@ -227,6 +240,7 @@ enum AppCleaner {
     case "container-orphans": return L("cat.container-orphans")
     case "group-container-orphans": return L("cat.group-container-orphans")
     case "root-orphans": return L("cat.root-orphans")
+    case "purgeable": return L("purgeable").replacingOccurrences(of: "…", with: "")
     case "home-cache": return L("cat.home-cache")
     case "mail-backups": return L("cat.mail-backups")
     case "rebuildable": return L("cat.rebuildable")
@@ -245,8 +259,13 @@ enum AppCleaner {
   /// After delete, re-pins App Support names from ~/.config/macctl/appsupport-block.txt (if any).
   static func runQuickClean() -> Result {
     let before = volumeFreeBytes()
-    let items = collect(ids: quickCategories, measure: false)
+    let items = collect(ids: quickCategories.filter { $0 != "purgeable" }, measure: false)
     var r = delete(items, parallel: true)
+    if quickCategories.contains("purgeable") {
+      let reclaim = reclaimDiskAndMemory()
+      r.notes.append(reclaim)
+      if r.ok == 0 { r.ok = 1 }
+    }
     // Re-pin existing config targets only (no full scan — menu Refresh does that).
     let pin = pinAppSupportBlocks(refresh: false)
     if !pin.ok, r.errors.count < 8 {
@@ -739,6 +758,25 @@ enum AppCleaner {
     return (proc.terminationStatus == 0, msg)
   }
 
+  /// Former menu action: local Time Machine snapshots + quit-app disk caches + light memory reclaim.
+  static func reclaimDiskAndMemory() -> String {
+    let disk = freePurgeableSpace()
+    let chrome = reclaimBrowserDiskCaches(seconds: 25)
+    let ramBefore = MetricsSampler.sample(force: true, heavy: false)
+    _ = MetricsSampler.softReclaimCache(seconds: 2)
+    Thread.sleep(forTimeInterval: 0.3)
+    let ramAfter = MetricsSampler.sample(force: true, heavy: false)
+    let ramGained = ramAfter.ramAvailable > ramBefore.ramAvailable
+      ? ramAfter.ramAvailable - ramBefore.ramAvailable
+      : 0
+    let ramLine = String(
+      format: L("reclaimMemoryDone"),
+      MetricsSampler.formatBytes(ramGained),
+      MetricsSampler.formatBytes(ramAfter.ramAvailable)
+    )
+    return [disk.detail, chrome.detail, ramLine].filter { !$0.isEmpty }.joined(separator: "\n")
+  }
+
   /// Free APFS purgeable / local TM snapshots (same idea as CLI `system --purgeable`).
   static func freePurgeableSpace() -> (ok: Bool, detail: String) {
     let proc = Process()
@@ -816,7 +854,7 @@ enum AppCleaner {
         return cached.map { r in
           var c = r
           // Fresh selection defaults each Clean open
-          c.selected = r.risk != "risky"
+          c.selected = isDefaultSelected(id: r.id, risk: r.risk)
           return c
         }
       }
@@ -865,7 +903,19 @@ enum AppCleaner {
     keepDuplicates: DuplicateKeepPolicy
   ) -> [CatRow] {
     var rows: [CatRow] = []
-    rows += scanCategories(quickCategories)
+    rows += scanCategories(quickCategories.filter { $0 != "purgeable" })
+    if quickCategories.contains("purgeable") || cleanModerateCategories.contains("purgeable") {
+      rows.append(CatRow(
+        id: "purgeable",
+        name: categoryTitle("purgeable"),
+        group: "purgeable",
+        risk: "safe",
+        count: 1,
+        size: 0,
+        selected: isDefaultSelected(id: "purgeable", risk: "safe"),
+        subtitle: L("purgeableHint")
+      ))
+    }
     rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
     rows += mlModelRows() // Ollama/HF/LM Studio/… per-target, default unchecked
@@ -984,7 +1034,7 @@ enum AppCleaner {
         risk: row.risk,
         count: row.count,
         size: row.size,
-        selected: row.risk != "risky",
+        selected: isDefaultSelected(id: id, risk: row.risk),
         subtitle: id == "root-orphans" ? L("root.adminHint") : ""
       )
     }
@@ -1307,6 +1357,9 @@ enum AppCleaner {
     if !r.errors.isEmpty {
       text += "\n\n" + r.errors.prefix(6).joined(separator: "\n")
       ScanLog.write("clean errors: " + r.errors.joined(separator: " | "))
+    }
+    if !r.notes.isEmpty {
+      text += "\n\n" + r.notes.joined(separator: "\n")
     }
     return text
   }

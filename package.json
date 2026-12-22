@@ -1,6 +1,6 @@
 {
   "name": "macctl",
-  "version": "0.3.31",
+  "version": "0.3.35",
   "description": "Universal macOS system CLI for Intel and Apple Silicon — clean, uninstall leftovers, analyze disk, maintain system, and feed Agent workflows",
   "type": "module",
   "bin": {
