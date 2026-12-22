@@ -448,39 +448,130 @@ async function scanIosBackups(): Promise<CleanableItem[]> {
   return out;
 }
 
-async function scanDuplicates(): Promise<CleanableItem[]> {
-  // lightweight: same name + same size in Downloads
-  if (!(await exists(P.downloads))) return [];
-  const map = new Map<string, { path: string; size: number; name: string }[]>();
+async function walkUserFiles(root: string, maxDepth: number, depth = 0): Promise<{ path: string; name: string; size: number; mtime: Date }[]> {
+  if (depth > maxDepth || !(await exists(root))) return [];
+  const out: { path: string; name: string; size: number; mtime: Date }[] = [];
+  let names: string[] = [];
   try {
-    for (const name of await readdir(P.downloads)) {
-      const path = join(P.downloads, name);
-      try {
-        const s = await stat(path);
-        if (!s.isFile() || s.size < 1024 * 1024) continue;
-        const key = `${name.toLowerCase()}::${s.size}`;
-        const arr = map.get(key) ?? [];
-        arr.push({ path, size: s.size, name });
-        map.set(key, arr);
-      } catch {
-        // skip
-      }
-    }
+    names = await readdir(root);
   } catch {
     return [];
   }
-  const out: CleanableItem[] = [];
-  for (const group of map.values()) {
-    if (group.length < 2) continue;
-    // keep first, flag others
-    for (const dup of group.slice(1)) {
-      out.push({
-        path: dup.path, size: dup.size, name: `可能重复 · ${dup.name}`, isDirectory: false,
-        risk: 'risky', category: 'duplicates', rebuildable: false, note: '仅按文件名+大小，未做内容哈希',
-      });
+  for (const name of names) {
+    if (name.startsWith('.')) continue;
+    const path = join(root, name);
+    try {
+      const s = await stat(path);
+      if (s.isDirectory()) {
+        if (depth < maxDepth) out.push(...await walkUserFiles(path, maxDepth, depth + 1));
+        continue;
+      }
+      if (!s.isFile() || s.size < 512 * 1024) continue;
+      out.push({ path, name, size: s.size, mtime: s.mtime });
+    } catch {
+      // skip unreadable
     }
   }
-  return out.slice(0, 40);
+  return out;
+}
+
+function similarKeys(name: string): string[] {
+  const keys: string[] = [];
+  const lower = name.toLowerCase();
+  for (const m of lower.matchAll(/[a-z]{2,8}-?\d{2,5}/g)) {
+    const code = m[0].replace(/-/g, '');
+    if (code.length >= 5) keys.push(`code:${code}`);
+  }
+  const stem = lower
+    .replace(/\.[^.]+$/, '')
+    .replace(/[\(\[]\d+[\)\]]/g, ' ')
+    .replace(/\b(copy|副本|拷贝|1080p|720p|480p|360p)\b/g, ' ')
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  if (stem.length >= 10 && !/^(vid|img|download|untitled)/.test(stem)) keys.push(`stem:${stem}`);
+  return keys;
+}
+
+async function partialHash(path: string, size: number): Promise<string> {
+  const { createHash } = await import('crypto');
+  const { open } = await import('fs/promises');
+  const fh = await open(path, 'r');
+  try {
+    const hash = createHash('sha256');
+    const head = Buffer.alloc(Math.min(1024 * 1024, size));
+    await fh.read(head, 0, head.length, 0);
+    hash.update(head);
+    if (size > 2 * 1024 * 1024) {
+      const tailLen = Math.min(1024 * 1024, size);
+      const tail = Buffer.alloc(tailLen);
+      await fh.read(tail, 0, tailLen, size - tailLen);
+      hash.update(tail);
+    }
+    hash.update(String(size));
+    return hash.digest('hex');
+  } finally {
+    await fh.close();
+  }
+}
+
+async function scanDuplicates(): Promise<CleanableItem[]> {
+  const roots = [P.downloads, P.desktop, P.documents, join(HOME, 'Movies'), join(HOME, 'Pictures')];
+  const files: { path: string; name: string; size: number; mtime: Date }[] = [];
+  for (const root of roots) {
+    if (root) files.push(...await walkUserFiles(root, 6));
+  }
+  const listed = new Set<string>();
+  const out: CleanableItem[] = [];
+  const pushExtras = (group: typeof files, note: string, keepLargest: boolean) => {
+    const uniq = [...new Map(group.map((f) => [f.path, f])).values()];
+    if (uniq.length < 2) return;
+    const keep = keepLargest
+      ? [...uniq].sort((a, b) => b.size - a.size || b.mtime.getTime() - a.mtime.getTime())[0]!
+      : [...uniq].sort((a, b) => a.mtime.getTime() - b.mtime.getTime())[0]!;
+    for (const dup of uniq) {
+      if (dup.path === keep.path) continue;
+      if (!listed.add(dup.path)) continue;
+      out.push({
+        path: dup.path, size: dup.size, name: `可能重复 · ${dup.name}`, isDirectory: false,
+        risk: 'risky', category: 'duplicates', rebuildable: false,
+        note: `${note} · 保留 ${keep.name}`,
+        modifiedAt: dup.mtime,
+      });
+    }
+  };
+
+  const bySize = new Map<number, typeof files>();
+  for (const f of files) {
+    const arr = bySize.get(f.size) ?? [];
+    arr.push(f);
+    bySize.set(f.size, arr);
+  }
+  for (const group of bySize.values()) {
+    if (group.length < 2) continue;
+    const byHash = new Map<string, typeof files>();
+    for (const f of group) {
+      let h = `unreadable:${f.path}`;
+      try { h = await partialHash(f.path, f.size); } catch { /* keep unreadable key */ }
+      const arr = byHash.get(h) ?? [];
+      arr.push(f);
+      byHash.set(h, arr);
+    }
+    for (const hashed of byHash.values()) {
+      if (hashed.length > 1) pushExtras(hashed, '内容哈希相同', false);
+    }
+  }
+
+  const bySimilar = new Map<string, typeof files>();
+  for (const f of files) {
+    for (const key of similarKeys(f.name)) {
+      const arr = bySimilar.get(key) ?? [];
+      arr.push(f);
+      bySimilar.set(key, arr);
+    }
+  }
+  for (const group of bySimilar.values()) {
+    if (new Set(group.map((f) => f.path)).size > 1) pushExtras(group, '片名或编号相似', true);
+  }
+  return out.sort((a, b) => b.size - a.size).slice(0, 180);
 }
 
 async function scanLaunchOrphans(): Promise<CleanableItem[]> {

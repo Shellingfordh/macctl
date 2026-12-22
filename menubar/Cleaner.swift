@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -868,8 +869,8 @@ enum AppCleaner {
 
     ScanLog.write("scan MISS — full walk roots=\(roots.count)")
     let t0 = Date()
-    // Depth 1 for most folders; Movies is often huge — top-level files only.
-    let files = enumerateUserFiles(in: roots, maxDepth: 1, shallowFolders: ["Movies"])
+    // Recurse user folders including Movies — shallow Movies hid nested libraries from duplicate scan.
+    let files = enumerateUserFiles(in: roots, maxDepth: 6)
     cachedUserFiles = files
     scanFingerprint = fp
     scanCachedAt = Date()
@@ -889,7 +890,7 @@ enum AppCleaner {
       return cached
     }
     let files = cachedUserFiles ?? enumerateUserFiles(
-      in: userFolderRoots(), maxDepth: 1, shallowFolders: ["Movies"]
+      in: userFolderRoots(), maxDepth: 6
     )
     cachedUserFiles = files
     ScanLog.write("rebuild from files keep=\(keepDuplicates.rawValue) n=\(files.count)")
@@ -919,7 +920,7 @@ enum AppCleaner {
     rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
     rows += mlModelRows() // Ollama/HF/LM Studio/… per-target, default unchecked
-    let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 60)
+    let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 180)
     let dupePaths = Set(dupes.compactMap(\.filePath))
     rows += dupes
     rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: dupePaths)
@@ -973,7 +974,7 @@ enum AppCleaner {
   ) -> [(path: String, name: String, size: Int64, modified: Date, folder: String)] {
     var out: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
     let fm = FileManager.default
-    let deadline = Date().addingTimeInterval(45) // hard cap so Clean never spins forever
+    let deadline = Date().addingTimeInterval(60) // hard cap so Clean never spins forever
     func walk(_ dir: String, folder: String, depth: Int, cap: Int) {
       guard Date() < deadline else { return }
       guard let names = try? fm.contentsOfDirectory(atPath: dir) else { return }
@@ -1391,39 +1392,36 @@ enum AppCleaner {
       }
   }
 
-  /// Cross-folder duplicates: same name+size, or same size+ext for ≥10MB (e.g. copy with new name).
+  /// Exact copies (size + partial hash) and similar titles (catalog code / normalized name).
   private static func scanDuplicateRows(
     from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
     keep: DuplicateKeepPolicy,
     limit: Int
   ) -> [CatRow] {
     let candidates = files.filter { $0.size >= 512 * 1024 } // ≥512KB
-    var byNameSize: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
-    var bySizeExt: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
-    for f in candidates {
-      let ns = "\(f.name.lowercased())|\(f.size)"
-      byNameSize[ns, default: []].append(f)
-      if f.size >= 10 * 1024 * 1024 {
-        let ext = (f.name as NSString).pathExtension.lowercased()
-        let se = "\(f.size)|\(ext)"
-        bySizeExt[se, default: []].append(f)
-      }
-    }
-
     var listed = Set<String>()
     var rows: [CatRow] = []
     let deleteLabel = keep == .older ? L("dup.deleteNewer") : L("dup.deleteOlder")
     let keepWord = keep == .older ? L("dup.keepOlder") : L("dup.keepNewer")
 
     func emitExtras(
-      _ group: [(path: String, name: String, size: Int64, modified: Date, folder: String)]
+      _ group: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+      keepLargest: Bool
     ) {
-      // older → keep first (oldest); newer → keep last (newest)
-      let sorted = group.sorted { $0.modified < $1.modified }
-      guard sorted.count > 1 else { return }
-      let keepFile = keep == .older ? sorted[0] : sorted[sorted.count - 1]
-      let extras = sorted.filter { $0.path != keepFile.path }
-      for extra in extras {
+      let uniq = Dictionary(grouping: group, by: \.path).compactMap(\.value.first)
+      guard uniq.count > 1 else { return }
+      let keepFile: (path: String, name: String, size: Int64, modified: Date, folder: String)
+      if keepLargest {
+        // Similar titles often include a tiny preview plus the full file — never keep the tiny one.
+        keepFile = uniq.max { a, b in
+          if a.size != b.size { return a.size < b.size }
+          return a.modified < b.modified
+        }!
+      } else {
+        let sorted = uniq.sorted { $0.modified < $1.modified }
+        keepFile = keep == .older ? sorted[0] : sorted[sorted.count - 1]
+      }
+      for extra in uniq where extra.path != keepFile.path {
         guard listed.insert(extra.path).inserted else { continue }
         let keepLabel = "\(keepFile.folder)/\(keepFile.name)"
         rows.append(CatRow(
@@ -1447,14 +1445,83 @@ enum AppCleaner {
       }
     }
 
-    for (_, group) in byNameSize where Set(group.map(\.path)).count > 1 {
-      emitExtras(group)
-    }
-    for (_, group) in bySizeExt where Set(group.map(\.path)).count > 1 {
-      emitExtras(group)
+    // 1) Exact: same size, then confirm with head/tail hash (catches renamed copies).
+    var bySize: [Int64: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
+    for f in candidates { bySize[f.size, default: []].append(f) }
+    for (_, group) in bySize where group.count > 1 {
+      var byHash: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
+      for f in group {
+        let h = partialContentHash(path: f.path, size: f.size) ?? "unreadable:\(f.path)"
+        byHash[h, default: []].append(f)
+      }
+      for (_, hashed) in byHash where hashed.count > 1 {
+        emitExtras(hashed, keepLargest: false)
+      }
     }
 
-    return rows.sorted { $0.size > $1.size }.prefix(limit).map { $0 }
+    // 2) Similar: same catalog code (ABC-123) or distinctive normalized title, even if size differs.
+    var bySimilar: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
+    for f in candidates {
+      for key in similarKeys(for: f.name) {
+        bySimilar[key, default: []].append(f)
+      }
+    }
+    for (_, group) in bySimilar where Set(group.map(\.path)).count > 1 {
+      emitExtras(group, keepLargest: true)
+    }
+
+    return Array(rows.sorted { $0.size > $1.size }.prefix(limit))
+  }
+
+  private static func partialContentHash(path: String, size: Int64) -> String? {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? handle.close() }
+    var hasher = SHA256()
+    let head = handle.readData(ofLength: 1024 * 1024)
+    hasher.update(data: head)
+    if size > 2 * 1024 * 1024 {
+      let tailStart = UInt64(max(0, size - 1024 * 1024))
+      try? handle.seek(toOffset: tailStart)
+      hasher.update(data: handle.readData(ofLength: 1024 * 1024))
+    }
+    var le = size.littleEndian
+    withUnsafeBytes(of: &le) { hasher.update(data: Data($0)) }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
+  /// Keys that mark near-duplicates: product codes and cleaned titles. Skips generic camera names.
+  private static func similarKeys(for name: String) -> [String] {
+    var keys: [String] = []
+    let lower = name.lowercased()
+    if let regex = try? NSRegularExpression(pattern: #"[a-z]{2,8}-?\d{2,5}"#) {
+      let range = NSRange(lower.startIndex..<lower.endIndex, in: lower)
+      for match in regex.matches(in: lower, range: range) {
+        guard let r = Range(match.range, in: lower) else { continue }
+        let code = String(lower[r]).replacingOccurrences(of: "-", with: "")
+        if code.count >= 5 { keys.append("code:\(code)") }
+      }
+    }
+    let stem = normalizedStem(name)
+    if stem.count >= 10,
+       !stem.hasPrefix("vid"),
+       !stem.hasPrefix("img"),
+       !stem.hasPrefix("download"),
+       !stem.hasPrefix("untitled") {
+      keys.append("stem:\(stem)")
+    }
+    return keys
+  }
+
+  private static func normalizedStem(_ name: String) -> String {
+    var s = (name as NSString).deletingPathExtension.lowercased()
+    s = s.replacingOccurrences(of: #"[\(\[]\d+[\)\]]"#, with: " ", options: .regularExpression)
+    s = s.replacingOccurrences(
+      of: #"\b(copy|副本|拷贝|1080p|720p|480p|360p)\b"#,
+      with: " ",
+      options: .regularExpression
+    )
+    let kept = s.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || (0x4E00...0x9FFF).contains($0.value) }
+    return String(String.UnicodeScalarView(kept))
   }
 
   private static func scanInstallerRows(

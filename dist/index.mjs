@@ -1060,7 +1060,7 @@ const en = {
 	"desc.ios-backups": "MobileSync local backups (user data)",
 	"desc.mail-attachments": "Mail Downloads (container + legacy)",
 	"desc.document-versions": "Document version stores (user + volume if readable)",
-	"desc.duplicates": "Same name+size candidates in Downloads",
+	"desc.duplicates": "Exact copies and similar titles in Downloads/Movies/Documents",
 	"desc.launch-orphans": "LaunchAgents pointing at missing apps",
 	"desc.app-support-orphans": "Application Support folders with no matching installed app",
 	"desc.container-orphans": "Library/Containers sandboxes with no matching installed app",
@@ -1178,7 +1178,7 @@ const zh = {
 	"desc.ios-backups": "MobileSync 本地备份（用户数据）",
 	"desc.mail-attachments": "Mail Downloads（容器 + 旧路径）",
 	"desc.document-versions": "文档版本库（用户目录 + 可读的卷级路径）",
-	"desc.duplicates": "Downloads 同名同大小候选（需人工确认）",
+	"desc.duplicates": "Downloads/影片/文档中的相同副本与相似片名（需人工确认）",
 	"desc.launch-orphans": "指向不存在 App 的 LaunchAgents",
 	"desc.app-support-orphans": "Application Support 下已无对应已安装 App 的目录",
 	"desc.container-orphans": "Library/Containers 中无对应已安装 App 的沙盒",
@@ -2226,43 +2226,127 @@ async function scanIosBackups() {
 	}
 	return out;
 }
-async function scanDuplicates() {
-	if (!await exists(P.downloads)) return [];
-	const map = /* @__PURE__ */ new Map();
+async function walkUserFiles(root, maxDepth, depth = 0) {
+	if (depth > maxDepth || !await exists(root)) return [];
+	const out = [];
+	let names = [];
 	try {
-		for (const name of await readdir(P.downloads)) {
-			const path = join(P.downloads, name);
-			try {
-				const s = await stat(path);
-				if (!s.isFile() || s.size < 1048576) continue;
-				const key = `${name.toLowerCase()}::${s.size}`;
-				const arr = map.get(key) ?? [];
-				arr.push({
-					path,
-					size: s.size,
-					name
-				});
-				map.set(key, arr);
-			} catch {}
-		}
+		names = await readdir(root);
 	} catch {
 		return [];
 	}
-	const out = [];
-	for (const group of map.values()) {
-		if (group.length < 2) continue;
-		for (const dup of group.slice(1)) out.push({
-			path: dup.path,
-			size: dup.size,
-			name: `可能重复 · ${dup.name}`,
-			isDirectory: false,
-			risk: "risky",
-			category: "duplicates",
-			rebuildable: false,
-			note: "仅按文件名+大小，未做内容哈希"
-		});
+	for (const name of names) {
+		if (name.startsWith(".")) continue;
+		const path = join(root, name);
+		try {
+			const s = await stat(path);
+			if (s.isDirectory()) {
+				if (depth < maxDepth) out.push(...await walkUserFiles(path, maxDepth, depth + 1));
+				continue;
+			}
+			if (!s.isFile() || s.size < 524288) continue;
+			out.push({
+				path,
+				name,
+				size: s.size,
+				mtime: s.mtime
+			});
+		} catch {}
 	}
-	return out.slice(0, 40);
+	return out;
+}
+function similarKeys(name) {
+	const keys = [];
+	const lower = name.toLowerCase();
+	for (const m of lower.matchAll(/[a-z]{2,8}-?\d{2,5}/g)) {
+		const code = m[0].replace(/-/g, "");
+		if (code.length >= 5) keys.push(`code:${code}`);
+	}
+	const stem = lower.replace(/\.[^.]+$/, "").replace(/[\(\[]\d+[\)\]]/g, " ").replace(/\b(copy|副本|拷贝|1080p|720p|480p|360p)\b/g, " ").replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
+	if (stem.length >= 10 && !/^(vid|img|download|untitled)/.test(stem)) keys.push(`stem:${stem}`);
+	return keys;
+}
+async function partialHash(path, size) {
+	const { createHash } = await import("crypto");
+	const { open } = await import("fs/promises");
+	const fh = await open(path, "r");
+	try {
+		const hash = createHash("sha256");
+		const head = Buffer.alloc(Math.min(1048576, size));
+		await fh.read(head, 0, head.length, 0);
+		hash.update(head);
+		if (size > 2097152) {
+			const tailLen = Math.min(1048576, size);
+			const tail = Buffer.alloc(tailLen);
+			await fh.read(tail, 0, tailLen, size - tailLen);
+			hash.update(tail);
+		}
+		hash.update(String(size));
+		return hash.digest("hex");
+	} finally {
+		await fh.close();
+	}
+}
+async function scanDuplicates() {
+	const roots = [
+		P.downloads,
+		P.desktop,
+		P.documents,
+		join(HOME, "Movies"),
+		join(HOME, "Pictures")
+	];
+	const files = [];
+	for (const root of roots) if (root) files.push(...await walkUserFiles(root, 6));
+	const listed = /* @__PURE__ */ new Set();
+	const out = [];
+	const pushExtras = (group, note, keepLargest) => {
+		const uniq = [...new Map(group.map((f) => [f.path, f])).values()];
+		if (uniq.length < 2) return;
+		const keep = keepLargest ? [...uniq].sort((a, b) => b.size - a.size || b.mtime.getTime() - a.mtime.getTime())[0] : [...uniq].sort((a, b) => a.mtime.getTime() - b.mtime.getTime())[0];
+		for (const dup of uniq) {
+			if (dup.path === keep.path) continue;
+			if (!listed.add(dup.path)) continue;
+			out.push({
+				path: dup.path,
+				size: dup.size,
+				name: `可能重复 · ${dup.name}`,
+				isDirectory: false,
+				risk: "risky",
+				category: "duplicates",
+				rebuildable: false,
+				note: `${note} · 保留 ${keep.name}`,
+				modifiedAt: dup.mtime
+			});
+		}
+	};
+	const bySize = /* @__PURE__ */ new Map();
+	for (const f of files) {
+		const arr = bySize.get(f.size) ?? [];
+		arr.push(f);
+		bySize.set(f.size, arr);
+	}
+	for (const group of bySize.values()) {
+		if (group.length < 2) continue;
+		const byHash = /* @__PURE__ */ new Map();
+		for (const f of group) {
+			let h = `unreadable:${f.path}`;
+			try {
+				h = await partialHash(f.path, f.size);
+			} catch {}
+			const arr = byHash.get(h) ?? [];
+			arr.push(f);
+			byHash.set(h, arr);
+		}
+		for (const hashed of byHash.values()) if (hashed.length > 1) pushExtras(hashed, "内容哈希相同", false);
+	}
+	const bySimilar = /* @__PURE__ */ new Map();
+	for (const f of files) for (const key of similarKeys(f.name)) {
+		const arr = bySimilar.get(key) ?? [];
+		arr.push(f);
+		bySimilar.set(key, arr);
+	}
+	for (const group of bySimilar.values()) if (new Set(group.map((f) => f.path)).size > 1) pushExtras(group, "片名或编号相似", true);
+	return out.sort((a, b) => b.size - a.size).slice(0, 180);
 }
 async function scanLaunchOrphans() {
 	if (!await exists(P.launchAgents)) return [];
@@ -4684,7 +4768,7 @@ async function runAdblock(opts) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.35");
+program.name("macctl").description(t("cli.description")).version("0.3.36");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({
