@@ -23,6 +23,9 @@ enum L10n {
     "en": [
       "scan": "Scan",
       "clean": "Clean…",
+      "duplicates": "Duplicates & similar…",
+      "dupScanning": "Scanning duplicates…",
+      "dupNone": "No duplicate or similar files found.",
       "quickClean": "Quick clean (safe)…",
       "status": "Status",
       "doctor": "Doctor",
@@ -193,6 +196,9 @@ enum L10n {
     "zh": [
       "scan": "扫描",
       "clean": "清理…",
+      "duplicates": "重复与相似…",
+      "dupScanning": "正在扫描重复文件…",
+      "dupNone": "没有找到重复或相似文件。",
       "quickClean": "快速清理（安全）…",
       "status": "系统状态",
       "doctor": "架构检查",

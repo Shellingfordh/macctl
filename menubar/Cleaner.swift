@@ -858,17 +858,29 @@ enum AppCleaner {
     cachedUserFiles = files
     scanFingerprint = rootsFingerprint(roots)
     scanCachedAt = Date()
-    scanRowsByKeep.removeAll()
     let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
-    scanRowsByKeep[keepDuplicates.rawValue] = rows
     ScanLog.write(
       String(format: "scan DONE files=%d rows=%d in %.2fs", files.count, rows.count, Date().timeIntervalSince(t0))
     )
     return rows
   }
 
+  /// Separate Duplicates… scan. Clean itself no longer waits on similar/duplicate matching.
+  static func scanDuplicatePanel(keepDuplicates: DuplicateKeepPolicy = .older) -> [CatRow] {
+    let files = enumerateUserFiles(in: userFolderRoots(), maxDepth: 6)
+    cachedUserFiles = files
+    let rows = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 120)
+    scanRowsByKeep[keepDuplicates.rawValue] = rows
+    return rows
+  }
+
   /// Rebuild from last scan cache when user toggles delete-newer / delete-older.
   static func rebuildPanelRows(keepDuplicates: DuplicateKeepPolicy) -> [CatRow] {
+    if scanRowsByKeep[keepDuplicates.rawValue] == nil, let files = cachedUserFiles {
+      let rows = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 120)
+      scanRowsByKeep[keepDuplicates.rawValue] = rows
+      return rows
+    }
     if let cached = scanRowsByKeep[keepDuplicates.rawValue], cachedUserFiles != nil {
       ScanLog.write("rebuild HIT keep=\(keepDuplicates.rawValue)")
       return cached
@@ -904,10 +916,8 @@ enum AppCleaner {
     rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
     rows += mlModelRows() // Ollama/HF/LM Studio/… per-target, default unchecked
-    let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 120)
-    let dupePaths = Set(dupes.compactMap(\.filePath))
-    rows += dupes
-    rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: dupePaths)
+    // Duplicate/similar matching stays out of Clean: even a fingerprint reuse still spent minutes comparing images.
+    rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: [])
     rows += scanLargeAppSupportFolders(minBytes: 500 * 1024 * 1024, limit: 25)
     rows += scanInstallerRows(from: files, olderThanDays: 30, limit: 40)
     rows += scanIosBackupRows()

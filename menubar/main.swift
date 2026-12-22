@@ -970,6 +970,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // Flat one-click rows (do not bury actions in Clean/App Support/More submenus).
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
+    menu.addItem(item(L("duplicates"), #selector(runDuplicateFlow), enabled: !busy, symbol: "square.on.square"))
     menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
@@ -1407,6 +1408,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
   }
 
+  /// Duplicates and similar files. Separate from Clean because matching can take minutes.
+  @objc private func runDuplicateFlow() {
+    if !FullDiskAccess.isGranted() {
+      runCleanFlow()
+      return
+    }
+    setBusy(true, timeout: 600)
+    statusItem.button?.title = " " + L("dupScanning")
+    DispatchQueue.global(qos: .userInitiated).async {
+      let rows = AppCleaner.scanDuplicatePanel()
+      DispatchQueue.main.async {
+        self.setBusy(false)
+        guard !rows.isEmpty else {
+          self.alert(L("scanDone"), L("dupNone"))
+          return
+        }
+        self.cleanPanel = CleanPanelController(
+          rows: rows,
+          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: rows) },
+          onCancel: { [weak self] in self?.cleanPanel = nil }
+        )
+        self.cleanPanel?.show()
+      }
+    }
+  }
+
   private func confirmAndClean(ids: [String], rows: [CatRow]) {
     cleanPanel = nil
     guard !ids.isEmpty else { return }
@@ -1572,12 +1599,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   // MARK: - UI helpers
 
-  private func setBusy(_ on: Bool) {
+  private func setBusy(_ on: Bool, timeout: TimeInterval = 45) {
     if on {
       busyGeneration += 1
       let gen = busyGeneration
       // Safety net: never leave Clean/Quick gray forever if a job hangs (was 120s — too long).
-      DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
         guard let self, self.busy, self.busyGeneration == gen else { return }
         self.busy = false
         self.menuIsOpen = false
