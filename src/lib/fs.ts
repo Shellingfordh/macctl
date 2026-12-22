@@ -1,5 +1,5 @@
 import { access, lstat, readdir, rm, stat } from 'fs/promises';
-import { constants } from 'fs';
+import { constants, existsSync, statSync } from 'fs';
 import { execFile } from 'child_process';
 import { join, resolve } from 'path';
 import { homedir } from 'os';
@@ -21,9 +21,31 @@ export async function exists(path: string): Promise<boolean> {
   }
 }
 
+export function isProjectPath(path: string): boolean {
+  const r = resolve(path);
+  const roots = [join(HOME, 'Projects'), join(HOME, 'projects'), join(HOME, 'Developer')];
+  if (roots.some((root) => r === root || r.startsWith(root + '/'))) return true;
+  let dir = r;
+  try {
+    if (!statSync(dir).isDirectory()) dir = resolve(dir, '..');
+  } catch {
+    dir = resolve(dir, '..');
+  }
+  const markers = ['.git', 'package.json', 'Cargo.toml', 'go.mod', 'pyproject.toml', 'Package.swift'];
+  // Home itself is ignored even if it contains package.json.
+  while (dir.startsWith(HOME + '/') && dir !== HOME && dir !== '/') {
+    if (markers.some((m) => existsSync(join(dir, m)))) return true;
+    const parent = resolve(dir, '..');
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return false;
+}
+
 export function isProtected(path: string): boolean {
   const r = resolve(path);
   if (r === '/' || r === HOME) return true;
+  if (isProjectPath(r)) return true;
   return PROTECTED.some((p) => r === p || r.startsWith(p + '/'));
 }
 

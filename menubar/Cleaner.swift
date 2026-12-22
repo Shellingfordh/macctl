@@ -1,7 +1,9 @@
 import AppKit
+import AVFoundation
 import CryptoKit
 import Darwin
 import Foundation
+import ImageIO
 
 /**
  Full Disk Access — the one permission Clean needs for all user folders.
@@ -845,34 +847,16 @@ enum AppCleaner {
     ScanLog.write("cache invalidate — \(reason)")
   }
 
-  /// Clean… = safe + risky. Reuses last walk when folder fingerprint unchanged (≤3 min).
+  /// Clean… = safe + risky. Always rewalk user folders so new files are matched
+  /// against fingerprints already stored from earlier scans.
   static func scanForCleanPanel(keepDuplicates: DuplicateKeepPolicy = .older) -> [CatRow] {
     let roots = userFolderRoots()
-    let fp = rootsFingerprint(roots)
-    if cacheFresh(for: fp) {
-      if let cached = scanRowsByKeep[keepDuplicates.rawValue] {
-        ScanLog.write("scan HIT rows keep=\(keepDuplicates.rawValue) files=\(cachedUserFiles?.count ?? 0)")
-        return cached.map { r in
-          var c = r
-          // Fresh selection defaults each Clean open
-          c.selected = isDefaultSelected(id: r.id, risk: r.risk)
-          return c
-        }
-      }
-      if let files = cachedUserFiles {
-        ScanLog.write("scan HIT files→rebuild keep=\(keepDuplicates.rawValue) n=\(files.count)")
-        let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
-        scanRowsByKeep[keepDuplicates.rawValue] = rows
-        return rows
-      }
-    }
-
-    ScanLog.write("scan MISS — full walk roots=\(roots.count)")
+    ScanLog.write("scan walk roots=\(roots.count)")
     let t0 = Date()
     // Recurse user folders including Movies — shallow Movies hid nested libraries from duplicate scan.
     let files = enumerateUserFiles(in: roots, maxDepth: 6)
     cachedUserFiles = files
-    scanFingerprint = fp
+    scanFingerprint = rootsFingerprint(roots)
     scanCachedAt = Date()
     scanRowsByKeep.removeAll()
     let rows = buildPanelRows(from: files, keepDuplicates: keepDuplicates)
@@ -920,7 +904,7 @@ enum AppCleaner {
     rows += scanCategories(cleanModerateCategories)
     rows += scanCategories(riskyCollectCategories)
     rows += mlModelRows() // Ollama/HF/LM Studio/… per-target, default unchecked
-    let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 180)
+    let dupes = scanDuplicateRows(from: files, keep: keepDuplicates, limit: 120)
     let dupePaths = Set(dupes.compactMap(\.filePath))
     rows += dupes
     rows += scanLargeFileRows(from: files, minBytes: 500 * 1024 * 1024, limit: 50, excluding: dupePaths)
@@ -985,9 +969,11 @@ enum AppCleaner {
         var isDir: ObjCBool = false
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
         if isDir.boolValue {
+          if isProjectPath(path) { continue }
           if depth < cap { walk(path, folder: folder, depth: depth + 1, cap: cap) }
           continue
         }
+        if isProjectPath(path) { continue }
         guard let attrs = try? fm.attributesOfItem(atPath: path),
               let size = (attrs[.size] as? NSNumber)?.int64Value else { continue }
         let mtime = (attrs[.modificationDate] as? Date) ?? Date.distantPast
@@ -1392,85 +1378,424 @@ enum AppCleaner {
       }
   }
 
-  /// Exact copies (size + partial hash) and similar titles (catalog code / normalized name).
+  private static let previewCache: NSCache<NSString, NSImage> = {
+    let c = NSCache<NSString, NSImage>()
+    c.countLimit = 400
+    return c
+  }()
+
+  /// Thumbnail for duplicate rows and the compare window.
+  static func previewImage(path: String) -> NSImage? {
+    let key = path as NSString
+    if let hit = previewCache.object(forKey: key) { return hit }
+    let ext = (path as NSString).pathExtension.lowercased()
+    var image: NSImage?
+    if imageExts.contains(ext) {
+      image = imagePreview(path: path, maxPixel: 320)
+    } else if videoExts.contains(ext) {
+      image = videoPoster(path: path)
+    }
+    if image == nil {
+      image = NSWorkspace.shared.icon(forFile: path)
+    }
+    if let image {
+      previewCache.setObject(image, forKey: key)
+    }
+    return image
+  }
+
+  /// Exact copies (same bytes, any name) and visually similar images / same-content videos.
+  /// The on-disk index only skips re-fingerprinting unchanged files. Every scan still
+  /// matches the current file list against those stored fingerprints, so a new file is
+  /// compared with files that were scanned earlier.
   private static func scanDuplicateRows(
     from files: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
     keep: DuplicateKeepPolicy,
     limit: Int
   ) -> [CatRow] {
-    let candidates = files.filter { $0.size >= 512 * 1024 } // ≥512KB
-    var listed = Set<String>()
-    var rows: [CatRow] = []
+    let candidates = files.filter { f in
+      if isProjectPath(f.path) { return false }
+      let ext = (f.name as NSString).pathExtension.lowercased()
+      if imageExts.contains(ext) { return f.size >= 8 * 1024 }
+      return f.size >= 512 * 1024
+    }
+    var index = loadDupIndex()
+    let t0 = Date()
+    let livePaths = Set(files.map(\.path))
+    let fresh = fingerprintCandidates(candidates, index: &index, livePaths: livePaths)
+    saveDupIndex(index, livePaths: livePaths)
+    ScanLog.write(String(
+      format: "dup fingerprint candidates=%d newOrChanged=%d reused=%d in %.2fs — matching all current files against stored fingerprints",
+      candidates.count, fresh, candidates.count - fresh, Date().timeIntervalSince(t0)
+    ))
+
+    let byPath = Dictionary(uniqueKeysWithValues: candidates.map { ($0.path, $0) })
+    let groupSignature = dupGroupSignature(candidates, index: index)
+    var clusters: [[String]]
+    if let cachedGroups = loadDupGroups(signature: groupSignature) {
+      clusters = cachedGroups
+      ScanLog.write("dup groups HIT clusters=\(clusters.count); unchanged fingerprint set")
+    } else {
+    var uf = DupUnion()
+    for f in candidates { uf.add(f.path) }
+
+    // Exact content: same size + head/mid/tail hash, even when the file was renamed.
+    var byExact: [String: [String]] = [:]
+    for f in candidates {
+      guard let rec = index[f.path], !rec.hash.isEmpty, !rec.hash.hasPrefix("unreadable:") else { continue }
+      byExact["\(f.size)|\(rec.hash)", default: []].append(f.path)
+    }
+    for paths in byExact.values where paths.count > 1 {
+      for p in paths.dropFirst() { uf.union(paths[0], p) }
+    }
+
+    // Images: perceptual hash of every current image, including files fingerprinted on earlier scans.
+    let images = candidates.filter { imageExts.contains(($0.name as NSString).pathExtension.lowercased()) }
+    unionSimilarImages(images.map(\.path), index: index, uf: &uf)
+
+    // Videos: duration + resolution bucket, then frame hash. Catches re-encodes and renamed copies.
+    var videoBuckets: [String: [String]] = [:]
+    for f in candidates where videoExts.contains((f.name as NSString).pathExtension.lowercased()) {
+      guard let rec = index[f.path], let dur = rec.duration, dur > 0.4 else { continue }
+      let bucket = "\(Int(dur.rounded()))|\(rec.width)x\(rec.height)"
+      videoBuckets[bucket, default: []].append(f.path)
+      // Duration can round across the boundary; also index the neighbor second.
+      videoBuckets["\(Int(dur.rounded()) - 1)|\(rec.width)x\(rec.height)", default: []].append(f.path)
+    }
+    var seenPair = Set<String>()
+    for paths in videoBuckets.values {
+      let uniq = Array(Set(paths))
+      guard uniq.count > 1 else { continue }
+      for i in uniq.indices {
+        for j in (i + 1)..<uniq.count {
+          let a = uniq[i], b = uniq[j]
+          let key = a < b ? "\(a)|\(b)" : "\(b)|\(a)"
+          guard seenPair.insert(key).inserted else { continue }
+          guard let ra = index[a], let rb = index[b],
+                let da = ra.duration, let db = rb.duration else { continue }
+          let slack = max(1.0, 0.02 * max(da, db))
+          guard abs(da - db) <= slack else { continue }
+          if ra.width > 0, rb.width > 0, ra.width != rb.width || ra.height != rb.height { continue }
+          if let ha = ra.dhash, let hb = rb.dhash {
+            if hamming(ha, hb) <= 10 { uf.union(a, b) }
+          } else {
+            let big = max(byPath[a]?.size ?? 0, byPath[b]?.size ?? 1)
+            let small = min(byPath[a]?.size ?? 0, byPath[b]?.size ?? 0)
+            if abs(da - db) <= 0.4, big > 0, Double(small) / Double(big) >= 0.92 {
+              uf.union(a, b)
+            }
+          }
+        }
+      }
+    }
+
+    // Fallback for files with no visual fingerprint: catalog code / distinctive title.
+    var bySimilar: [String: [String]] = [:]
+    for f in candidates {
+      let rec = index[f.path]
+      let ext = (f.name as NSString).pathExtension.lowercased()
+      let hasVisual = rec?.dhash != nil || (videoExts.contains(ext) && (rec?.duration ?? 0) > 0.4)
+      if hasVisual { continue }
+      for key in similarKeys(for: f.name) {
+        bySimilar[key, default: []].append(f.path)
+      }
+    }
+    for paths in bySimilar.values {
+      let uniq = Array(Set(paths))
+      guard uniq.count > 1 else { continue }
+      for p in uniq.dropFirst() { uf.union(uniq[0], p) }
+    }
+
+    var groups: [String: [String]] = [:]
+    for f in candidates {
+      groups[uf.find(f.path), default: []].append(f.path)
+    }
+    clusters = groups.values
+      .map { Array(Set($0)) }
+      .filter { $0.count > 1 }
+      .sorted { a, b in
+        let sa = a.reduce(Int64(0)) { $0 + (byPath[$1]?.size ?? 0) }
+        let sb = b.reduce(Int64(0)) { $0 + (byPath[$1]?.size ?? 0) }
+        return sa > sb
+      }
+    saveDupGroups(clusters, signature: groupSignature)
+    ScanLog.write("dup groups MISS clusters=\(clusters.count); matched current files against stored fingerprints")
+    }
+
     let deleteLabel = keep == .older ? L("dup.deleteNewer") : L("dup.deleteOlder")
     let keepWord = keep == .older ? L("dup.keepOlder") : L("dup.keepNewer")
-
-    func emitExtras(
-      _ group: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
-      keepLargest: Bool
-    ) {
-      let uniq = Dictionary(grouping: group, by: \.path).compactMap(\.value.first)
-      guard uniq.count > 1 else { return }
-      let keepFile: (path: String, name: String, size: Int64, modified: Date, folder: String)
-      if keepLargest {
-        // Similar titles often include a tiny preview plus the full file — never keep the tiny one.
-        keepFile = uniq.max { a, b in
-          if a.size != b.size { return a.size < b.size }
-          return a.modified < b.modified
-        }!
-      } else {
-        let sorted = uniq.sorted { $0.modified < $1.modified }
-        keepFile = keep == .older ? sorted[0] : sorted[sorted.count - 1]
-      }
-      for extra in uniq where extra.path != keepFile.path {
-        guard listed.insert(extra.path).inserted else { continue }
-        let keepLabel = "\(keepFile.folder)/\(keepFile.name)"
+    var rows: [CatRow] = []
+    var clusterNo = 0
+    for members in clusters {
+      if clusterNo >= limit { break }
+      let filesIn = members.compactMap { byPath[$0] }
+      guard filesIn.count > 1 else { continue }
+      let maxSize = filesIn.map(\.size).max() ?? 0
+      // Tiny previews stay delete candidates; date policy only chooses among real copies.
+      let substantial = filesIn.filter { maxSize == 0 || $0.size * 2 >= maxSize }
+      let pool = substantial.isEmpty ? filesIn : substantial
+      let ordered = pool.sorted { $0.modified < $1.modified }
+      let keepFile = keep == .older ? ordered[0] : ordered[ordered.count - 1]
+      clusterNo += 1
+      let title = String(format: L("dup.cluster"), clusterNo) + " · " + keepFile.name
+      let rest = filesIn.filter { $0.path != keepFile.path }.sorted { $0.size > $1.size }
+      let orderedMembers = [keepFile] + rest
+      let peerForKeep = rest.first?.path ?? keepFile.path
+      for file in orderedMembers {
+        let isKeep = file.path == keepFile.path
+        let peer = isKeep ? peerForKeep : keepFile.path
+        let prefix = isKeep ? L("dup.keep") : deleteLabel
         rows.append(CatRow(
-          id: "path:\(extra.path)",
-          name: "\(deleteLabel) · \(extra.name)",
+          id: "path:\(file.path)",
+          name: "\(prefix) · \(file.name)",
           group: "duplicates",
           risk: "risky",
           count: 1,
-          size: extra.size,
+          size: file.size,
           selected: false,
           subtitle: String(
             format: L("dup.subtitle"),
-            extra.folder,
-            formatDay(extra.modified),
+            file.folder,
+            formatDay(file.modified),
             keepWord,
-            keepLabel,
+            "\(keepFile.folder)/\(keepFile.name)",
             formatDay(keepFile.modified)
           ),
-          modified: extra.modified
+          modified: file.modified,
+          clusterId: title,
+          keepCopy: isKeep,
+          peerPath: peer
         ))
       }
     }
+    ScanLog.write("dup clusters=\(clusterNo) rows=\(rows.count) keep=\(keep.rawValue)")
+    return rows
+  }
 
-    // 1) Exact: same size, then confirm with head/tail hash (catches renamed copies).
-    var bySize: [Int64: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
-    for f in candidates { bySize[f.size, default: []].append(f) }
-    for (_, group) in bySize where group.count > 1 {
-      var byHash: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
-      for f in group {
-        let h = partialContentHash(path: f.path, size: f.size) ?? "unreadable:\(f.path)"
-        byHash[h, default: []].append(f)
-      }
-      for (_, hashed) in byHash where hashed.count > 1 {
-        emitExtras(hashed, keepLargest: false)
-      }
+  private static let imageExts: Set<String> = [
+    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "tif", "tiff", "bmp",
+  ]
+  private static let videoExts: Set<String> = [
+    "mp4", "mov", "m4v", "mkv", "avi", "webm", "wmv", "flv", "mpg", "mpeg", "3gp",
+  ]
+
+  private struct DupRec {
+    var size: Int64
+    var mtime: TimeInterval
+    var hash: String
+    var dhash: UInt64?
+    var duration: Double?
+    var width: Int
+    var height: Int
+  }
+
+  private static var dupIndexPath: String {
+    p("Library", "Application Support", "com.shellingfordh.macctl.menubar", "dup-index.json")
+  }
+
+  private static func loadDupIndex() -> [String: DupRec] {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: dupIndexPath)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let files = obj["files"] as? [String: Any] else { return [:] }
+    var out: [String: DupRec] = [:]
+    out.reserveCapacity(files.count)
+    for (path, raw) in files {
+      guard let d = raw as? [String: Any] else { continue }
+      let size = (d["size"] as? NSNumber)?.int64Value ?? -1
+      let mtime = (d["mtime"] as? NSNumber)?.doubleValue ?? 0
+      let hash = d["hash"] as? String ?? ""
+      var dhash: UInt64?
+      if let hex = d["dhash"] as? String { dhash = UInt64(hex, radix: 16) }
+      let duration = (d["duration"] as? NSNumber)?.doubleValue
+      let width = (d["width"] as? NSNumber)?.intValue ?? 0
+      let height = (d["height"] as? NSNumber)?.intValue ?? 0
+      out[path] = DupRec(size: size, mtime: mtime, hash: hash, dhash: dhash, duration: duration, width: width, height: height)
     }
+    return out
+  }
 
-    // 2) Similar: same catalog code (ABC-123) or distinctive normalized title, even if size differs.
-    var bySimilar: [String: [(path: String, name: String, size: Int64, modified: Date, folder: String)]] = [:]
+  private static var dupGroupsPath: String {
+    p("Library", "Application Support", "com.shellingfordh.macctl.menubar", "dup-groups.json")
+  }
+
+  /// Changes when a file is added, removed, or its fingerprint changes.
+  private static func dupGroupSignature(
+    _ candidates: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    index: [String: DupRec]
+  ) -> String {
+    var hasher = SHA256()
+    hasher.update(data: Data("groups-v2\n".utf8))
+    for f in candidates.sorted(by: { $0.path < $1.path }) {
+      let rec = index[f.path]
+      let line = "\(f.path)|\(f.size)|\(Int(f.modified.timeIntervalSince1970))|\(rec?.hash ?? "")|\(rec?.dhash ?? 0)|\(rec?.duration ?? 0)|\(rec?.width ?? 0)x\(rec?.height ?? 0)\n"
+      hasher.update(data: Data(line.utf8))
+    }
+    return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func loadDupGroups(signature: String) -> [[String]]? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: dupGroupsPath)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          obj["signature"] as? String == signature,
+          let groups = obj["groups"] as? [[String]] else { return nil }
+    return groups
+  }
+
+  private static func saveDupGroups(_ groups: [[String]], signature: String) {
+    let obj: [String: Any] = ["signature": signature, "groups": groups]
+    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    try? data.write(to: URL(fileURLWithPath: dupGroupsPath), options: .atomic)
+  }
+
+  private static func saveDupIndex(_ index: [String: DupRec], livePaths: Set<String>) {
+    var files: [String: Any] = [:]
+    files.reserveCapacity(index.count)
+    for (path, rec) in index where livePaths.contains(path) {
+      var d: [String: Any] = [
+        "size": rec.size,
+        "mtime": rec.mtime,
+        "hash": rec.hash,
+        "width": rec.width,
+        "height": rec.height,
+      ]
+      if let dhash = rec.dhash { d["dhash"] = String(format: "%016llx", dhash) }
+      if let duration = rec.duration { d["duration"] = duration }
+      files[path] = d
+    }
+    let obj: [String: Any] = ["v": 1, "files": files]
+    guard let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
+    let dir = (dupIndexPath as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    try? data.write(to: URL(fileURLWithPath: dupIndexPath), options: .atomic)
+    ScanLog.write("dup index saved entries=\(files.count)")
+  }
+
+  /// Returns how many files were newly fingerprinted. Unchanged files keep their stored fingerprint
+  /// and still take part in the later match against new files.
+  @discardableResult
+  private static func fingerprintCandidates(
+    _ candidates: [(path: String, name: String, size: Int64, modified: Date, folder: String)],
+    index: inout [String: DupRec],
+    livePaths: Set<String>
+  ) -> Int {
+    var need: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
     for f in candidates {
-      for key in similarKeys(for: f.name) {
-        bySimilar[key, default: []].append(f)
+      if let rec = index[f.path], rec.size == f.size, abs(rec.mtime - f.modified.timeIntervalSince1970) < 1.0, !rec.hash.isEmpty {
+        continue
+      }
+      need.append(f)
+    }
+    guard !need.isEmpty else {
+      ScanLog.write("dup index reuse unchanged=\(candidates.count); still matching current files")
+      return 0
+    }
+    ScanLog.write("dup index recompute=\(need.count) reused=\(candidates.count - need.count)")
+    // One file at a time. Parallel video/image decode previously drove memory into a watchdog panic.
+    var done = 0
+    for f in need {
+      autoreleasepool {
+        index[f.path] = computeDupRec(f)
+      }
+      done += 1
+      if done % 80 == 0 {
+        saveDupIndex(index, livePaths: livePaths)
       }
     }
-    for (_, group) in bySimilar where Set(group.map(\.path)).count > 1 {
-      emitExtras(group, keepLargest: true)
-    }
+    return need.count
+  }
 
-    return Array(rows.sorted { $0.size > $1.size }.prefix(limit))
+  /// Band buckets: hashes within Hamming distance 8 share at least one band, so a new image
+  /// is compared with previously fingerprinted images without an all-pairs decode.
+  private static func unionSimilarImages(_ paths: [String], index: [String: DupRec], uf: inout DupUnion) {
+    var buckets: [String: [String]] = [:]
+    var hashes: [String: UInt64] = [:]
+    for path in paths {
+      guard let hash = index[path]?.dhash else { continue }
+      hashes[path] = hash
+      for band in 0..<9 {
+        let shift = UInt64(band * 7)
+        let mask: UInt64 = band == 8 ? 0xff : 0x7f
+        let key = "\(band):\((hash >> shift) & mask)"
+        buckets[key, default: []].append(path)
+      }
+    }
+    // Integer pair keys. Storing full path pairs for ~10M band hits exhausted memory and killed the scan.
+    var indexOf: [String: Int] = [:]
+    indexOf.reserveCapacity(paths.count)
+    for (i, path) in paths.enumerated() { indexOf[path] = i }
+    var seen = Set<UInt64>()
+    for members in buckets.values where members.count > 1 {
+      let uniq = Array(Set(members))
+      guard uniq.count > 1 else { continue }
+      for i in uniq.indices {
+        guard let ia = indexOf[uniq[i]] else { continue }
+        for j in (i + 1)..<uniq.count {
+          guard let ib = indexOf[uniq[j]] else { continue }
+          let lo = min(ia, ib), hi = max(ia, ib)
+          let pair = (UInt64(lo) << 32) | UInt64(hi)
+          guard seen.insert(pair).inserted else { continue }
+          guard let ha = hashes[uniq[i]], let hb = hashes[uniq[j]] else { continue }
+          if hamming(ha, hb) <= 8 { uf.union(uniq[i], uniq[j]) }
+        }
+      }
+    }
+  }
+
+  private static var projectDirCache: [String: Bool] = [:]
+
+  /// Development project roots and git checkouts are never cleaned or scanned for duplicates.
+  /// The home directory itself is not treated as a project even if it contains package.json.
+  static func isProjectPath(_ path: String) -> Bool {
+    let r = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    let roots = [p("Projects"), p("projects"), p("Developer")]
+    if roots.contains(where: { r == $0 || r.hasPrefix($0 + "/") }) { return true }
+    var dir = r
+    var isDir: ObjCBool = false
+    if FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), !isDir.boolValue {
+      dir = (dir as NSString).deletingLastPathComponent
+    }
+    let home = NSHomeDirectory()
+    let markers = [".git", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "Package.swift"]
+    while dir.hasPrefix(home + "/"), dir != home, dir != "/" {
+      if let cached = projectDirCache[dir] {
+        if cached { return true }
+      } else {
+        let hit = markers.contains { FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent($0)) }
+        projectDirCache[dir] = hit
+        if hit { return true }
+      }
+      let parent = (dir as NSString).deletingLastPathComponent
+      if parent == dir { break }
+      dir = parent
+    }
+    return false
+  }
+
+  private static func computeDupRec(
+    _ f: (path: String, name: String, size: Int64, modified: Date, folder: String)
+  ) -> DupRec {
+    let ext = (f.name as NSString).pathExtension.lowercased()
+    var rec = DupRec(
+      size: f.size,
+      mtime: f.modified.timeIntervalSince1970,
+      hash: partialContentHash(path: f.path, size: f.size) ?? "unreadable:\(f.path)",
+      dhash: nil,
+      duration: nil,
+      width: 0,
+      height: 0
+    )
+    if imageExts.contains(ext), let cg = imageThumb(path: f.path) {
+      rec.dhash = differenceHash(cg)
+      rec.width = cg.width
+      rec.height = cg.height
+    } else if videoExts.contains(ext) {
+      let probed = videoFingerprint(path: f.path)
+      rec.duration = probed.duration
+      rec.width = probed.width
+      rec.height = probed.height
+      rec.dhash = probed.dhash
+    }
+    return rec
   }
 
   private static func partialContentHash(path: String, size: Int64) -> String? {
@@ -1479,6 +1804,11 @@ enum AppCleaner {
     var hasher = SHA256()
     let head = handle.readData(ofLength: 1024 * 1024)
     hasher.update(data: head)
+    if size > 4 * 1024 * 1024 {
+      let mid = UInt64(max(0, size / 2 - 128 * 1024))
+      try? handle.seek(toOffset: mid)
+      hasher.update(data: handle.readData(ofLength: 256 * 1024))
+    }
     if size > 2 * 1024 * 1024 {
       let tailStart = UInt64(max(0, size - 1024 * 1024))
       try? handle.seek(toOffset: tailStart)
@@ -1487,6 +1817,115 @@ enum AppCleaner {
     var le = size.littleEndian
     withUnsafeBytes(of: &le) { hasher.update(data: Data($0)) }
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+  }
+
+  private static func imageThumb(path: String) -> CGImage? {
+    imageCG(path: path, maxPixel: 64)
+  }
+
+  private static func imagePreview(path: String, maxPixel: Int) -> NSImage? {
+    guard let cg = imageCG(path: path, maxPixel: maxPixel) else { return nil }
+    return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+  }
+
+  private static func imageCG(path: String, maxPixel: Int) -> CGImage? {
+    let url = URL(fileURLWithPath: path) as CFURL
+    guard let src = CGImageSourceCreateWithURL(url, nil) else { return nil }
+    let opts: [CFString: Any] = [
+      kCGImageSourceCreateThumbnailFromImageAlways: true,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+      kCGImageSourceCreateThumbnailWithTransform: true,
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+  }
+
+  private static func videoPoster(path: String) -> NSImage? {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.maximumSize = CGSize(width: 160, height: 160)
+    let seconds = max(0.1, CMTimeGetSeconds(asset.duration) * 0.2)
+    let time = CMTime(seconds: seconds.isFinite ? seconds : 0.1, preferredTimescale: 600)
+    guard let cg = try? gen.copyCGImage(at: time, actualTime: nil) else { return nil }
+    return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+  }
+
+  private static func videoFingerprint(path: String) -> (duration: Double?, width: Int, height: Int, dhash: UInt64?) {
+    let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+    let duration = CMTimeGetSeconds(asset.duration)
+    var width = 0
+    var height = 0
+    if let track = asset.tracks(withMediaType: .video).first {
+      let size = track.naturalSize.applying(track.preferredTransform)
+      width = Int(abs(size.width).rounded())
+      height = Int(abs(size.height).rounded())
+    }
+    let gen = AVAssetImageGenerator(asset: asset)
+    gen.appliesPreferredTrackTransform = true
+    gen.maximumSize = CGSize(width: 64, height: 64)
+    let at = duration.isFinite && duration > 1 ? duration * 0.35 : 0.1
+    let time = CMTime(seconds: at, preferredTimescale: 600)
+    let cg = try? gen.copyCGImage(at: time, actualTime: nil)
+    let hash = cg.flatMap { differenceHash($0) }
+    return (duration.isFinite ? duration : nil, width, height, hash)
+  }
+
+  /// 64-bit difference hash of a 9×8 grayscale thumbnail.
+  private static func differenceHash(_ image: CGImage) -> UInt64? {
+    let w = 9, h = 8
+    var pixels = [UInt8](repeating: 0, count: w * h)
+    let ok = pixels.withUnsafeMutableBytes { raw -> Bool in
+      guard let ctx = CGContext(
+        data: raw.baseAddress,
+        width: w,
+        height: h,
+        bitsPerComponent: 8,
+        bytesPerRow: w,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+      ) else { return false }
+      ctx.interpolationQuality = .low
+      ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+      return true
+    }
+    guard ok else { return nil }
+    var hash: UInt64 = 0
+    var bit = 0
+    for y in 0..<h {
+      for x in 0..<(w - 1) {
+        if pixels[y * w + x] > pixels[y * w + x + 1] {
+          hash |= 1 << bit
+        }
+        bit += 1
+      }
+    }
+    return hash
+  }
+
+  private static func hamming(_ a: UInt64, _ b: UInt64) -> Int {
+    (a ^ b).nonzeroBitCount
+  }
+
+  private struct DupUnion {
+    var parent: [String: String] = [:]
+    mutating func add(_ x: String) {
+      if parent[x] == nil { parent[x] = x }
+    }
+    mutating func find(_ x: String) -> String {
+      var cur = x
+      while let p = parent[cur], p != cur { cur = p }
+      var walk = x
+      while let p = parent[walk], p != cur {
+        parent[walk] = cur
+        walk = p
+      }
+      return cur
+    }
+    mutating func union(_ a: String, _ b: String) {
+      add(a); add(b)
+      let ra = find(a), rb = find(b)
+      if ra != rb { parent[rb] = ra }
+    }
   }
 
   /// Keys that mark near-duplicates: product codes and cleaned titles. Skips generic camera names.
@@ -2514,6 +2953,7 @@ enum AppCleaner {
   private static func isProtected(_ path: String) -> Bool {
     let r = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     if r == "/" || r == home { return true }
+    if isProjectPath(r) { return true }
     let prefixes = [
       "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/private/var/db",
       "/Library/Apple", "/Applications/Utilities",

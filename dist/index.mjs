@@ -4,9 +4,9 @@ import chalk from "chalk";
 import { arch, cpus, freemem, homedir, loadavg, platform, release, totalmem, uptime } from "os";
 import { execFile, execFileSync, spawn, spawnSync } from "child_process";
 import ora from "ora";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "fs";
 import { access, appendFile, lstat, mkdir, readFile, readdir, rm, stat, writeFile } from "fs/promises";
 import { dirname, extname, join, resolve } from "path";
-import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "fs";
 import { promisify } from "util";
 import { fileURLToPath } from "url";
 import checkbox from "@inquirer/checkbox";
@@ -219,7 +219,7 @@ const CATEGORIES = {
 	}
 };
 // src/lib/fs.ts
-const execFileAsync = promisify(execFile);
+const execFileAsync$1 = promisify(execFile);
 const HOME$1 = homedir();
 const PROTECTED = [
 	"/System",
@@ -240,9 +240,39 @@ async function exists(path) {
 		return false;
 	}
 }
+function isProjectPath(path) {
+	const r = resolve(path);
+	if ([
+		join(HOME$1, "Projects"),
+		join(HOME$1, "projects"),
+		join(HOME$1, "Developer")
+	].some((root) => r === root || r.startsWith(root + "/"))) return true;
+	let dir = r;
+	try {
+		if (!statSync(dir).isDirectory()) dir = resolve(dir, "..");
+	} catch {
+		dir = resolve(dir, "..");
+	}
+	const markers = [
+		".git",
+		"package.json",
+		"Cargo.toml",
+		"go.mod",
+		"pyproject.toml",
+		"Package.swift"
+	];
+	while (dir.startsWith(HOME$1 + "/") && dir !== HOME$1 && dir !== "/") {
+		if (markers.some((m) => existsSync(join(dir, m)))) return true;
+		const parent = resolve(dir, "..");
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return false;
+}
 function isProtected$1(path) {
 	const r = resolve(path);
 	if (r === "/" || r === HOME$1) return true;
+	if (isProjectPath(r)) return true;
 	return PROTECTED.some((p) => r === p || r.startsWith(p + "/"));
 }
 /** Fast directory size via `du -sk` (APFS-friendly); file uses lstat. */
@@ -253,7 +283,7 @@ async function getSize(path) {
 		if (s.isFile()) return s.size;
 		if (!s.isDirectory()) return 0;
 		try {
-			const { stdout } = await execFileAsync("/usr/bin/du", ["-sk", path], {
+			const { stdout } = await execFileAsync$1("/usr/bin/du", ["-sk", path], {
 				timeout: 6e3,
 				maxBuffer: 262144
 			});
@@ -2012,8 +2042,7 @@ async function scanFinder() {
 		HOME,
 		P.downloads,
 		P.desktop,
-		P.documents,
-		join(HOME, "Projects")
+		P.documents
 	]) {
 		if (!await exists(root)) continue;
 		try {
@@ -2241,10 +2270,14 @@ async function walkUserFiles(root, maxDepth, depth = 0) {
 		try {
 			const s = await stat(path);
 			if (s.isDirectory()) {
+				if (isProjectPath(path)) continue;
 				if (depth < maxDepth) out.push(...await walkUserFiles(path, maxDepth, depth + 1));
 				continue;
 			}
-			if (!s.isFile() || s.size < 524288) continue;
+			if (!s.isFile() || isProjectPath(path)) continue;
+			const ext = extname(name).toLowerCase();
+			const image = IMAGE_EXTS.has(ext);
+			if (s.size < (image ? 8192 : 524288)) continue;
 			out.push({
 				path,
 				name,
@@ -2255,17 +2288,33 @@ async function walkUserFiles(root, maxDepth, depth = 0) {
 	}
 	return out;
 }
-function similarKeys(name) {
-	const keys = [];
-	const lower = name.toLowerCase();
-	for (const m of lower.matchAll(/[a-z]{2,8}-?\d{2,5}/g)) {
-		const code = m[0].replace(/-/g, "");
-		if (code.length >= 5) keys.push(`code:${code}`);
-	}
-	const stem = lower.replace(/\.[^.]+$/, "").replace(/[\(\[]\d+[\)\]]/g, " ").replace(/\b(copy|副本|拷贝|1080p|720p|480p|360p)\b/g, " ").replace(/[^a-z0-9\u4e00-\u9fff]+/g, "");
-	if (stem.length >= 10 && !/^(vid|img|download|untitled)/.test(stem)) keys.push(`stem:${stem}`);
-	return keys;
-}
+const execFileAsync = promisify(execFile);
+const IMAGE_EXTS = /* @__PURE__ */ new Set([
+	".jpg",
+	".jpeg",
+	".png",
+	".gif",
+	".webp",
+	".heic",
+	".heif",
+	".tif",
+	".tiff",
+	".bmp"
+]);
+const VIDEO_EXTS = /* @__PURE__ */ new Set([
+	".mp4",
+	".mov",
+	".m4v",
+	".mkv",
+	".avi",
+	".webm",
+	".wmv",
+	".flv",
+	".mpg",
+	".mpeg",
+	".3gp"
+]);
+const DUP_INDEX = join(HOME, "Library/Application Support/com.shellingfordh.macctl.menubar/dup-index-cli.json");
 async function partialHash(path, size) {
 	const { createHash } = await import("crypto");
 	const { open } = await import("fs/promises");
@@ -2275,17 +2324,110 @@ async function partialHash(path, size) {
 		const head = Buffer.alloc(Math.min(1048576, size));
 		await fh.read(head, 0, head.length, 0);
 		hash.update(head);
+		if (size > 4194304) {
+			const mid = Buffer.alloc(Math.min(262144, size));
+			await fh.read(mid, 0, mid.length, Math.max(0, Math.floor(size / 2) - 131072));
+			hash.update(mid);
+		}
 		if (size > 2097152) {
 			const tailLen = Math.min(1048576, size);
 			const tail = Buffer.alloc(tailLen);
 			await fh.read(tail, 0, tailLen, size - tailLen);
 			hash.update(tail);
 		}
-		hash.update(String(size));
+		const sizeBuf = Buffer.alloc(8);
+		sizeBuf.writeBigUInt64LE(BigInt(size));
+		hash.update(sizeBuf);
 		return hash.digest("hex");
 	} finally {
 		await fh.close();
 	}
+}
+function hammingHex(a, b) {
+	try {
+		let x = BigInt("0x" + a) ^ BigInt("0x" + b);
+		let n = 0;
+		while (x > 0n) {
+			n += Number(x & 1n);
+			x >>= 1n;
+		}
+		return n;
+	} catch {
+		return 64;
+	}
+}
+function dhashFromGray(buf) {
+	if (buf.length < 72) return void 0;
+	let hash = 0n;
+	let bit = 0n;
+	for (let y = 0; y < 8; y++) for (let x = 0; x < 8; x++) {
+		if (buf[y * 9 + x] > buf[y * 9 + x + 1]) hash |= 1n << bit;
+		bit += 1n;
+	}
+	return hash.toString(16).padStart(16, "0");
+}
+async function grayThumb(path, seek) {
+	const bin = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].find((p) => existsSync(p));
+	if (!bin) return void 0;
+	const args = ["-v", "error"];
+	if (seek && seek > 0) args.push("-ss", seek.toFixed(2));
+	args.push("-i", path, "-frames:v", "1", "-vf", "scale=9:8,format=gray", "-f", "rawvideo", "pipe:1");
+	try {
+		const { stdout } = await execFileAsync(bin, args, {
+			timeout: 8e3,
+			maxBuffer: 4096,
+			encoding: "buffer"
+		});
+		return dhashFromGray(Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout));
+	} catch {
+		return;
+	}
+}
+async function probeVideo(path) {
+	const bin = ["/opt/homebrew/bin/ffprobe", "/usr/local/bin/ffprobe"].find((p) => existsSync(p));
+	if (!bin) return {};
+	try {
+		const { stdout } = await execFileAsync(bin, [
+			"-v",
+			"error",
+			"-select_streams",
+			"v:0",
+			"-show_entries",
+			"stream=width,height:format=duration",
+			"-of",
+			"json",
+			path
+		], {
+			timeout: 8e3,
+			maxBuffer: 65536
+		});
+		const obj = JSON.parse(String(stdout));
+		const stream = obj.streams?.[0];
+		const duration = obj.format?.duration ? Number(obj.format.duration) : void 0;
+		return {
+			duration: duration && Number.isFinite(duration) ? duration : void 0,
+			width: stream?.width,
+			height: stream?.height
+		};
+	} catch {
+		return {};
+	}
+}
+async function loadDupIndex() {
+	try {
+		return JSON.parse(await readFile(DUP_INDEX, "utf8")).files ?? {};
+	} catch {
+		return {};
+	}
+}
+async function saveDupIndex(index, live) {
+	const files = {};
+	for (const [path, rec] of Object.entries(index)) if (live.has(path)) files[path] = rec;
+	await mkdir(join(HOME, "Library/Application Support/com.shellingfordh.macctl.menubar"), { recursive: true });
+	await writeFile(DUP_INDEX, JSON.stringify({
+		v: 1,
+		files
+	}));
 }
 async function scanDuplicates() {
 	const roots = [
@@ -2297,15 +2439,156 @@ async function scanDuplicates() {
 	];
 	const files = [];
 	for (const root of roots) if (root) files.push(...await walkUserFiles(root, 6));
-	const listed = /* @__PURE__ */ new Set();
+	const index = await loadDupIndex();
+	await mapPool(files, 1, async (f) => {
+		const prev = index[f.path];
+		if (prev && prev.size === f.size && Math.abs(prev.mtime - f.mtime.getTime() / 1e3) < 1 && prev.hash) return;
+		const ext = extname(f.name).toLowerCase();
+		const rec = {
+			size: f.size,
+			mtime: f.mtime.getTime() / 1e3,
+			hash: await partialHash(f.path, f.size).catch(() => `unreadable:${f.path}`)
+		};
+		if (IMAGE_EXTS.has(ext)) rec.dhash = await grayThumb(f.path);
+		if (VIDEO_EXTS.has(ext)) {
+			const probed = await probeVideo(f.path);
+			rec.duration = probed.duration;
+			rec.width = probed.width;
+			rec.height = probed.height;
+			const seek = probed.duration && probed.duration > 1 ? probed.duration * .35 : .1;
+			rec.dhash = await grayThumb(f.path, seek);
+		}
+		index[f.path] = rec;
+	});
+	await saveDupIndex(index, new Set(files.map((f) => f.path)));
+	const parent = /* @__PURE__ */ new Map();
+	const find = (x) => {
+		let cur = x;
+		while (parent.get(cur) && parent.get(cur) !== cur) cur = parent.get(cur);
+		return cur;
+	};
+	const add = (x) => {
+		if (!parent.has(x)) parent.set(x, x);
+	};
+	const union = (a, b) => {
+		add(a);
+		add(b);
+		const ra = find(a), rb = find(b);
+		if (ra !== rb) parent.set(rb, ra);
+	};
+	for (const f of files) add(f.path);
+	const byExact = /* @__PURE__ */ new Map();
+	for (const f of files) {
+		const rec = index[f.path];
+		if (!rec?.hash || rec.hash.startsWith("unreadable:")) continue;
+		const key = `${f.size}|${rec.hash}`;
+		const arr = byExact.get(key) ?? [];
+		arr.push(f.path);
+		byExact.set(key, arr);
+	}
+	for (const paths of byExact.values()) {
+		if (paths.length < 2) continue;
+		for (const p of paths.slice(1)) union(paths[0], p);
+	}
+	const images = files.filter((f) => IMAGE_EXTS.has(extname(f.name).toLowerCase()));
+	const imageBuckets = /* @__PURE__ */ new Map();
+	for (const img of images) {
+		const hex = index[img.path]?.dhash;
+		if (!hex) continue;
+		let hash = 0n;
+		try {
+			hash = BigInt("0x" + hex);
+		} catch {
+			continue;
+		}
+		for (let band = 0; band < 9; band++) {
+			const mask = band === 8 ? 255n : 127n;
+			const key = `${band}:${hash >> BigInt(band * 7) & mask}`;
+			const arr = imageBuckets.get(key) ?? [];
+			arr.push(img.path);
+			imageBuckets.set(key, arr);
+		}
+	}
+	const imageIndex = new Map(images.map((f, i) => [f.path, i]));
+	const seenImages = /* @__PURE__ */ new Set();
+	for (const paths of imageBuckets.values()) {
+		const uniq = [...new Set(paths)];
+		for (let i = 0; i < uniq.length; i++) {
+			const a = uniq[i];
+			const ha = index[a]?.dhash;
+			const ia = imageIndex.get(a);
+			if (!ha || ia === void 0) continue;
+			for (let j = i + 1; j < uniq.length; j++) {
+				const b = uniq[j];
+				const ib = imageIndex.get(b);
+				if (ib === void 0) continue;
+				const lo = Math.min(ia, ib), hi = Math.max(ia, ib);
+				const pair = lo * 1e6 + hi;
+				if (seenImages.has(pair)) continue;
+				seenImages.add(pair);
+				const hb = index[b]?.dhash;
+				if (hb && hammingHex(ha, hb) <= 8) union(a, b);
+			}
+		}
+	}
+	const videoBuckets = /* @__PURE__ */ new Map();
+	for (const f of files) {
+		if (!VIDEO_EXTS.has(extname(f.name).toLowerCase())) continue;
+		const rec = index[f.path];
+		if (!rec?.duration || rec.duration <= .4) continue;
+		const key = `${Math.round(rec.duration)}|${rec.width ?? 0}x${rec.height ?? 0}`;
+		const near = `${Math.round(rec.duration) - 1}|${rec.width ?? 0}x${rec.height ?? 0}`;
+		for (const bucket of [key, near]) {
+			const arr = videoBuckets.get(bucket) ?? [];
+			arr.push(f.path);
+			videoBuckets.set(bucket, arr);
+		}
+	}
+	const seenVideos = /* @__PURE__ */ new Set();
+	const byVideo = new Map(files.map((f) => [f.path, f]));
+	for (const paths of videoBuckets.values()) {
+		const uniq = [...new Set(paths)];
+		for (let i = 0; i < uniq.length; i++) {
+			const a = uniq[i];
+			const ra = index[a];
+			if (!ra?.duration) continue;
+			for (let j = i + 1; j < uniq.length; j++) {
+				const b = uniq[j];
+				const pair = a < b ? `${a}|${b}` : `${b}|${a}`;
+				if (!seenVideos.add(pair)) continue;
+				const rb = index[b];
+				if (!rb?.duration) continue;
+				const slack = Math.max(1, .02 * Math.max(ra.duration, rb.duration));
+				if (Math.abs(ra.duration - rb.duration) > slack) continue;
+				if (ra.width && rb.width && (ra.width !== rb.width || ra.height !== rb.height)) continue;
+				if (ra.dhash && rb.dhash) {
+					if (hammingHex(ra.dhash, rb.dhash) <= 10) union(a, b);
+				} else if (Math.abs(ra.duration - rb.duration) <= .4) {
+					const fa = byVideo.get(a), fb = byVideo.get(b);
+					const big = Math.max(fa?.size ?? 0, fb?.size ?? 0);
+					const small = Math.min(fa?.size ?? 0, fb?.size ?? 0);
+					if (big > 0 && small / big >= .92) union(a, b);
+				}
+			}
+		}
+	}
+	const byPath = new Map(files.map((f) => [f.path, f]));
+	const groups = /* @__PURE__ */ new Map();
+	for (const f of files) {
+		const root = find(f.path);
+		const arr = groups.get(root) ?? [];
+		arr.push(f.path);
+		groups.set(root, arr);
+	}
 	const out = [];
-	const pushExtras = (group, note, keepLargest) => {
-		const uniq = [...new Map(group.map((f) => [f.path, f])).values()];
-		if (uniq.length < 2) return;
-		const keep = keepLargest ? [...uniq].sort((a, b) => b.size - a.size || b.mtime.getTime() - a.mtime.getTime())[0] : [...uniq].sort((a, b) => a.mtime.getTime() - b.mtime.getTime())[0];
-		for (const dup of uniq) {
+	const clusters = [...groups.values()].map((paths) => [...new Set(paths)]).filter((paths) => paths.length > 1).sort((a, b) => b.reduce((s, p) => s + (byPath.get(p)?.size ?? 0), 0) - a.reduce((s, p) => s + (byPath.get(p)?.size ?? 0), 0)).slice(0, 120);
+	for (const paths of clusters) {
+		const members = paths.map((p) => byPath.get(p)).filter(Boolean);
+		const maxSize = Math.max(...members.map((m) => m.size));
+		const substantial = members.filter((m) => m.size * 2 >= maxSize);
+		const keep = [...substantial.length ? substantial : members].sort((a, b) => a.mtime.getTime() - b.mtime.getTime())[0];
+		for (const dup of members) {
 			if (dup.path === keep.path) continue;
-			if (!listed.add(dup.path)) continue;
 			out.push({
 				path: dup.path,
 				size: dup.size,
@@ -2314,39 +2597,12 @@ async function scanDuplicates() {
 				risk: "risky",
 				category: "duplicates",
 				rebuildable: false,
-				note: `${note} · 保留 ${keep.name}`,
+				note: `与 ${keep.name} 同组 · 保留 ${keep.name}`,
 				modifiedAt: dup.mtime
 			});
 		}
-	};
-	const bySize = /* @__PURE__ */ new Map();
-	for (const f of files) {
-		const arr = bySize.get(f.size) ?? [];
-		arr.push(f);
-		bySize.set(f.size, arr);
 	}
-	for (const group of bySize.values()) {
-		if (group.length < 2) continue;
-		const byHash = /* @__PURE__ */ new Map();
-		for (const f of group) {
-			let h = `unreadable:${f.path}`;
-			try {
-				h = await partialHash(f.path, f.size);
-			} catch {}
-			const arr = byHash.get(h) ?? [];
-			arr.push(f);
-			byHash.set(h, arr);
-		}
-		for (const hashed of byHash.values()) if (hashed.length > 1) pushExtras(hashed, "内容哈希相同", false);
-	}
-	const bySimilar = /* @__PURE__ */ new Map();
-	for (const f of files) for (const key of similarKeys(f.name)) {
-		const arr = bySimilar.get(key) ?? [];
-		arr.push(f);
-		bySimilar.set(key, arr);
-	}
-	for (const group of bySimilar.values()) if (new Set(group.map((f) => f.path)).size > 1) pushExtras(group, "片名或编号相似", true);
-	return out.sort((a, b) => b.size - a.size).slice(0, 180);
+	return out.sort((a, b) => b.size - a.size);
 }
 async function scanLaunchOrphans() {
 	if (!await exists(P.launchAgents)) return [];
@@ -4768,7 +5024,7 @@ async function runAdblock(opts) {
 }
 // src/index.ts
 const program = new Command();
-program.name("macctl").description(t("cli.description")).version("0.3.36");
+program.name("macctl").description(t("cli.description")).version("0.3.40");
 program.command("clean", { isDefault: true }).description(t("cmd.clean")).option("-c, --category <id>", t("opt.category")).option("--categories <ids>", t("opt.categories"), (v) => v.split(",").map((s) => s.trim())).option("-a, --all", t("opt.all")).option("-r, --risky", t("opt.risky")).option("-y, --yes", t("opt.yes")).option("-d, --dry-run", t("opt.dryRun")).option("-v, --verbose", t("opt.verbose")).option("--json", t("opt.json")).action(async (opts) => {
 	if (opts.json && !opts.yes && !opts.all && !opts.category && !opts.categories?.length) {
 		await runScan({

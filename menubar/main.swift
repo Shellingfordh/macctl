@@ -18,6 +18,12 @@ struct CatRow {
   /// Second line: folder · kind · date
   var subtitle: String = ""
   var modified: Date? = nil
+  /// Duplicate cluster; members of one cluster are listed together.
+  var clusterId: String = ""
+  /// Kept copy in a duplicate cluster — shown for comparison, never deleted.
+  var keepCopy: Bool = false
+  /// Other file in the cluster to compare against.
+  var peerPath: String = ""
   /// Single-file target when id is `path:…`
   var filePath: String? {
     if id.hasPrefix("path:") { return String(id.dropFirst(5)) }
@@ -37,6 +43,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   private enum Line {
     case header(group: String, title: String, count: Int, size: Int64, risky: Bool)
+    case cluster(title: String, count: Int, size: Int64)
     case item(rowIndex: Int)
   }
 
@@ -93,7 +100,22 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       let title = AppCleaner.categoryTitle(group)
       out.append(.header(group: group, title: title, count: idx.count, size: size, risky: true))
       if expanded.contains(group) {
-        for i in idx { out.append(.item(rowIndex: i)) }
+        if group == "duplicates" {
+          var lastCluster = ""
+          for i in idx {
+            let cid = rows[i].clusterId
+            if !cid.isEmpty, cid != lastCluster {
+              let members = idx.filter { rows[$0].clusterId == cid }
+              let csize = members.reduce(Int64(0)) { $0 + rows[$1].size }
+              let title = rows[i].clusterId
+              out.append(.cluster(title: title, count: members.count, size: csize))
+              lastCluster = cid
+            }
+            out.append(.item(rowIndex: i))
+          }
+        } else {
+          for i in idx { out.append(.item(rowIndex: i)) }
+        }
       }
     }
     return out
@@ -240,7 +262,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     var rebuilt = AppCleaner.rebuildPanelRows(keepDuplicates: policy)
     for i in rebuilt.indices {
       if rebuilt[i].group == "duplicates" {
-        rebuilt[i].selected = true
+        rebuilt[i].selected = !rebuilt[i].keepCopy
       } else if let on = otherSel[rebuilt[i].id] {
         rebuilt[i].selected = on
       }
@@ -258,7 +280,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   @objc private func selectAllItems() {
-    for i in rows.indices { rows[i].selected = true }
+    for i in rows.indices { rows[i].selected = !rows[i].keepCopy }
     for g in Self.riskyOrder { expanded.insert(g) }
     table.reloadData()
   }
@@ -274,7 +296,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   }
 
   @objc private func okTap() {
-    let ids = rows.filter(\.selected).map(\.id)
+    let ids = rows.filter { $0.selected && !$0.keepCopy }.map(\.id)
     window.close()
     onConfirm(ids)
   }
@@ -285,7 +307,11 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     switch lines()[row] {
     case .header(let group, _, _, _, _):
       return group == "duplicates" ? 40 : 36
-    case .item(let i): return rows[i].subtitle.isEmpty ? 36 : 46
+    case .cluster:
+      return 28
+    case .item(let i):
+      if rows[i].group == "duplicates" { return 58 }
+      return rows[i].subtitle.isEmpty ? 36 : 46
     }
   }
 
@@ -295,6 +321,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     switch line {
     case .header(let group, let title, let count, let size, let risky):
       return headerCell(group: group, title: title, count: count, size: size, risky: risky, width: width)
+    case .cluster(let title, let count, let size):
+      return clusterCell(title: title, count: count, size: size, width: width)
     case .item(let idx):
       return itemCell(rowIndex: idx, width: width)
     }
@@ -326,6 +354,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       selectedInGroup = rows.indices.filter {
         AppCleaner.isDefaultSelected(id: rows[$0].id, risk: rows[$0].risk)
       }
+    } else if group == "duplicates" {
+      selectedInGroup = rows.indices.filter { rows[$0].group == group && !rows[$0].keepCopy }
     } else {
       selectedInGroup = rows.indices.filter { rows[$0].group == group }
     }
@@ -386,40 +416,72 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     return cell
   }
 
+  private func clusterCell(title: String, count: Int, size: Int64, width: CGFloat) -> NSView {
+    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 28))
+    let label = NSTextField(labelWithString: "\(title)  ·  \(count)  ·  \(AppDelegate.formatBytes(size))")
+    label.font = .systemFont(ofSize: 12, weight: .semibold)
+    label.textColor = .secondaryLabelColor
+    label.lineBreakMode = .byTruncatingMiddle
+    label.frame = NSRect(x: 36, y: 5, width: width - 150, height: 18)
+    cell.addSubview(label)
+    return cell
+  }
+
   private func itemCell(rowIndex: Int, width: CGFloat) -> NSView {
     let r = rows[rowIndex]
-    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+    let dup = r.group == "duplicates"
+    let cell = NSTableCellView(frame: NSRect(x: 0, y: 0, width: width, height: dup ? 58 : 46))
     let indent: CGFloat = 28
 
     let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleItem(_:)))
     check.state = r.selected ? .on : .off
     check.tag = rowIndex
-    check.frame = NSRect(x: indent + 6, y: 12, width: 20, height: 20)
+    check.isEnabled = !r.keepCopy
+    check.frame = NSRect(x: indent + 6, y: dup ? 18 : 12, width: 20, height: 20)
     cell.addSubview(check)
+
+    var textX = indent + 30
+    if dup, let path = r.filePath, let img = AppCleaner.previewImage(path: path) {
+      let thumb = NSImageView(frame: NSRect(x: textX, y: 8, width: 42, height: 42))
+      thumb.image = img
+      thumb.imageScaling = .scaleProportionallyUpOrDown
+      cell.addSubview(thumb)
+      textX += 48
+    }
 
     let title = NSTextField(labelWithString: r.name)
     title.font = .systemFont(ofSize: 13, weight: .medium)
-    title.textColor = r.risk == "risky" ? .systemOrange : .labelColor
+    title.textColor = r.keepCopy ? .secondaryLabelColor : (r.risk == "risky" ? .systemOrange : .labelColor)
     title.lineBreakMode = .byTruncatingMiddle
-    title.frame = NSRect(x: indent + 30, y: r.subtitle.isEmpty ? 12 : 22, width: width - indent - 160, height: 18)
+    let titleY: CGFloat = dup ? 30 : (r.subtitle.isEmpty ? 12 : 22)
+    title.frame = NSRect(x: textX, y: titleY, width: width - textX - (dup ? 210 : 160), height: 18)
     cell.addSubview(title)
+
+    if dup, !r.peerPath.isEmpty {
+      let cmp = NSButton(title: L("dup.compare"), target: self, action: #selector(compareDuplicate(_:)))
+      cmp.bezelStyle = .rounded
+      cmp.controlSize = .small
+      cmp.tag = rowIndex
+      cmp.frame = NSRect(x: width - 168, y: 16, width: 52, height: 24)
+      cell.addSubview(cmp)
+    }
 
     if !r.subtitle.isEmpty {
       let sub = NSTextField(labelWithString: r.subtitle)
       sub.font = .systemFont(ofSize: 11, weight: .regular)
       sub.textColor = .secondaryLabelColor
       sub.lineBreakMode = .byTruncatingMiddle
-      sub.frame = NSRect(x: indent + 30, y: 5, width: width - indent - 160, height: 14)
+      sub.frame = NSRect(x: textX, y: dup ? 10 : 5, width: width - textX - (dup ? 180 : 160), height: 14)
       cell.addSubview(sub)
     }
 
     let sizeField = NSTextField(labelWithString: AppDelegate.formatBytes(r.size))
     sizeField.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     sizeField.alignment = .right
-    sizeField.frame = NSRect(x: width - 110, y: r.subtitle.isEmpty ? 12 : 22, width: 96, height: 16)
+    sizeField.frame = NSRect(x: width - 110, y: dup ? 30 : (r.subtitle.isEmpty ? 12 : 22), width: 96, height: 16)
     cell.addSubview(sizeField)
 
-    if let mod = r.modified {
+      if let mod = r.modified {
       let df = DateFormatter()
       df.dateStyle = .medium
       df.timeStyle = .none
@@ -428,7 +490,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       dateField.font = .systemFont(ofSize: 11, weight: .regular)
       dateField.textColor = .secondaryLabelColor
       dateField.alignment = .right
-      dateField.frame = NSRect(x: width - 110, y: 5, width: 96, height: 14)
+      dateField.frame = NSRect(x: width - 110, y: dup ? 10 : 5, width: 96, height: 14)
       cell.addSubview(dateField)
     }
 
@@ -451,7 +513,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
         AppCleaner.isDefaultSelected(id: rows[$0].id, risk: rows[$0].risk)
       }
     } else {
-      indices = rows.indices.filter { rows[$0].group == group }
+      indices = rows.indices.filter { rows[$0].group == group && !rows[$0].keepCopy }
     }
     let turnOn = sender.state != .on // after click, state already flipped by AppKit sometimes
     let shouldSelect = !indices.allSatisfy { rows[$0].selected }
@@ -464,8 +526,19 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   @objc private func toggleItem(_ sender: NSButton) {
     let i = sender.tag
     guard rows.indices.contains(i) else { return }
+    guard !rows[i].keepCopy else {
+      sender.state = .off
+      return
+    }
     rows[i].selected = sender.state == .on
     table.reloadData()
+  }
+
+  @objc private func compareDuplicate(_ sender: NSButton) {
+    let i = sender.tag
+    guard rows.indices.contains(i), let path = rows[i].filePath else { return }
+    let peer = rows[i].peerPath
+    DuplicateCompare.show(left: path, right: peer.isEmpty ? path : peer)
   }
 }
 
@@ -1337,7 +1410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private func confirmAndClean(ids: [String], rows: [CatRow]) {
     cleanPanel = nil
     guard !ids.isEmpty else { return }
-    let selected = rows.filter { ids.contains($0.id) }
+    let selected = rows.filter { ids.contains($0.id) && !$0.keepCopy }
     let size = selected.reduce(Int64(0)) { $0 + $1.size }
     let riskyCount = selected.filter { $0.risk == "risky" }.count
     let a = NSAlert()
@@ -1356,7 +1429,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     setBusy(true)
     DispatchQueue.global(qos: .userInitiated).async {
       let runPurgeable = ids.contains("purgeable")
-      let items = AppCleaner.items(forSelection: ids.filter { $0 != "purgeable" }, rows: rows)
+      let keepSafe = Set(rows.filter(\.keepCopy).map(\.id))
+      let items = AppCleaner.items(
+        forSelection: ids.filter { $0 != "purgeable" && !keepSafe.contains($0) },
+        rows: rows
+      )
       let outcome: (ok: Bool, text: String) = {
         if items.isEmpty && !runPurgeable { return (true, L("nothing")) }
         var r = items.isEmpty
@@ -1733,6 +1810,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     if i == 0 { return "\(Int(v)) \(units[i])" }
     return String(format: "%.1f %@", v, units[i])
+  }
+}
+
+/// Side-by-side check of two duplicate / similar files before deleting.
+final class DuplicateCompare: NSObject {
+  private static var window: NSWindow?
+
+  static func show(left: String, right: String) {
+    let win = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 860, height: 460),
+      styleMask: [.titled, .closable, .resizable],
+      backing: .buffered,
+      defer: false
+    )
+    win.title = L("dup.compare")
+    win.isReleasedWhenClosed = false
+    let root = NSView(frame: win.contentView?.bounds ?? NSRect(x: 0, y: 0, width: 860, height: 460))
+    root.autoresizingMask = [.width, .height]
+    win.contentView = root
+
+    func column(path: String, x: CGFloat) -> NSView {
+      let box = NSView(frame: NSRect(x: x, y: 16, width: 400, height: 420))
+      box.autoresizingMask = [.height, x > 100 ? .minXMargin : .maxXMargin]
+      let image = NSImageView(frame: NSRect(x: 0, y: 88, width: 400, height: 320))
+      image.imageScaling = .scaleProportionallyUpOrDown
+      image.image = AppCleaner.previewImage(path: path)
+      image.wantsLayer = true
+      image.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.25).cgColor
+      box.addSubview(image)
+
+      let name = (path as NSString).lastPathComponent
+      let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+      let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+      let modified = attrs?[.modificationDate] as? Date
+      let df = DateFormatter()
+      df.dateStyle = .medium
+      df.timeStyle = .short
+      let meta = "\(name)\n\(AppDelegate.formatBytes(size))  ·  \(modified.map { df.string(from: $0) } ?? "")\n\(path)"
+      let label = NSTextField(wrappingLabelWithString: meta)
+      label.font = .systemFont(ofSize: 11)
+      label.frame = NSRect(x: 0, y: 28, width: 400, height: 56)
+      box.addSubview(label)
+
+      let open = NSButton(title: L("dup.reveal"), target: DuplicateCompare.self, action: #selector(DuplicateCompare.reveal(_:)))
+      open.bezelStyle = .rounded
+      open.controlSize = .small
+      open.identifier = NSUserInterfaceItemIdentifier(path)
+      open.frame = NSRect(x: 0, y: 0, width: 140, height: 24)
+      box.addSubview(open)
+      return box
+    }
+
+    root.addSubview(column(path: left, x: 20))
+    root.addSubview(column(path: right, x: 440))
+    window = win
+    NSApp.activate(ignoringOtherApps: true)
+    win.center()
+    win.makeKeyAndOrderFront(nil)
+  }
+
+  @objc static func reveal(_ sender: NSButton) {
+    guard let path = sender.identifier?.rawValue, !path.isEmpty else { return }
+    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
   }
 }
 
