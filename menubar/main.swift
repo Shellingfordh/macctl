@@ -611,6 +611,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
   @objc private func onWillPowerOff() {
     systemShuttingDown = true
+    Self.appendRelaunchLog("willPowerOff")
+  }
+
+  /// TCC “Quit & Reopen” is a normal quit Apple Event. Real logout/restart
+  /// carries kAEQuitReason. willPowerOff alone is not enough to cancel relaunch:
+  /// the 18:00 FDA quit logged powerOff=true and then tore down the watchdog.
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    // 'why?' — kAEQuitReason. Avoid Carbon constants; this target does not import Carbon.
+    let reason = NSAppleEventManager.shared().currentAppleEvent?
+      .attributeDescriptor(forKeyword: AEKeyword(0x7768_793F))
+    let code = reason?.enumCodeValue ?? 0
+    Self.appendRelaunchLog("shouldTerminate quitReason=\(code)")
+    switch code {
+    case 0x6C6F_676F, // 'logo' kAELogOut
+         0x726C_676F, // 'rlgo' kAEReallyLogOut
+         0x7265_7374, // 'rest' kAERestart
+         0x7272_7374, // 'rrst' kAEShowRestartDialog
+         0x7368_7574, // 'shut' kAEShutDown
+         0x7273_646E, // 'rsdn' kAEShowShutdownDialog
+         0x7175_6961: // 'quia' kAEQuitAll
+      systemShuttingDown = true
+    default:
+      // Ordinary quit, including Privacy Quit & Reopen. Drop a stale power-off flag.
+      if !userRequestedQuit {
+        systemShuttingDown = false
+      }
+    }
+    return .terminateNow
   }
 
   @objc private func onSoftReclaim() {
@@ -623,7 +651,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     Self.appendRelaunchLog(
       "willTerminate userQuit=\(userRequestedQuit) powerOff=\(systemShuttingDown)"
     )
-    if userRequestedQuit || systemShuttingDown {
+    // Only the menu Quit item cancels relaunch. A power-off flag during
+    // Privacy Quit & Reopen must not unload the watchdog or LaunchAgent.
+    if userRequestedQuit {
+      Self.stopRelaunchWatchdogs()
+      Self.unloadFdaRelaunchAgent()
+      Self.clearExpectRelaunch()
+      return
+    }
+    if systemShuttingDown && !Self.expectRelaunchIsActive() {
       Self.stopRelaunchWatchdogs()
       Self.unloadFdaRelaunchAgent()
       Self.clearExpectRelaunch()
@@ -697,6 +733,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     try? FileManager.default.removeItem(atPath: expectRelaunchPath)
   }
 
+  private static func expectRelaunchIsActive() -> Bool {
+    guard let raw = try? String(contentsOfFile: expectRelaunchPath, encoding: .utf8),
+          let until = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines))
+    else { return false }
+    return until >= Int(Date().timeIntervalSince1970)
+  }
+
   private static func appendRelaunchLog(_ msg: String) {
     let support = menubarSupportDir
     try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
@@ -727,36 +770,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     p.waitUntilExit()
   }
 
-  /// One-shot LaunchAgent backup — survives SIGKILL better than a child nohup in some TCC paths.
-  private static func installFdaRelaunchAgent(appPath: String, delaySeconds: Int) {
+  /// LaunchAgent backup — survives SIGKILL better than a child nohup in some TCC paths.
+  /// Must keep watching: Quit & Reopen often happens many seconds after Settings opens,
+  /// so a 2s one-shot that exits while the app is still up cannot relaunch it.
+  private static func installFdaRelaunchAgent(appPath: String, delaySeconds: Int, windowSeconds: Int) {
     let uid = getuid()
     let domain = "gui/\(uid)"
     let bin = (appPath as NSString).appendingPathComponent("Contents/MacOS/MacctlMenu")
     let support = menubarSupportDir
     let helper = support + "/fda-relaunch-once.sh"
     let logPath = support + "/relaunch.log"
+    let window = max(20, windowSeconds)
     let helperBody = """
     #!/bin/bash
     LOG=\(shellEscape(logPath))
     APP=\(shellEscape(appPath))
     BIN=\(shellEscape(bin))
+    WINDOW=\(window)
     exec >>"$LOG" 2>&1
-    echo "$(date '+%F %T') launchagent fire delay=\(delaySeconds)"
+    echo "$(date '+%F %T') launchagent fire delay=\(delaySeconds) window=${WINDOW}s"
     sleep \(max(1, delaySeconds))
+    END=$((SECONDS + WINDOW))
+    SAW_DOWN=0
+    while (( SECONDS < END )); do
+      if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+        if (( SAW_DOWN == 1 )); then
+          echo "$(date '+%F %T') launchagent back up"
+          exit 0
+        fi
+        sleep 0.3
+        continue
+      fi
+      SAW_DOWN=1
+      echo "$(date '+%F %T') launchagent down — relaunch"
+      /usr/bin/open -g "$APP" 2>/dev/null || true
+      sleep 0.4
+      if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
+        /usr/bin/open -n -g "$APP" 2>/dev/null || true
+      fi
+      sleep 0.4
+      if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1 && [[ -x "$BIN" ]]; then
+        echo "$(date '+%F %T') launchagent exec binary"
+        /usr/bin/nohup "$BIN" >/dev/null 2>&1 &
+      fi
+      sleep 0.3
+    done
     if /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
-      echo "$(date '+%F %T') launchagent skip — already up"
-      exit 0
-    fi
-    echo "$(date '+%F %T') launchagent open"
-    /usr/bin/open -g "$APP" 2>/dev/null || true
-    sleep 0.4
-    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1; then
-      /usr/bin/open -n -g "$APP" 2>/dev/null || true
-    fi
-    sleep 0.4
-    if ! /usr/bin/pgrep -x MacctlMenu >/dev/null 2>&1 && [[ -x "$BIN" ]]; then
-      echo "$(date '+%F %T') launchagent exec binary"
-      /usr/bin/nohup "$BIN" >/dev/null 2>&1 &
+      echo "$(date '+%F %T') launchagent end — up"
+    else
+      echo "$(date '+%F %T') launchagent end — still down"
     fi
     """
     try? FileManager.default.createDirectory(atPath: support, withIntermediateDirectories: true)
@@ -836,7 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let scriptPath = support + "/relaunch-watchdog.sh"
     let logPath = support + "/relaunch.log"
     // Backup: LaunchAgent fires ~2s later even if nohup child is reaped.
-    installFdaRelaunchAgent(appPath: app, delaySeconds: 2)
+    installFdaRelaunchAgent(appPath: app, delaySeconds: 2, windowSeconds: window)
     let body = """
     #!/bin/bash
     APP=\(shellEscape(app))
