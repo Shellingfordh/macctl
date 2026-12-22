@@ -38,8 +38,18 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
   private var keepDuplicates: DuplicateKeepPolicy = .older
   private var window: NSWindow!
   private var table: NSTableView!
+  private var cachedLines: [Line]?
   private let onConfirm: ([String]) -> Void
   private let onCancel: () -> Void
+  private static let dayFormatter: DateFormatter = {
+    let df = DateFormatter()
+    df.dateStyle = .medium
+    df.timeStyle = .none
+    df.locale = Locale.current
+    return df
+  }()
+
+  var snapshotRows: [CatRow] { rows }
 
   private enum Line {
     case header(group: String, title: String, count: Int, size: Int64, risky: Bool)
@@ -71,6 +81,11 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     window.makeKeyAndOrderFront(nil)
   }
 
+  func dismiss() {
+    window.orderOut(nil)
+    window.close()
+  }
+
   private func riskyGroupsInOrder() -> [String] {
     var seen = Set<String>()
     var out: [String] = []
@@ -87,7 +102,12 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     return out + extras
   }
 
+  private func invalidateLines() {
+    cachedLines = nil
+  }
+
   private func lines() -> [Line] {
+    if let cachedLines { return cachedLines }
     var out: [Line] = []
     let safeIdx = rows.indices.filter { rows[$0].risk != "risky" }
     if !safeIdx.isEmpty {
@@ -122,6 +142,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
         }
       }
     }
+    cachedLines = out
     return out
   }
 
@@ -273,6 +294,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
     rows = rebuilt
     expanded.insert("duplicates")
+    invalidateLines()
     table.reloadData()
   }
 
@@ -280,30 +302,40 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     for i in rows.indices {
       rows[i].selected = AppCleaner.isDefaultSelected(id: rows[i].id, risk: rows[i].risk)
     }
+    invalidateLines()
     table.reloadData()
   }
 
   @objc private func selectAllItems() {
     for i in rows.indices { rows[i].selected = !rows[i].keepCopy }
     for g in Self.riskyOrder { expanded.insert(g) }
+    invalidateLines()
     table.reloadData()
   }
 
   @objc private func selectNone() {
     for i in rows.indices { rows[i].selected = false }
+    invalidateLines()
     table.reloadData()
   }
 
   @objc private func cancelTap() {
-    window.close()
+    dismiss()
     onCancel()
   }
 
   @objc private func okTap() {
     let ids = rows.filter { $0.selected && !$0.keepCopy }.map(\.id)
-    // Closing with nothing selected made the duplicate list vanish and deleted nothing.
-    guard !ids.isEmpty else { return }
-    window.close()
+    // A silent return left the panel open, so Delete looked like it did nothing.
+    guard !ids.isEmpty else {
+      let a = NSAlert()
+      a.messageText = L("nothingSelected")
+      a.alertStyle = .informational
+      a.addButton(withTitle: "OK")
+      a.runModal()
+      return
+    }
+    dismiss()
     onConfirm(ids)
   }
 
@@ -487,12 +519,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     sizeField.frame = NSRect(x: width - 110, y: dup ? 30 : (r.subtitle.isEmpty ? 12 : 22), width: 96, height: 16)
     cell.addSubview(sizeField)
 
-      if let mod = r.modified {
-      let df = DateFormatter()
-      df.dateStyle = .medium
-      df.timeStyle = .none
-      df.locale = Locale.current
-      let dateField = NSTextField(labelWithString: df.string(from: mod))
+    if let mod = r.modified {
+      let dateField = NSTextField(labelWithString: Self.dayFormatter.string(from: mod))
       dateField.font = .systemFont(ofSize: 11, weight: .regular)
       dateField.textColor = .secondaryLabelColor
       dateField.alignment = .right
@@ -508,6 +536,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     guard !group.isEmpty else { return }
     if expanded.contains(group) { expanded.remove(group) }
     else { expanded.insert(group) }
+    invalidateLines()
     table.reloadData()
   }
 
@@ -525,6 +554,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     let shouldSelect = !indices.allSatisfy { rows[$0].selected }
     for i in indices { rows[i].selected = shouldSelect }
     if shouldSelect { expanded.insert(group) }
+    invalidateLines()
     table.reloadData()
     _ = turnOn
   }
@@ -537,7 +567,19 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       return
     }
     rows[i].selected = sender.state == .on
-    table.reloadData()
+    // Reloading every duplicate row on one checkbox rebuilt hundreds of thumbnails and froze the panel.
+    refreshHeaderChecks()
+  }
+
+  private func refreshHeaderChecks() {
+    let snapshot = lines()
+    for (row, line) in snapshot.enumerated() {
+      guard case .header = line else { continue }
+      table.reloadData(
+        forRowIndexes: IndexSet(integer: row),
+        columnIndexes: IndexSet(integer: 0)
+      )
+    }
   }
 
   @objc private func compareDuplicate(_ sender: NSButton) {
@@ -1467,12 +1509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           self.alert(L("scanDone"), L("nothing"))
           return
         }
-        self.cleanPanel = CleanPanelController(
-          rows: rows,
-          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: rows) },
-          onCancel: { [weak self] in self?.cleanPanel = nil }
-        )
-        self.cleanPanel?.show()
+        self.presentCleanPanel(rows: rows)
       }
     }
   }
@@ -1493,19 +1530,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
           self.alert(L("scanDone"), L("dupNone"))
           return
         }
-        self.cleanPanel = CleanPanelController(
-          rows: rows,
-          onConfirm: { [weak self] ids in self?.confirmAndClean(ids: ids, rows: rows) },
-          onCancel: { [weak self] in self?.cleanPanel = nil }
-        )
-        self.cleanPanel?.show()
+        self.presentCleanPanel(rows: rows)
       }
     }
   }
 
-  private func confirmAndClean(ids: [String], rows: [CatRow]) {
+  /// Replacing the controller without closing the old window left a stale list on screen after Delete.
+  private func presentCleanPanel(rows: [CatRow]) {
+    cleanPanel?.dismiss()
     cleanPanel = nil
-    guard !ids.isEmpty else { return }
+    let panel = CleanPanelController(
+      rows: rows,
+      onConfirm: { [weak self] ids in
+        guard let self else { return }
+        let current = self.cleanPanel?.snapshotRows ?? rows
+        self.cleanPanel?.dismiss()
+        self.cleanPanel = nil
+        self.confirmAndClean(ids: ids, rows: current)
+      },
+      onCancel: { [weak self] in
+        self?.cleanPanel?.dismiss()
+        self?.cleanPanel = nil
+      }
+    )
+    cleanPanel = panel
+    panel.show()
+  }
+
+  private func confirmAndClean(ids: [String], rows: [CatRow]) {
+    cleanPanel?.dismiss()
+    cleanPanel = nil
+    guard !ids.isEmpty else {
+      alert(L("scanDone"), L("nothingSelected"))
+      return
+    }
     let selected = rows.filter { ids.contains($0.id) && !$0.keepCopy }
     let size = selected.reduce(Int64(0)) { $0 + $1.size }
     let riskyCount = selected.filter { $0.risk == "risky" }.count
