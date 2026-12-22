@@ -59,6 +59,10 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     if rows.contains(where: { $0.group == "ml-models" }) {
       expanded.insert("ml-models")
     }
+    // Duplicate results are the whole point of that scan — open the groups immediately.
+    if rows.contains(where: { $0.group == "duplicates" }) {
+      expanded.insert("duplicates")
+    }
     build()
   }
 
@@ -297,6 +301,8 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
 
   @objc private func okTap() {
     let ids = rows.filter { $0.selected && !$0.keepCopy }.map(\.id)
+    // Closing with nothing selected made the duplicate list vanish and deleted nothing.
+    guard !ids.isEmpty else { return }
     window.close()
     onConfirm(ids)
   }
@@ -441,7 +447,7 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     cell.addSubview(check)
 
     var textX = indent + 30
-    if dup, let path = r.filePath, let img = AppCleaner.previewImage(path: path) {
+    if dup, let path = r.filePath, let img = AppCleaner.listPreview(path: path) {
       let thumb = NSImageView(frame: NSRect(x: textX, y: 8, width: 42, height: 42))
       thumb.image = img
       thumb.imageScaling = .scaleProportionallyUpOrDown
@@ -550,6 +556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   private var startAtLoginItem: NSMenuItem!
   private var chromeLimitItem: NSMenuItem!
   private var cleanPanel: CleanPanelController?
+  private var scrollAlertCloser: ScrollAlertCloser?
   private var metricItems: [NSMenuItem] = []
   private var barTimer: Timer?
   private var metricsBusy = false
@@ -1031,9 +1038,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     menu.addItem(.separator())
 
     // Flat one-click rows (do not bury actions in Clean/App Support/More submenus).
+    menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(item(L("clean"), #selector(runCleanFlow), enabled: !busy, symbol: "checklist"))
     menu.addItem(item(L("duplicates"), #selector(runDuplicateFlow), enabled: !busy, symbol: "square.on.square"))
-    menu.addItem(item(L("quickClean"), #selector(runQuickClean), enabled: !busy, symbol: "sparkles"))
     menu.addItem(item(L("blockAppSupport"), #selector(runBlockAppSupport), enabled: !busy, symbol: "lock.fill"))
     menu.addItem(item(L("unblockAppSupport"), #selector(runUnblockAppSupport), enabled: !busy, symbol: "lock.open"))
     let dnsTitle = DnsBlock.isEnabled() ? L("dnsBlockOn") : L("dnsBlockOff")
@@ -1555,7 +1562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
       let r = Self.runMacctl(["status"])
       DispatchQueue.main.async {
         self.setBusy(false)
-        self.alert(L("status"), r.ok ? String(r.stdout.prefix(1200)) : r.stderr)
+        self.alert(L("status"), r.ok ? r.stdout : r.stderr)
       }
     }
   }
@@ -1683,13 +1690,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
   }
 
   private func alert(_ title: String, _ message: String) {
+    let text = message.isEmpty ? "(empty)" : message
+    let lineCount = text.split(separator: "\n", omittingEmptySubsequences: false).count
+    NSApp.activate(ignoringOtherApps: true)
+    // NSAlert grows with the text. A long Status alert puts OK off-screen, so it cannot be closed and menu Quit stays blocked.
+    if lineCount > 14 || text.count > 700 {
+      showScrollAlert(title, text)
+      return
+    }
     let a = NSAlert()
     a.messageText = title
-    a.informativeText = message.isEmpty ? "(empty)" : message
+    a.informativeText = text
     a.alertStyle = .informational
     a.addButton(withTitle: "OK")
-    NSApp.activate(ignoringOtherApps: true)
     a.runModal()
+  }
+
+  private func showScrollAlert(_ title: String, _ message: String) {
+    let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 900, height: 700)
+    let width: CGFloat = 560
+    let height = min(520, max(280, screen.height * 0.72))
+    let window = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+      styleMask: [.titled, .closable],
+      backing: .buffered,
+      defer: false
+    )
+    window.title = title
+    window.isReleasedWhenClosed = false
+    window.level = .modalPanel
+    window.center()
+
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    let scroll = NSScrollView(frame: NSRect(x: 16, y: 52, width: width - 32, height: height - 68))
+    scroll.hasVerticalScroller = true
+    scroll.hasHorizontalScroller = false
+    scroll.autohidesScrollers = true
+    scroll.borderType = .bezelBorder
+    scroll.autoresizingMask = [.width, .height]
+
+    let text = NSTextView(frame: scroll.bounds)
+    text.isEditable = false
+    text.isSelectable = true
+    text.drawsBackground = false
+    text.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+    text.string = message
+    text.textContainerInset = NSSize(width: 6, height: 6)
+    text.isVerticallyResizable = true
+    text.isHorizontallyResizable = false
+    text.autoresizingMask = [.width]
+    text.textContainer?.widthTracksTextView = true
+    scroll.documentView = text
+    root.addSubview(scroll)
+
+    let ok = NSButton(title: "OK", target: nil, action: nil)
+    ok.bezelStyle = .rounded
+    ok.keyEquivalent = "\r"
+    ok.frame = NSRect(x: width - 96, y: 12, width: 80, height: 28)
+    ok.autoresizingMask = [.minXMargin, .maxYMargin]
+    root.addSubview(ok)
+    window.contentView = root
+
+    let closer = ScrollAlertCloser(window: window)
+    ok.target = closer
+    ok.action = #selector(ScrollAlertCloser.closeTap)
+    window.delegate = closer
+    // Keep the closer alive for the modal session.
+    scrollAlertCloser = closer
+    window.makeKeyAndOrderFront(nil)
+    NSApp.runModal(for: window)
+    window.orderOut(nil)
+    scrollAlertCloser = nil
   }
 
   // MARK: - macctl process
@@ -1962,6 +2033,26 @@ final class DuplicateCompare: NSObject {
   @objc static func reveal(_ sender: NSButton) {
     guard let path = sender.identifier?.rawValue, !path.isEmpty else { return }
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+  }
+}
+
+/// Closes the scrollable Status alert and ends its modal session.
+private final class ScrollAlertCloser: NSObject, NSWindowDelegate {
+  private weak var window: NSWindow?
+  private var stopped = false
+
+  init(window: NSWindow) {
+    self.window = window
+  }
+
+  @objc func closeTap() {
+    window?.close()
+  }
+
+  func windowWillClose(_ notification: Notification) {
+    guard !stopped else { return }
+    stopped = true
+    NSApp.stopModal()
   }
 }
 

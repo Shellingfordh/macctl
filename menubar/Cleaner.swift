@@ -1394,7 +1394,15 @@ enum AppCleaner {
     return c
   }()
 
-  /// Thumbnail for duplicate rows and the compare window.
+  /// Cheap thumbnail for duplicate list rows. Video posters are decoded only in Compare.
+  static func listPreview(path: String) -> NSImage? {
+    let ext = (path as NSString).pathExtension.lowercased()
+    if videoExts.contains(ext) {
+      return NSWorkspace.shared.icon(forFile: path)
+    }
+    return previewImage(path: path)
+  }
+
   static func previewImage(path: String) -> NSImage? {
     let key = path as NSString
     if let hit = previewCache.object(forKey: key) { return hit }
@@ -1562,7 +1570,7 @@ enum AppCleaner {
           risk: "risky",
           count: 1,
           size: file.size,
-          selected: false,
+          selected: !isKeep,
           subtitle: String(
             format: L("dup.subtitle"),
             file.folder,
