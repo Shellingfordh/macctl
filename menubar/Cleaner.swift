@@ -1751,6 +1751,7 @@ enum AppCleaner {
     }
   }
 
+  private static let projectDirCacheLock = NSLock()
   private static var projectDirCache: [String: Bool] = [:]
 
   /// Development project roots and git checkouts are never cleaned or scanned for duplicates.
@@ -1767,11 +1768,17 @@ enum AppCleaner {
     let home = NSHomeDirectory()
     let markers = [".git", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "Package.swift"]
     while dir.hasPrefix(home + "/"), dir != home, dir != "/" {
-      if let cached = projectDirCache[dir] {
+      projectDirCacheLock.lock()
+      let cached = projectDirCache[dir]
+      projectDirCacheLock.unlock()
+      if let cached {
         if cached { return true }
       } else {
         let hit = markers.contains { FileManager.default.fileExists(atPath: (dir as NSString).appendingPathComponent($0)) }
+        // Clean delete checks this cache from concurrentPerform workers.
+        projectDirCacheLock.lock()
         projectDirCache[dir] = hit
+        projectDirCacheLock.unlock()
         if hit { return true }
       }
       let parent = (dir as NSString).deletingLastPathComponent
