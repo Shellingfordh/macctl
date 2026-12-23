@@ -552,10 +552,16 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
     }
     let turnOn = sender.state != .on // after click, state already flipped by AppKit sometimes
     let shouldSelect = !indices.allSatisfy { rows[$0].selected }
+    let wasExpanded = expanded.contains(group)
     for i in indices { rows[i].selected = shouldSelect }
     if shouldSelect { expanded.insert(group) }
-    invalidateLines()
-    table.reloadData()
+    // Reloading during the click recreates the checkbox under the mouse, so the click lands again and the box snaps back.
+    if expanded.contains(group) != wasExpanded {
+      invalidateLines()
+      table.reloadData()
+    } else {
+      syncVisibleChecks()
+    }
     _ = turnOn
   }
 
@@ -567,19 +573,54 @@ final class CleanPanelController: NSObject, NSTableViewDataSource, NSTableViewDe
       return
     }
     rows[i].selected = sender.state == .on
-    // Reloading every duplicate row on one checkbox rebuilt hundreds of thumbnails and froze the panel.
-    refreshHeaderChecks()
+    sender.state = rows[i].selected ? .on : .off
+    // Do not reload rows here. A reload during the click makes the checkbox flash and refuse to stay changed.
+    syncHeaderChecks()
   }
 
-  private func refreshHeaderChecks() {
+  private func syncHeaderChecks() {
     let snapshot = lines()
     for (row, line) in snapshot.enumerated() {
-      guard case .header = line else { continue }
-      table.reloadData(
-        forRowIndexes: IndexSet(integer: row),
-        columnIndexes: IndexSet(integer: 0)
-      )
+      guard case .header(let group, _, _, _, _) = line else { continue }
+      guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
+      guard let check = cell.subviews.compactMap({ $0 as? NSButton }).first(where: {
+        $0.action == #selector(toggleGroup(_:))
+      }) else { continue }
+      let selectedInGroup: [Int]
+      if group == "safe" {
+        selectedInGroup = rows.indices.filter {
+          AppCleaner.isDefaultSelected(id: rows[$0].id, risk: rows[$0].risk)
+        }
+      } else if group == "duplicates" {
+        selectedInGroup = rows.indices.filter { rows[$0].group == group && !rows[$0].keepCopy }
+      } else {
+        selectedInGroup = rows.indices.filter { rows[$0].group == group }
+      }
+      let allOn = !selectedInGroup.isEmpty && selectedInGroup.allSatisfy { rows[$0].selected }
+      let someOn = selectedInGroup.contains { rows[$0].selected }
+      if allOn { check.state = .on }
+      else if someOn { check.state = .mixed }
+      else { check.state = .off }
     }
+  }
+
+  private func syncVisibleChecks() {
+    let snapshot = lines()
+    let visible = table.rows(in: table.visibleRect)
+    guard visible.length > 0 else {
+      syncHeaderChecks()
+      return
+    }
+    for row in visible.location..<(visible.location + visible.length) {
+      guard snapshot.indices.contains(row) else { continue }
+      guard case .item(let idx) = snapshot[row] else { continue }
+      guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) else { continue }
+      guard let check = cell.subviews.compactMap({ $0 as? NSButton }).first(where: {
+        $0.action == #selector(toggleItem(_:))
+      }) else { continue }
+      check.state = rows[idx].selected ? .on : .off
+    }
+    syncHeaderChecks()
   }
 
   @objc private func compareDuplicate(_ sender: NSButton) {

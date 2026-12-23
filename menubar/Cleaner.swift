@@ -980,6 +980,8 @@ enum AppCleaner {
         guard fm.fileExists(atPath: path, isDirectory: &isDir) else { continue }
         if isDir.boolValue {
           if isProjectPath(path) { continue }
+          // Photos libraries and MediaAnalysis stores are databases, not user media copies.
+          if name.hasSuffix(".photoslibrary") || name == "MediaAnalysis" { continue }
           if depth < cap { walk(path, folder: folder, depth: depth + 1, cap: cap) }
           continue
         }
@@ -1432,10 +1434,12 @@ enum AppCleaner {
     limit: Int
   ) -> [CatRow] {
     let candidates = files.filter { f in
-      if isProjectPath(f.path) { return false }
+      if isProjectPath(f.path) || isLibraryMediaStore(f.path) { return false }
       let ext = (f.name as NSString).pathExtension.lowercased()
       if imageExts.contains(ext) { return f.size >= 8 * 1024 }
-      return f.size >= 512 * 1024
+      // Videos only. Large non-media files such as sqlite stores are not duplicates.
+      if videoExts.contains(ext) { return f.size >= 512 * 1024 }
+      return false
     }
     var index = loadDupIndex()
     let t0 = Date()
@@ -1530,6 +1534,7 @@ enum AppCleaner {
     }
     clusters = groups.values
       .map { Array(Set($0)) }
+      .flatMap { splitLooseSimilarCluster($0, index: index) }
       .filter { $0.count > 1 }
       .sorted { a, b in
         let sa = a.reduce(Int64(0)) { $0 + (byPath[$1]?.size ?? 0) }
@@ -1602,6 +1607,8 @@ enum AppCleaner {
     var mtime: TimeInterval
     var hash: String
     var dhash: UInt64?
+    /// 16×16 grayscale signature. dHash alone grouped unrelated pictures.
+    var sig: [UInt8]?
     var duration: Double?
     var width: Int
     var height: Int
@@ -1624,10 +1631,12 @@ enum AppCleaner {
       let hash = d["hash"] as? String ?? ""
       var dhash: UInt64?
       if let hex = d["dhash"] as? String { dhash = UInt64(hex, radix: 16) }
+      var sig: [UInt8]?
+      if let hex = d["sig"] as? String, let bytes = hexBytes(hex), bytes.count == 256 { sig = bytes }
       let duration = (d["duration"] as? NSNumber)?.doubleValue
       let width = (d["width"] as? NSNumber)?.intValue ?? 0
       let height = (d["height"] as? NSNumber)?.intValue ?? 0
-      out[path] = DupRec(size: size, mtime: mtime, hash: hash, dhash: dhash, duration: duration, width: width, height: height)
+      out[path] = DupRec(size: size, mtime: mtime, hash: hash, dhash: dhash, sig: sig, duration: duration, width: width, height: height)
     }
     return out
   }
@@ -1642,7 +1651,7 @@ enum AppCleaner {
     index: [String: DupRec]
   ) -> String {
     var hasher = SHA256()
-    hasher.update(data: Data("groups-v2\n".utf8))
+    hasher.update(data: Data("groups-v3\n".utf8))
     for f in candidates.sorted(by: { $0.path < $1.path }) {
       let rec = index[f.path]
       let line = "\(f.path)|\(f.size)|\(Int(f.modified.timeIntervalSince1970))|\(rec?.hash ?? "")|\(rec?.dhash ?? 0)|\(rec?.duration ?? 0)|\(rec?.width ?? 0)x\(rec?.height ?? 0)\n"
@@ -1677,6 +1686,7 @@ enum AppCleaner {
         "height": rec.height,
       ]
       if let dhash = rec.dhash { d["dhash"] = String(format: "%016llx", dhash) }
+      if let sig = rec.sig, sig.count == 256 { d["sig"] = sig.map { String(format: "%02x", $0) }.joined() }
       if let duration = rec.duration { d["duration"] = duration }
       files[path] = d
     }
@@ -1698,7 +1708,9 @@ enum AppCleaner {
   ) -> Int {
     var need: [(path: String, name: String, size: Int64, modified: Date, folder: String)] = []
     for f in candidates {
-      if let rec = index[f.path], rec.size == f.size, abs(rec.mtime - f.modified.timeIntervalSince1970) < 1.0, !rec.hash.isEmpty {
+      let ext = (f.name as NSString).pathExtension.lowercased()
+      let needsSig = imageExts.contains(ext) && (index[f.path]?.sig?.count != 256)
+      if let rec = index[f.path], rec.size == f.size, abs(rec.mtime - f.modified.timeIntervalSince1970) < 1.0, !rec.hash.isEmpty, !needsSig {
         continue
       }
       need.append(f)
@@ -1752,8 +1764,7 @@ enum AppCleaner {
           let lo = min(ia, ib), hi = max(ia, ib)
           let pair = (UInt64(lo) << 32) | UInt64(hi)
           guard seen.insert(pair).inserted else { continue }
-          guard let ha = hashes[uniq[i]], let hb = hashes[uniq[j]] else { continue }
-          if hamming(ha, hb) <= 8 { uf.union(uniq[i], uniq[j]) }
+          if imagesLookSimilar(uniq[i], uniq[j], index: index) { uf.union(uniq[i], uniq[j]) }
         }
       }
     }
@@ -1805,12 +1816,14 @@ enum AppCleaner {
       mtime: f.modified.timeIntervalSince1970,
       hash: partialContentHash(path: f.path, size: f.size) ?? "unreadable:\(f.path)",
       dhash: nil,
+      sig: nil,
       duration: nil,
       width: 0,
       height: 0
     )
     if imageExts.contains(ext), let cg = imageThumb(path: f.path) {
       rec.dhash = differenceHash(cg)
+      rec.sig = graySignature(cg)
       rec.width = cg.width
       rec.height = cg.height
     } else if videoExts.contains(ext) {
@@ -1929,6 +1942,82 @@ enum AppCleaner {
 
   private static func hamming(_ a: UInt64, _ b: UInt64) -> Int {
     (a ^ b).nonzeroBitCount
+  }
+
+  /// Photos library packages and MediaAnalysis databases are not duplicate media.
+  private static func isLibraryMediaStore(_ path: String) -> Bool {
+    let r = path.lowercased()
+    return r.contains(".photoslibrary/") || r.contains("/mediaanalysis/") || r.hasSuffix(".photoslibrary")
+  }
+
+  private static func hexBytes(_ hex: String) -> [UInt8]? {
+    guard hex.count % 2 == 0 else { return nil }
+    var out: [UInt8] = []
+    out.reserveCapacity(hex.count / 2)
+    var idx = hex.startIndex
+    while idx < hex.endIndex {
+      let next = hex.index(idx, offsetBy: 2)
+      guard let b = UInt8(hex[idx..<next], radix: 16) else { return nil }
+      out.append(b)
+      idx = next
+    }
+    return out
+  }
+
+  /// Mean pixel gap on the stored 16×16 signature. 16 keeps near-identical shots and drops unrelated pictures that only share a coarse dHash.
+  private static func imagesLookSimilar(_ a: String, _ b: String, index: [String: DupRec]) -> Bool {
+    guard let ha = index[a]?.dhash, let hb = index[b]?.dhash, hamming(ha, hb) <= 8 else { return false }
+    guard let sa = index[a]?.sig, let sb = index[b]?.sig, sa.count == 256, sb.count == 256 else { return false }
+    var sum = 0
+    for i in 0..<256 { sum += abs(Int(sa[i]) - Int(sb[i])) }
+    return Double(sum) / 256.0 <= 16
+  }
+
+  /// Union-find chains A~B~C even when A and C are unrelated. Keep only pictures close to one seed.
+  private static func splitLooseSimilarCluster(_ members: [String], index: [String: DupRec]) -> [[String]] {
+    let visual = members.filter { index[$0]?.sig?.count == 256 }
+    if visual.count != members.count { return members.count > 1 ? [members] : [] }
+    var left = members
+    var out: [[String]] = []
+    while let seed = left.first {
+      left.removeFirst()
+      var group = [seed]
+      var rest: [String] = []
+      for path in left {
+        if signatureGap(seed, path, index: index) <= 16 { group.append(path) }
+        else { rest.append(path) }
+      }
+      left = rest
+      if group.count > 1 { out.append(group) }
+    }
+    return out
+  }
+
+  private static func signatureGap(_ a: String, _ b: String, index: [String: DupRec]) -> Double {
+    guard let sa = index[a]?.sig, let sb = index[b]?.sig, sa.count == 256, sb.count == 256 else { return 999 }
+    var sum = 0
+    for i in 0..<256 { sum += abs(Int(sa[i]) - Int(sb[i])) }
+    return Double(sum) / 256.0
+  }
+
+  private static func graySignature(_ image: CGImage) -> [UInt8]? {
+    let side = 16
+    var pixels = [UInt8](repeating: 0, count: side * side)
+    let ok = pixels.withUnsafeMutableBytes { raw -> Bool in
+      guard let ctx = CGContext(
+        data: raw.baseAddress,
+        width: side,
+        height: side,
+        bitsPerComponent: 8,
+        bytesPerRow: side,
+        space: CGColorSpaceCreateDeviceGray(),
+        bitmapInfo: CGImageAlphaInfo.none.rawValue
+      ) else { return false }
+      ctx.interpolationQuality = .low
+      ctx.draw(image, in: CGRect(x: 0, y: 0, width: side, height: side))
+      return true
+    }
+    return ok ? pixels : nil
   }
 
   private struct DupUnion {
@@ -2978,7 +3067,7 @@ enum AppCleaner {
   private static func isProtected(_ path: String) -> Bool {
     let r = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     if r == "/" || r == home { return true }
-    if isProjectPath(r) { return true }
+    if isProjectPath(r) || isLibraryMediaStore(r) { return true }
     let prefixes = [
       "/System", "/usr", "/bin", "/sbin", "/etc", "/var", "/private/var/db",
       "/Library/Apple", "/Applications/Utilities",
