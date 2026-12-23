@@ -114,4 +114,4 @@ macctl
 
 ## License
 
-MIT. Inspiration (capability merge, not code copy): [Mole](https://github.com/tw93/Mole), [mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli), [MacCleanCLI](https://github.com/QDenka/MacCleanCLI), [TidyLeft](https://github.com/seanay-sys/tidyleft), and related open cleaners.
+Apache-2.0. Inspiration (capability merge, not code copy): [Mole](https://github.com/tw93/Mole), [mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli), [MacCleanCLI](https://github.com/QDenka/MacCleanCLI), [TidyLeft](https://github.com/seanay-sys/tidyleft), and related open cleaners.
