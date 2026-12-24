@@ -114,4 +114,4 @@ macctl
 
 ## 许可
 
-Apache-2.0。能力参考（非代码搬运）：[Mole](https://github.com/tw93/Mole)、[mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli)、[MacCleanCLI](https://github.com/QDenka/MacCleanCLI)、[TidyLeft](https://github.com/seanay-sys/tidyleft) 等。
+GPL-3.0-only。能力参考（非代码搬运）：[Mole](https://github.com/tw93/Mole)、[mac-cleaner-cli](https://github.com/guhcostan/mac-cleaner-cli)、[MacCleanCLI](https://github.com/QDenka/MacCleanCLI)、[TidyLeft](https://github.com/seanay-sys/tidyleft) 等。
