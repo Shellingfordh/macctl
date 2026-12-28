@@ -1453,6 +1453,7 @@ enum AppCleaner {
 
     let byPath = Dictionary(uniqueKeysWithValues: candidates.map { ($0.path, $0) })
     let groupSignature = dupGroupSignature(candidates, index: index)
+    let matchT0 = Date()
     var clusters: [[String]]
     if let cachedGroups = loadDupGroups(signature: groupSignature) {
       clusters = cachedGroups
@@ -1542,7 +1543,10 @@ enum AppCleaner {
         return sa > sb
       }
     saveDupGroups(clusters, signature: groupSignature)
-    ScanLog.write("dup groups MISS clusters=\(clusters.count); matched current files against stored fingerprints")
+    ScanLog.write(String(
+      format: "dup groups MISS clusters=%d in %.2fs; matched current files against stored fingerprints",
+      clusters.count, Date().timeIntervalSince(matchT0)
+    ))
     }
 
     let deleteLabel = keep == .older ? L("dup.deleteNewer") : L("dup.deleteOlder")
@@ -1736,35 +1740,44 @@ enum AppCleaner {
 
   /// Band buckets: hashes within Hamming distance 8 share at least one band, so a new image
   /// is compared with previously fingerprinted images without an all-pairs decode.
+  /// Pair checks use stored hashes and signatures. Looking the path up in the index on
+  /// every pair made a 20k-image library spend minutes in Unicode path comparison.
   private static func unionSimilarImages(_ paths: [String], index: [String: DupRec], uf: inout DupUnion) {
-    var buckets: [String: [String]] = [:]
-    var hashes: [String: UInt64] = [:]
-    for path in paths {
-      guard let hash = index[path]?.dhash else { continue }
-      hashes[path] = hash
+    var hashes = [UInt64](repeating: 0, count: paths.count)
+    var hasHash = [Bool](repeating: false, count: paths.count)
+    var sigs = [[UInt8]?](repeating: nil, count: paths.count)
+    var buckets: [Int: [Int]] = [:]
+    buckets.reserveCapacity(1280)
+    for (i, path) in paths.enumerated() {
+      guard let rec = index[path], let hash = rec.dhash else { continue }
+      hashes[i] = hash
+      hasHash[i] = true
+      if let sig = rec.sig, sig.count == 256 { sigs[i] = sig }
       for band in 0..<9 {
         let shift = UInt64(band * 7)
         let mask: UInt64 = band == 8 ? 0xff : 0x7f
-        let key = "\(band):\((hash >> shift) & mask)"
-        buckets[key, default: []].append(path)
+        let key = (band << 8) | Int((hash >> shift) & mask)
+        buckets[key, default: []].append(i)
       }
     }
     // Integer pair keys. Storing full path pairs for ~10M band hits exhausted memory and killed the scan.
-    var indexOf: [String: Int] = [:]
-    indexOf.reserveCapacity(paths.count)
-    for (i, path) in paths.enumerated() { indexOf[path] = i }
     var seen = Set<UInt64>()
+    seen.reserveCapacity(1 << 20)
     for members in buckets.values where members.count > 1 {
-      let uniq = Array(Set(members))
-      guard uniq.count > 1 else { continue }
-      for i in uniq.indices {
-        guard let ia = indexOf[uniq[i]] else { continue }
-        for j in (i + 1)..<uniq.count {
-          guard let ib = indexOf[uniq[j]] else { continue }
+      for a in members.indices {
+        let ia = members[a]
+        guard hasHash[ia], let sa = sigs[ia] else { continue }
+        let ha = hashes[ia]
+        for b in (a + 1)..<members.count {
+          let ib = members[b]
           let lo = min(ia, ib), hi = max(ia, ib)
           let pair = (UInt64(lo) << 32) | UInt64(hi)
           guard seen.insert(pair).inserted else { continue }
-          if imagesLookSimilar(uniq[i], uniq[j], index: index) { uf.union(uniq[i], uniq[j]) }
+          guard hasHash[ib], hamming(ha, hashes[ib]) <= 8 else { continue }
+          guard let sb = sigs[ib] else { continue }
+          var sum = 0
+          for k in 0..<256 { sum += abs(Int(sa[k]) - Int(sb[k])) }
+          if Double(sum) / 256.0 <= 16 { uf.union(paths[ia], paths[ib]) }
         }
       }
     }
